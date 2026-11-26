@@ -103,6 +103,7 @@ class AbstractBaseCollector:
         retry_wait_min_s: float = 0.2,
         retry_wait_max_s: float = 1.5,
         client: httpx.AsyncClient | None = None,
+        owns_client: bool | None = None,
     ) -> None:
         self.name = name
         self.rate_limit_rps = max(0.1, rate_limit_rps)
@@ -123,7 +124,7 @@ class AbstractBaseCollector:
         )
         self._logger = structlog.get_logger().bind(collector=name)
         self._client = client
-        self._owns_client = client is None
+        self._owns_client = (client is None) if owns_client is None else owns_client
 
     def create_httpx_client(self, headers: dict[str, str] | None = None) -> httpx.AsyncClient:
         """Create an httpx.AsyncClient configured with the collector proxy and timeout."""

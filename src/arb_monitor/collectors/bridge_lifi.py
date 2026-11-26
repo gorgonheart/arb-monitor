@@ -11,6 +11,29 @@ from arb_monitor.collectors.base import AbstractBaseCollector
 from arb_monitor.models.asset import ChainInfo
 from arb_monitor.models.market import BridgeQuoteLadder, BridgeQuoteTier
 
+_DEFAULT_EVM_PLACEHOLDER = "0x1111111111111111111111111111111111111111"
+_DEFAULT_SOLANA_PLACEHOLDER = "GThUX1Atko4tqhN2NaiTazWSeFWMuiUvfFnyJyUghFMJ"
+_SOLANA_LIFI_CHAIN_ID = "1151111081099710"
+
+
+def _is_solana_chain(
+    chain_id: str | int | None,
+    lifi_chain_id: int | str | None = None,
+) -> bool:
+    cid = str(chain_id or "").strip().lower()
+    lid = str(lifi_chain_id or "").strip()
+    return cid.startswith("solana:") or cid == _SOLANA_LIFI_CHAIN_ID or lid == _SOLANA_LIFI_CHAIN_ID
+
+
+def _default_address_for_chain(
+    chain_id: str | int | None,
+    lifi_chain_id: int | str | None = None,
+    evm_fallback: str = _DEFAULT_EVM_PLACEHOLDER,
+) -> str:
+    if _is_solana_chain(chain_id, lifi_chain_id):
+        return _DEFAULT_SOLANA_PLACEHOLDER
+    return evm_fallback
+
 
 class LifiBridgeCollector(AbstractBaseCollector):
     """Queries LI.FI /v1/quote across anchor token amounts into BridgeQuoteLadder."""
@@ -30,6 +53,7 @@ class LifiBridgeCollector(AbstractBaseCollector):
         retry_wait_min_s: float = 0.2,
         retry_wait_max_s: float = 1.5,
         client: httpx.AsyncClient | None = None,
+        owns_client: bool | None = None,
     ) -> None:
         super().__init__(
             name="lifi_bridge",
@@ -42,6 +66,7 @@ class LifiBridgeCollector(AbstractBaseCollector):
             retry_wait_min_s=retry_wait_min_s,
             retry_wait_max_s=retry_wait_max_s,
             client=client,
+            owns_client=owns_client,
         )
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
@@ -64,6 +89,9 @@ class LifiBridgeCollector(AbstractBaseCollector):
         if from_amount_raw <= 0:
             return None
 
+        resolved_to_address = to_address or _default_address_for_chain(
+            to_chain_lifi_id, to_chain_lifi_id, _DEFAULT_EVM_PLACEHOLDER
+        )
         params: dict[str, str] = {
             "fromChain": str(from_chain_lifi_id),
             "toChain": str(to_chain_lifi_id),
@@ -71,9 +99,8 @@ class LifiBridgeCollector(AbstractBaseCollector):
             "toToken": to_token,
             "fromAmount": str(from_amount_raw),
             "fromAddress": from_address,
+            "toAddress": resolved_to_address,
         }
-        if to_address:
-            params["toAddress"] = to_address
 
         headers = {"x-lifi-api-key": self.api_key} if self.api_key else None
         payload = await self._get_json(
@@ -146,6 +173,13 @@ class LifiBridgeCollector(AbstractBaseCollector):
         if not valid_amounts:
             return None
 
+        resolved_from_address = from_address or _default_address_for_chain(
+            caip2_from, lifi_from, self.from_address
+        )
+        resolved_to_address = to_address or _default_address_for_chain(
+            caip2_to, lifi_to, _DEFAULT_EVM_PLACEHOLDER
+        )
+
         results = await asyncio.gather(
             *[
                 self._fetch_single_tier(
@@ -156,8 +190,8 @@ class LifiBridgeCollector(AbstractBaseCollector):
                     from_decimals=from_decimals,
                     to_decimals=to_decimals,
                     amount_in_tokens=amt,
-                    from_address=from_address or self.from_address,
-                    to_address=to_address,
+                    from_address=resolved_from_address,
+                    to_address=resolved_to_address,
                 )
                 for amt in valid_amounts
             ]

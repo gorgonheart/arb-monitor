@@ -90,6 +90,14 @@ class SchedulerConfig(BaseModel):
     chain_registry_path: str = "config/chain_registry.yaml"
 
 
+class AggregatorsConfig(BaseModel):
+    """Optional API keys for DEX aggregators and cross-chain bridge APIs."""
+
+    zerox_api_key: str | None = None
+    oneinch_api_key: str | None = None
+    lifi_api_key: str | None = None
+
+
 class AppSettings(BaseSettings):
     """Top-level application settings loaded from YAML with ARB_MONITOR__ env overrides."""
 
@@ -108,6 +116,7 @@ class AppSettings(BaseSettings):
     llm: LLMConfig = Field(default_factory=LLMConfig)
     webhook: WebhookConfig = Field(default_factory=WebhookConfig)
     scheduler: SchedulerConfig = Field(default_factory=SchedulerConfig)
+    aggregators: AggregatorsConfig = Field(default_factory=AggregatorsConfig)
 
     @classmethod
     def settings_customise_sources(

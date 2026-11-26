@@ -6,7 +6,7 @@ Read-only cross-venue Web3 arbitrage monitor, net execution simulator, and Stage
 
 1. **Stage 0 — Anti-Scam Asset & Chain Normalization (`src/arb_monitor/mapping/`)**
    - Normalizes vendor network aliases to CAIP-2 chain IDs (`config/chain_registry.yaml`).
-   - Joins CEX wallet networks, CoinGecko platforms/tickers, and LI.FI tokens strictly by `(chain_id, contract_address)` — never by ticker symbol alone — and persists `data/mappings/asset_mapping.parquet`.
+   - Joins CEX wallet networks, CoinGecko platforms/tickers, and LI.FI tokens strictly by `(chain_id, contract_address)` — never by ticker symbol alone — and persists `data/mapping/asset_mapping.parquet`.
 2. **Stage 1 — Concurrent Coarse Scanner (`src/arb_monitor/collectors/`, `src/arb_monitor/engine/coarse_scanner.py`)**
    - Concurrently polls enabled CEX venues via async CCXT and DEX pools via batched DexScreener `/tokens/v1` requests.
    - Enqueues `coarse_quotes` into Hive-partitioned Parquet and pre-filters routes by minimum liquidity, 24h volume, wallet deposit/withdraw availability, and raw spread threshold.

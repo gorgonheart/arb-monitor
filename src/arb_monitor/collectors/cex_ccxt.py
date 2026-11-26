@@ -23,6 +23,7 @@ from arb_monitor.models.market import CoarseQuote, OrderBookSnapshot
 
 _REF_QUOTES = ("USDT", "USDC", "USD")
 _REF_BASES = ("ETH", "BTC", "SOL", "BNB")
+_SPOT_CANDIDATE_QUOTES = ("USDT", "USDC", "USD", "FDUSD", "BTC", "ETH", "SOL", "BNB")
 
 
 def _opt_float(value: Any) -> float | None:
@@ -88,9 +89,13 @@ class CEXCollector(AbstractBaseCollector):
         self._exchange = exchange_client if exchange_client is not None else self._build_ccxt_client(cfg)
         self._wallet_cache: dict[tuple[str, str | None], tuple[bool | None, bool | None]] = {}
         self._wallet_cache_ts: float | None = None
-        self._currencies_supported = bool(cfg.api_key) or (
-            exchange_client is not None and hasattr(exchange_client, "fetch_currencies")
-        )
+        self._currencies_supported = hasattr(self._exchange, "fetch_currencies")
+        self.last_quote_usd_rates: dict[str, float] = {
+            "USDT": 1.0,
+            "USDC": 1.0,
+            "USD": 1.0,
+            "FDUSD": 1.0,
+        }
 
     @staticmethod
     def _build_ccxt_client(cfg: CEXVenueConfig) -> Any:
@@ -98,6 +103,7 @@ class CEXCollector(AbstractBaseCollector):
         options: dict[str, Any] = {
             "enableRateLimit": False,
             "timeout": int(cfg.timeout_s * 1000),
+            "options": {"defaultType": "spot"},
         }
         if cfg.api_key:
             options["apiKey"] = cfg.api_key
@@ -112,14 +118,10 @@ class CEXCollector(AbstractBaseCollector):
                 options["aiohttp_proxy"] = cfg.proxy
         return exchange_cls(options)
 
-    async def _maybe_refresh_wallet_status(self) -> None:
+    async def fetch_currencies_guarded(self) -> dict[str, Any] | None:
+        """Fetch exchange currencies without tripping circuit breaker on auth/unsupported."""
         if not self._currencies_supported or not hasattr(self._exchange, "fetch_currencies"):
-            return
-        if (
-            self._wallet_cache_ts is not None
-            and (time.monotonic() - self._wallet_cache_ts) < self.wallet_refresh_s
-        ):
-            return
+            return None
 
         async def _fetch() -> dict[str, Any] | None:
             try:
@@ -129,6 +131,32 @@ class CEXCollector(AbstractBaseCollector):
                 return None
 
         payload = await self._call_with_guards("fetch_currencies", _fetch)
+        return payload if isinstance(payload, dict) else None
+
+    async def load_markets_guarded(self) -> dict[str, Any] | None:
+        """Load exchange markets without tripping circuit breaker on auth/unsupported."""
+        if not hasattr(self._exchange, "load_markets"):
+            return None
+
+        async def _fetch() -> dict[str, Any] | None:
+            try:
+                return await self._exchange.load_markets()
+            except (ccxt.AuthenticationError, ccxt.NotSupported):
+                return None
+
+        payload = await self._call_with_guards("load_markets", _fetch)
+        return payload if isinstance(payload, dict) else None
+
+    async def _maybe_refresh_wallet_status(self) -> None:
+        if not self._currencies_supported or not hasattr(self._exchange, "fetch_currencies"):
+            return
+        if (
+            self._wallet_cache_ts is not None
+            and (time.monotonic() - self._wallet_cache_ts) < self.wallet_refresh_s
+        ):
+            return
+
+        payload = await self.fetch_currencies_guarded()
         if not isinstance(payload, dict):
             return
 
@@ -200,38 +228,47 @@ class CEXCollector(AbstractBaseCollector):
 
         ts = now_ts or datetime.now(timezone.utc)
         quote_usd_rates = _derive_reference_usd_rates(tickers)
+        self.last_quote_usd_rates = quote_usd_rates
         quotes: list[CoarseQuote] = []
 
         for mapping in venue_mappings:
-            ticker = tickers.get(mapping.venue_symbol)
-            if not isinstance(ticker, dict):
-                continue
+            if "/" in mapping.venue_symbol:
+                if ":" in mapping.venue_symbol:
+                    continue
+                candidate_pairs = [mapping.venue_symbol]
+            else:
+                candidate_pairs = [
+                    f"{mapping.venue_symbol}/{q}" for q in _SPOT_CANDIDATE_QUOTES
+                ]
 
-            quote_ccy = (
-                mapping.venue_symbol.split("/", 1)[1].strip().upper()
-                if "/" in mapping.venue_symbol
-                else "USDT"
-            )
             deposit_ok, withdraw_ok = self._resolve_wallet_flags(mapping)
-            quote = normalize_cex_ticker_to_coarse_quote(
-                ts=ts,
-                canonical_id=mapping.canonical_id,
-                base_symbol=mapping.base_symbol,
-                venue_name=self.cfg.id,
-                pair_symbol=mapping.venue_symbol,
-                quote_currency=quote_ccy,
-                last_price=_opt_float(ticker.get("last") or ticker.get("close")),
-                bid_price=_opt_float(ticker.get("bid")),
-                ask_price=_opt_float(ticker.get("ask")),
-                quote_volume_24h=_opt_float(ticker.get("quoteVolume")),
-                base_volume_24h=_opt_float(ticker.get("baseVolume")),
-                quote_usd_rates=quote_usd_rates,
-                unit_multiplier=mapping.unit_multiplier,
-                deposit_ok=deposit_ok,
-                withdraw_ok=withdraw_ok,
-            )
-            if quote is not None:
-                quotes.append(quote)
+            for pair_symbol in candidate_pairs:
+                if ":" in pair_symbol:
+                    continue
+                ticker = tickers.get(pair_symbol)
+                if not isinstance(ticker, dict):
+                    continue
+
+                quote_ccy = pair_symbol.split("/", 1)[1].strip().upper()
+                quote = normalize_cex_ticker_to_coarse_quote(
+                    ts=ts,
+                    canonical_id=mapping.canonical_id,
+                    base_symbol=mapping.base_symbol,
+                    venue_name=self.cfg.id,
+                    pair_symbol=pair_symbol,
+                    quote_currency=quote_ccy,
+                    last_price=_opt_float(ticker.get("last") or ticker.get("close")),
+                    bid_price=_opt_float(ticker.get("bid")),
+                    ask_price=_opt_float(ticker.get("ask")),
+                    quote_volume_24h=_opt_float(ticker.get("quoteVolume")),
+                    base_volume_24h=_opt_float(ticker.get("baseVolume")),
+                    quote_usd_rates=quote_usd_rates,
+                    unit_multiplier=mapping.unit_multiplier,
+                    deposit_ok=deposit_ok,
+                    withdraw_ok=withdraw_ok,
+                )
+                if quote is not None:
+                    quotes.append(quote)
 
         return quotes
 

@@ -3,11 +3,13 @@
 from arb_monitor.notifier.webhook import (
     WebhookNotifier,
     format_feishu_card,
+    format_telegram_html,
     format_telegram_markdown,
 )
 
 __all__ = [
     "WebhookNotifier",
     "format_feishu_card",
+    "format_telegram_html",
     "format_telegram_markdown",
 ]

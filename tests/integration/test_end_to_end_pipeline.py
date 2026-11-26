@@ -44,7 +44,7 @@ def test_cli_once_dry_run_end_to_end(tmp_path: Path) -> None:
     assert "JUP" in proc.stdout
     assert "HIGH_CONFIDENCE_OPPORTUNITY" in proc.stdout
 
-    mapping_path = tmp_path / "mappings" / "asset_mapping.parquet"
+    mapping_path = tmp_path / "mapping" / "asset_mapping.parquet"
     assert mapping_path.exists()
     mappings = load_mapping_parquet(mapping_path)
     fake_pepe_rows = [

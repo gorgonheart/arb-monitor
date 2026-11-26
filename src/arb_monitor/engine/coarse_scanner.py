@@ -2,11 +2,18 @@
 
 from collections import defaultdict
 from collections.abc import Sequence
+from datetime import datetime, timezone
 
 from arb_monitor.mapping.chain_normalizer import normalize_contract_address
 from arb_monitor.models.analysis import RawSpreadCandidate, RouteType
 from arb_monitor.models.asset import VenueAssetMapping
 from arb_monitor.models.market import CoarseQuote
+
+
+def _ensure_utc(ts: datetime) -> datetime:
+    if ts.tzinfo is None:
+        return ts.replace(tzinfo=timezone.utc)
+    return ts.astimezone(timezone.utc)
 
 
 def _effective_venue_key(quote: CoarseQuote) -> str:
@@ -199,7 +206,7 @@ def scan_coarse_candidates(
                 route_type, transfer_chain_id, dest_chain_id = route
                 candidates.append(
                     RawSpreadCandidate(
-                        ts=max(buy_q.ts, sell_q.ts),
+                        ts=max(_ensure_utc(buy_q.ts), _ensure_utc(sell_q.ts)),
                         canonical_id=canonical_id,
                         symbol=buy_q.symbol,
                         buy_quote=buy_q,

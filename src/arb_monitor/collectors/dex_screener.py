@@ -40,6 +40,7 @@ class DexScreenerCollector(AbstractBaseCollector):
         retry_wait_min_s: float = 0.2,
         retry_wait_max_s: float = 1.5,
         client: httpx.AsyncClient | None = None,
+        owns_client: bool | None = None,
     ) -> None:
         super().__init__(
             name="dexscreener",
@@ -52,6 +53,7 @@ class DexScreenerCollector(AbstractBaseCollector):
             retry_wait_min_s=retry_wait_min_s,
             retry_wait_max_s=retry_wait_max_s,
             client=client,
+            owns_client=owns_client,
         )
         self.base_url = base_url.rstrip("/")
 

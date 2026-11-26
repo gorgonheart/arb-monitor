@@ -46,6 +46,7 @@ class DexQuoteCollector(AbstractBaseCollector):
         retry_wait_min_s: float = 0.2,
         retry_wait_max_s: float = 1.5,
         client: httpx.AsyncClient | None = None,
+        owns_client: bool | None = None,
     ) -> None:
         super().__init__(
             name="dex_quote",
@@ -58,6 +59,7 @@ class DexQuoteCollector(AbstractBaseCollector):
             retry_wait_min_s=retry_wait_min_s,
             retry_wait_max_s=retry_wait_max_s,
             client=client,
+            owns_client=owns_client,
         )
         self.jupiter_base_url = jupiter_base_url.rstrip("/")
         self.zerox_base_url = zerox_base_url.rstrip("/")

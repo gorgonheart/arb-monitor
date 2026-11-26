@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -28,6 +29,7 @@ from arb_monitor.engine import (
     compute_capacity_profile,
     simulate_ladder,
 )
+from arb_monitor.engine.spread_calc import _walk_asks_for_usd
 from arb_monitor.mapping import (
     AssetMappingBuilder,
     ChainRegistry,
@@ -60,7 +62,7 @@ from arb_monitor.state import AnomalyFSM, RouteKey
 from arb_monitor.storage import BufferedParquetSink, DuckDBRepository
 
 _USD_STABLES = frozenset({"USDT", "USDC", "USD", "FDUSD"})
-_DEFAULT_QUOTE_PRIORITY = ("USDT", "USDC", "USD", "FDUSD")
+_DEFAULT_QUOTE_PRIORITY = ("USDT", "USDC", "USD", "FDUSD", "BTC", "ETH", "SOL", "BNB")
 
 
 def _ensure_utc(ts: datetime) -> datetime:
@@ -69,39 +71,141 @@ def _ensure_utc(ts: datetime) -> datetime:
     return ts.astimezone(timezone.utc)
 
 
-def _derive_quote_usd_rate(pair_symbol: str, coarse_quotes: Sequence[CoarseQuote]) -> float:
+def _derive_quote_usd_rate(
+    pair_symbol: str,
+    collector_rates: dict[str, float] | None = None,
+    coarse_quotes: Sequence[CoarseQuote] = (),
+) -> float:
     if "/" not in pair_symbol:
         return 1.0
     quote_ccy = pair_symbol.split("/", 1)[1].strip().upper()
     if quote_ccy in _USD_STABLES:
         return 1.0
+    if collector_rates is not None:
+        rate = collector_rates.get(quote_ccy)
+        if rate is not None and rate > 0.0:
+            return rate
     for q in coarse_quotes:
         if q.symbol.upper() == quote_ccy and q.price_usd > 0.0:
             return q.price_usd
-    return 1.0
+    return 0.0
 
 
 def _expand_cex_mapping_symbols(
     mappings: Sequence[VenueAssetMapping],
-    venue_pairs: dict[str, dict[str, str]] | None = None,
+    venue_pairs: dict[str, dict[str, str | list[str]]] | None = None,
 ) -> list[VenueAssetMapping]:
     """Ensure CEX mappings carry CCXT-compatible BASE/QUOTE venue_symbol values."""
     expanded: list[VenueAssetMapping] = []
     for mapping in mappings:
-        if mapping.venue_type != "CEX" or "/" in mapping.venue_symbol:
+        if mapping.venue_type != "CEX":
             expanded.append(mapping)
             continue
+        if "/" in mapping.venue_symbol:
+            if ":" not in mapping.venue_symbol:
+                expanded.append(mapping)
+            continue
 
-        pair_symbol: str | None = None
+        raw_pairs: str | list[str] | None = None
         if venue_pairs is not None:
             venue_map = venue_pairs.get(mapping.venue_name, {})
-            pair_symbol = venue_map.get(mapping.venue_symbol.upper())
+            raw_pairs = venue_map.get(mapping.venue_symbol.upper())
 
-        if not pair_symbol:
-            pair_symbol = f"{mapping.venue_symbol}/USDT"
+        if isinstance(raw_pairs, str):
+            pair_list = [raw_pairs] if ":" not in raw_pairs else []
+        elif isinstance(raw_pairs, list):
+            pair_list = [p for p in raw_pairs if isinstance(p, str) and ":" not in p]
+        else:
+            pair_list = []
 
-        expanded.append(mapping.model_copy(update={"venue_symbol": pair_symbol}))
+        if not pair_list:
+            pair_list = [f"{mapping.venue_symbol}/USDT"]
+
+        seen_pairs: set[str] = set()
+        for pair_symbol in pair_list:
+            if pair_symbol in seen_pairs:
+                continue
+            seen_pairs.add(pair_symbol)
+            expanded.append(mapping.model_copy(update={"venue_symbol": pair_symbol}))
     return expanded
+
+
+def _merge_security_reports(
+    buy_sec: SecurityReport | None,
+    sell_sec: SecurityReport | None,
+) -> SecurityReport | None:
+    """Merge buy-chain and sell-chain SecurityReport objects for cross-chain DEX routes."""
+    if buy_sec is None:
+        return sell_sec
+    if sell_sec is None:
+        return buy_sec
+    return SecurityReport(
+        chain_id=sell_sec.chain_id,
+        contract_address=sell_sec.contract_address,
+        buy_tax=buy_sec.buy_tax,
+        sell_tax=sell_sec.sell_tax,
+        transfer_tax=max(buy_sec.transfer_tax, sell_sec.transfer_tax),
+        transfer_fee=max(buy_sec.transfer_fee, sell_sec.transfer_fee),
+        is_honeypot=buy_sec.is_honeypot or sell_sec.is_honeypot,
+        transfer_pausable=buy_sec.transfer_pausable or sell_sec.transfer_pausable,
+        is_mintable=buy_sec.is_mintable or sell_sec.is_mintable,
+        can_take_back_ownership=buy_sec.can_take_back_ownership or sell_sec.can_take_back_ownership,
+        is_blacklisted=buy_sec.is_blacklisted or sell_sec.is_blacklisted,
+        max_combined_tax_threshold=min(
+            buy_sec.max_combined_tax_threshold,
+            sell_sec.max_combined_tax_threshold,
+        ),
+    )
+
+
+def _derive_buy_token_anchors(
+    *,
+    is_cex_buy: bool,
+    buy_book: OrderBookSnapshot | None,
+    buy_dex_ladder: DexQuoteLadder | None,
+    buy_fee_rate: float,
+    quote_anchor_sizes_usd: Sequence[float],
+    ladder_sizes_usd: Sequence[float],
+    ref_price: float,
+) -> list[float]:
+    """Derive Wave 2 token anchor amounts with top-tier headroom from Wave 1 buy results."""
+    anchor_usd = sorted({float(u) for u in quote_anchor_sizes_usd if u > 0.0})
+    if not anchor_usd:
+        anchor_usd = [100.0, 500.0, 5000.0]
+    max_ladder = max((float(u) for u in ladder_sizes_usd if u > 0.0), default=max(anchor_usd))
+
+    if not is_cex_buy and buy_dex_ladder is not None and buy_dex_ladder.tiers:
+        outs = sorted({t.amount_out for t in buy_dex_ladder.tiers if t.amount_out > 0.0})
+        if outs:
+            outs.append(outs[-1] * 1.10)
+            return outs
+
+    if is_cex_buy and buy_book is not None and buy_book.asks:
+        tokens: list[float] = []
+        for usd in anchor_usd:
+            bought = _walk_asks_for_usd(buy_book.asks, usd)
+            if bought is not None and bought > 0.0:
+                tokens.append(bought * (1.0 - buy_fee_rate))
+            elif ref_price > 0.0:
+                tokens.append(usd / ref_price)
+
+        max_bought = _walk_asks_for_usd(buy_book.asks, max_ladder)
+        if max_bought is not None and max_bought > 0.0:
+            tokens.append(max_bought * (1.0 - buy_fee_rate) * 1.15)
+        elif tokens:
+            tokens.append(max(tokens) * 1.15)
+        elif ref_price > 0.0:
+            tokens.append((max_ladder * 1.15) / ref_price)
+
+        deduped = sorted({t for t in tokens if t > 0.0})
+        if deduped:
+            return deduped
+
+    if ref_price <= 0.0:
+        return []
+    fallback = [usd / ref_price for usd in anchor_usd]
+    fallback.append((max_ladder * 1.15) / ref_price)
+    return sorted({t for t in fallback if t > 0.0})
 
 
 class CycleSummary(BaseModel):
@@ -156,7 +260,7 @@ class MonitorPipeline:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._before_cycle_hook = before_cycle_hook
 
-        self.mapping_path = Path(settings.storage.data_dir) / "mappings" / "asset_mapping.parquet"
+        self.mapping_path = Path(self.sink.base_dir) / "mapping" / "asset_mapping.parquet"
         self.mappings: list[VenueAssetMapping] = []
         self._last_mapping_refresh: datetime | None = None
         self._cycle_count = 0
@@ -195,9 +299,13 @@ class MonitorPipeline:
             proxy=proxies.get("dexscreener") or default_proxy,
         )
         dex_quote = DexQuoteCollector(
+            zerox_api_key=settings.aggregators.zerox_api_key,
+            oneinch_api_key=settings.aggregators.oneinch_api_key,
+            lifi_api_key=settings.aggregators.lifi_api_key,
             proxy=proxies.get("jupiter") or proxies.get("lifi") or default_proxy,
         )
         bridge_collector = LifiBridgeCollector(
+            api_key=settings.aggregators.lifi_api_key,
             proxy=proxies.get("lifi") or default_proxy,
         )
         goplus_collector = GoPlusSecurityCollector(
@@ -206,6 +314,8 @@ class MonitorPipeline:
         )
 
         data_dir = Path(settings.storage.data_dir)
+        if not data_dir.is_absolute() and repo_root is not None:
+            data_dir = repo_root / data_dir
         sink = BufferedParquetSink(
             base_dir=data_dir,
             max_rows=settings.storage.max_buffer_rows,
@@ -252,81 +362,99 @@ class MonitorPipeline:
         cg_coins: list[RawCoinGeckoCoin] = []
         lifi_tokens: list[RawLifiToken] = []
         cg_exchange_tickers: list[RawCoinGeckoExchangeTicker] = []
-        venue_pairs: dict[str, dict[str, str]] = {}
+        venue_pairs: dict[str, dict[str, list[str]]] = {}
 
         async with (
             httpx.AsyncClient(proxy=cg_proxy, timeout=20.0) as cg_client,
             httpx.AsyncClient(proxy=lifi_proxy, timeout=20.0) as lifi_client,
         ):
             try:
-                cg_coins = await fetch_coingecko_coins_list(cg_client)
+                cg_coins = await asyncio.wait_for(
+                    fetch_coingecko_coins_list(cg_client),
+                    timeout=20.0,
+                )
             except Exception as exc:
                 self._logger.warning("stage0_coingecko_coins_failed", error=str(exc))
 
             try:
-                lifi_tokens = await fetch_lifi_tokens(
-                    lifi_client,
-                    self.chain_registry,
-                    self.settings.enabled_chains,
+                lifi_tokens = await asyncio.wait_for(
+                    fetch_lifi_tokens(
+                        lifi_client,
+                        self.chain_registry,
+                        self.settings.enabled_chains,
+                    ),
+                    timeout=20.0,
                 )
             except Exception as exc:
                 self._logger.warning("stage0_lifi_tokens_failed", error=str(exc))
 
             for collector in self.cex_collectors:
                 venue_id = collector.cfg.id
-                if collector._currencies_supported and hasattr(collector._exchange, "fetch_currencies"):
-                    try:
-                        payload = await collector._exchange.fetch_currencies()
-                        if isinstance(payload, dict):
-                            cex_networks.extend(
-                                parse_ccxt_currencies(venue_id, payload, self.chain_registry)
-                            )
-                    except Exception as exc:
-                        self._logger.warning(
-                            "stage0_fetch_currencies_failed", venue=venue_id, error=str(exc)
+                try:
+                    payload = await collector.fetch_currencies_guarded()
+                    if isinstance(payload, dict):
+                        cex_networks.extend(
+                            parse_ccxt_currencies(venue_id, payload, self.chain_registry)
                         )
+                except Exception as exc:
+                    self._logger.warning(
+                        "stage0_fetch_currencies_failed", venue=venue_id, error=str(exc)
+                    )
 
-                if hasattr(collector._exchange, "load_markets"):
-                    try:
-                        markets = await collector._exchange.load_markets()
-                        if isinstance(markets, dict):
-                            vmap: dict[str, str] = {}
-                            for sym, market in markets.items():
-                                if not isinstance(market, dict):
-                                    continue
-                                if market.get("active") is False:
-                                    continue
-                                base = str(market.get("base") or "").strip().upper()
-                                quote = str(market.get("quote") or "").strip().upper()
-                                if not base or quote not in _DEFAULT_QUOTE_PRIORITY:
-                                    continue
-                                existing = vmap.get(base)
-                                if existing is None:
-                                    vmap[base] = sym
-                                else:
-                                    ex_q = existing.split("/", 1)[1].upper()
-                                    if _DEFAULT_QUOTE_PRIORITY.index(quote) < _DEFAULT_QUOTE_PRIORITY.index(ex_q):
-                                        vmap[base] = sym
-                            venue_pairs[venue_id] = vmap
-                    except Exception as exc:
-                        self._logger.warning(
-                            "stage0_load_markets_failed", venue=venue_id, error=str(exc)
-                        )
+                try:
+                    markets = await collector.load_markets_guarded()
+                    if isinstance(markets, dict):
+                        vmap: dict[str, list[str]] = {}
+                        for sym, market in markets.items():
+                            if not isinstance(market, dict):
+                                continue
+                            if (
+                                market.get("active") is False
+                                or market.get("spot") is False
+                                or ":" in sym
+                                or market.get("swap")
+                                or market.get("future")
+                            ):
+                                continue
+                            base = str(market.get("base") or "").strip().upper()
+                            quote = str(market.get("quote") or "").strip().upper()
+                            if not base or quote not in _DEFAULT_QUOTE_PRIORITY:
+                                continue
+                            pair_list = vmap.setdefault(base, [])
+                            if sym not in pair_list:
+                                pair_list.append(sym)
+                        for base, pair_list in vmap.items():
+                            pair_list.sort(
+                                key=lambda p: _DEFAULT_QUOTE_PRIORITY.index(p.split("/", 1)[1].upper())
+                                if "/" in p and p.split("/", 1)[1].upper() in _DEFAULT_QUOTE_PRIORITY
+                                else len(_DEFAULT_QUOTE_PRIORITY)
+                            )
+                        venue_pairs[venue_id] = vmap
+                except Exception as exc:
+                    self._logger.warning(
+                        "stage0_load_markets_failed", venue=venue_id, error=str(exc)
+                    )
 
                 if collector.cfg.coingecko_exchange_id:
                     try:
-                        tickers = await fetch_coingecko_exchange_tickers(
-                            cg_client,
-                            venue_name=venue_id,
-                            cg_exchange_id=collector.cfg.coingecko_exchange_id,
+                        tickers = await asyncio.wait_for(
+                            fetch_coingecko_exchange_tickers(
+                                cg_client,
+                                venue_name=venue_id,
+                                cg_exchange_id=collector.cfg.coingecko_exchange_id,
+                            ),
+                            timeout=20.0,
                         )
                         cg_exchange_tickers.extend(tickers)
                         vmap = venue_pairs.setdefault(venue_id, {})
                         for t in tickers:
                             base_u = t.base.strip().upper()
                             target_u = t.target.strip().upper()
-                            if base_u and target_u in _DEFAULT_QUOTE_PRIORITY and base_u not in vmap:
-                                vmap[base_u] = f"{base_u}/{target_u}"
+                            if base_u and target_u in _DEFAULT_QUOTE_PRIORITY:
+                                candidate_sym = f"{base_u}/{target_u}"
+                                pair_list = vmap.setdefault(base_u, [])
+                                if candidate_sym not in pair_list:
+                                    pair_list.append(candidate_sym)
                     except Exception as exc:
                         self._logger.warning(
                             "stage0_cg_tickers_failed", venue=venue_id, error=str(exc)
@@ -498,13 +626,14 @@ class MonitorPipeline:
         chain_info: ChainInfo,
         token_address: str,
         token_decimals: int,
+        anchor_sizes_usd: Sequence[float] | None = None,
     ) -> DexQuoteLadder | None:
         try:
             return await self.dex_quote.fetch_buy_ladder(
                 chain_info=chain_info,
                 token_address=token_address,
                 token_decimals=token_decimals,
-                anchor_sizes_usd=self.settings.thresholds.quote_anchor_sizes_usd,
+                anchor_sizes_usd=anchor_sizes_usd or self.settings.thresholds.quote_anchor_sizes_usd,
             )
         except Exception as exc:
             self._logger.warning("stage2_dex_buy_failed", chain=chain_info.chain_id, error=str(exc))
@@ -659,91 +788,6 @@ class MonitorPipeline:
         )
 
         ref_price = buy_q.ask_usd or buy_q.price_usd or sell_q.price_usd or 1.0
-        anchor_tokens = [
-            usd / ref_price for usd in thresholds.quote_anchor_sizes_usd if usd > 0.0 and ref_price > 0.0
-        ]
-
-        # Prepare concurrent Stage 2 tasks.
-        buy_book_task: Awaitable[tuple[OrderBookSnapshot | None, float]] | None = None
-        sell_book_task: Awaitable[tuple[OrderBookSnapshot | None, float]] | None = None
-        buy_dex_task: Awaitable[DexQuoteLadder | None] | None = None
-        sell_dex_task: Awaitable[DexQuoteLadder | None] | None = None
-        bridge_task: Awaitable[BridgeQuoteLadder | None] | None = None
-        goplus_task: Awaitable[SecurityReport | None] | None = None
-
-        if is_cex_buy:
-            buy_book_task = self._safe_fetch_cex_depth(
-                buy_q.venue_name,
-                buy_q.pool_or_pair,
-                _derive_quote_usd_rate(buy_q.pool_or_pair, coarse_quotes),
-                buy_cex_map.unit_multiplier if buy_cex_map else Decimal("1"),
-                now_ts,
-            )
-        elif buy_q.chain_id and buy_dex_map is not None:
-            b_chain = self.chain_registry.get_chain(buy_q.chain_id)
-            if b_chain is not None:
-                buy_dex_task = self._safe_fetch_dex_buy(
-                    b_chain, buy_dex_map.contract_address, buy_dex_map.decimals
-                )
-
-        if is_cex_sell:
-            sell_book_task = self._safe_fetch_cex_depth(
-                sell_q.venue_name,
-                sell_q.pool_or_pair,
-                _derive_quote_usd_rate(sell_q.pool_or_pair, coarse_quotes),
-                sell_cex_map.unit_multiplier if sell_cex_map else Decimal("1"),
-                now_ts,
-            )
-        elif sell_q.chain_id and sell_dex_map is not None:
-            s_chain = self.chain_registry.get_chain(sell_q.chain_id)
-            if s_chain is not None:
-                sell_dex_task = self._safe_fetch_dex_sell(
-                    s_chain, sell_dex_map.contract_address, sell_dex_map.decimals, anchor_tokens
-                )
-
-        if is_cross_chain and buy_dex_map is not None and sell_dex_map is not None:
-            from_chain = self.chain_registry.get_chain(candidate.transfer_chain_id or "")
-            to_chain = self.chain_registry.get_chain(candidate.dest_chain_id or "")
-            if from_chain is not None and to_chain is not None:
-                bridge_task = self._safe_fetch_bridge(
-                    from_chain=from_chain,
-                    to_chain=to_chain,
-                    from_token=buy_dex_map.contract_address,
-                    to_token=sell_dex_map.contract_address,
-                    from_decimals=buy_dex_map.decimals,
-                    to_decimals=sell_dex_map.decimals,
-                    anchor_token_amounts=anchor_tokens,
-                )
-
-        sec_chain_id = sell_q.chain_id or buy_q.chain_id or candidate.transfer_chain_id
-        sec_map = sell_dex_map or buy_dex_map or buy_cex_map or sell_cex_map
-        if sec_chain_id and sec_map is not None and sec_map.contract_address:
-            sec_chain = self.chain_registry.get_chain(sec_chain_id)
-            if sec_chain is not None:
-                goplus_task = self._safe_fetch_goplus(
-                    sec_chain,
-                    normalize_contract_address(sec_chain_id, sec_map.contract_address),
-                )
-
-        async def _noop(val: Any = None) -> Any:
-            return val
-
-        (
-            (buy_book, buy_cex_vol15m),
-            (sell_book, sell_cex_vol15m),
-            buy_dex_ladder,
-            sell_dex_ladder,
-            bridge_ladder,
-            security,
-        ) = await asyncio.gather(
-            buy_book_task if buy_book_task is not None else _noop((None, 0.0)),
-            sell_book_task if sell_book_task is not None else _noop((None, 0.0)),
-            buy_dex_task if buy_dex_task is not None else _noop(None),
-            sell_dex_task if sell_dex_task is not None else _noop(None),
-            bridge_task if bridge_task is not None else _noop(None),
-            goplus_task if goplus_task is not None else _noop(None),
-        )
-
         buy_fee_rate = (
             self._cex_cfg_by_id[buy_q.venue_name].taker_fee
             if is_cex_buy and buy_q.venue_name in self._cex_cfg_by_id
@@ -754,6 +798,146 @@ class MonitorPipeline:
             if is_cex_sell and sell_q.venue_name in self._cex_cfg_by_id
             else 0.0
         )
+
+        # Wave 1 (concurrent): CEX books, DEX buy ladder (with headroom), and GoPlus security.
+        buy_book_task: Awaitable[tuple[OrderBookSnapshot | None, float]] | None = None
+        sell_book_task: Awaitable[tuple[OrderBookSnapshot | None, float]] | None = None
+        buy_dex_task: Awaitable[DexQuoteLadder | None] | None = None
+        buy_goplus_task: Awaitable[SecurityReport | None] | None = None
+        sell_goplus_task: Awaitable[SecurityReport | None] | None = None
+
+        if is_cex_buy:
+            buy_collector = self._cex_by_id.get(buy_q.venue_name)
+            buy_rates = buy_collector.last_quote_usd_rates if buy_collector is not None else None
+            buy_book_task = self._safe_fetch_cex_depth(
+                buy_q.venue_name,
+                buy_q.pool_or_pair,
+                _derive_quote_usd_rate(buy_q.pool_or_pair, buy_rates, coarse_quotes),
+                buy_cex_map.unit_multiplier if buy_cex_map else Decimal("1"),
+                now_ts,
+            )
+        elif buy_q.chain_id and buy_dex_map is not None:
+            b_chain = self.chain_registry.get_chain(buy_q.chain_id)
+            if b_chain is not None:
+                buy_anchor_usd = [float(u) for u in thresholds.quote_anchor_sizes_usd if u > 0.0]
+                max_ladder = max((float(u) for u in thresholds.ladder_sizes_usd if u > 0.0), default=0.0)
+                if max_ladder > 0.0 and (not buy_anchor_usd or max_ladder >= max(buy_anchor_usd)):
+                    buy_anchor_usd.append(max_ladder * 1.05)
+                buy_dex_task = self._safe_fetch_dex_buy(
+                    b_chain,
+                    buy_dex_map.contract_address,
+                    buy_dex_map.decimals,
+                    anchor_sizes_usd=buy_anchor_usd,
+                )
+
+        if is_cex_sell:
+            sell_collector = self._cex_by_id.get(sell_q.venue_name)
+            sell_rates = sell_collector.last_quote_usd_rates if sell_collector is not None else None
+            sell_book_task = self._safe_fetch_cex_depth(
+                sell_q.venue_name,
+                sell_q.pool_or_pair,
+                _derive_quote_usd_rate(sell_q.pool_or_pair, sell_rates, coarse_quotes),
+                sell_cex_map.unit_multiplier if sell_cex_map else Decimal("1"),
+                now_ts,
+            )
+
+        if is_cross_chain:
+            if buy_dex_map is not None and buy_dex_map.chain_id and buy_dex_map.contract_address:
+                b_sec_chain = self.chain_registry.get_chain(buy_dex_map.chain_id)
+                if b_sec_chain is not None:
+                    buy_goplus_task = self._safe_fetch_goplus(
+                        b_sec_chain,
+                        normalize_contract_address(buy_dex_map.chain_id, buy_dex_map.contract_address),
+                    )
+            if sell_dex_map is not None and sell_dex_map.chain_id and sell_dex_map.contract_address:
+                s_sec_chain = self.chain_registry.get_chain(sell_dex_map.chain_id)
+                if s_sec_chain is not None:
+                    sell_goplus_task = self._safe_fetch_goplus(
+                        s_sec_chain,
+                        normalize_contract_address(sell_dex_map.chain_id, sell_dex_map.contract_address),
+                    )
+        else:
+            sec_map = next(
+                (
+                    m
+                    for m in (sell_dex_map, buy_dex_map, buy_cex_map, sell_cex_map)
+                    if m is not None and m.chain_id and m.contract_address
+                ),
+                None,
+            )
+            if sec_map is not None:
+                sec_chain = self.chain_registry.get_chain(sec_map.chain_id)
+                if sec_chain is not None:
+                    sell_goplus_task = self._safe_fetch_goplus(
+                        sec_chain,
+                        normalize_contract_address(sec_map.chain_id, sec_map.contract_address),
+                    )
+
+        async def _noop(val: Any = None) -> Any:
+            return val
+
+        (
+            (buy_book, buy_cex_vol15m),
+            (sell_book, sell_cex_vol15m),
+            buy_dex_ladder,
+            buy_sec,
+            sell_sec,
+        ) = await asyncio.gather(
+            buy_book_task if buy_book_task is not None else _noop((None, 0.0)),
+            sell_book_task if sell_book_task is not None else _noop((None, 0.0)),
+            buy_dex_task if buy_dex_task is not None else _noop(None),
+            buy_goplus_task if buy_goplus_task is not None else _noop(None),
+            sell_goplus_task if sell_goplus_task is not None else _noop(None),
+        )
+        security = _merge_security_reports(buy_sec, sell_sec) if is_cross_chain else sell_sec
+
+        # Wave 2 (dependency-aware): derive actual token anchors from Wave 1 buy output.
+        buy_token_anchors = _derive_buy_token_anchors(
+            is_cex_buy=is_cex_buy,
+            buy_book=buy_book,
+            buy_dex_ladder=buy_dex_ladder,
+            buy_fee_rate=buy_fee_rate,
+            quote_anchor_sizes_usd=thresholds.quote_anchor_sizes_usd,
+            ladder_sizes_usd=thresholds.ladder_sizes_usd,
+            ref_price=ref_price,
+        )
+
+        bridge_ladder: BridgeQuoteLadder | None = None
+        if is_cross_chain and buy_dex_map is not None and sell_dex_map is not None and buy_token_anchors:
+            from_chain = self.chain_registry.get_chain(candidate.transfer_chain_id or "")
+            to_chain = self.chain_registry.get_chain(candidate.dest_chain_id or "")
+            if from_chain is not None and to_chain is not None:
+                bridge_ladder = await self._safe_fetch_bridge(
+                    from_chain=from_chain,
+                    to_chain=to_chain,
+                    from_token=buy_dex_map.contract_address,
+                    to_token=sell_dex_map.contract_address,
+                    from_decimals=buy_dex_map.decimals,
+                    to_decimals=sell_dex_map.decimals,
+                    anchor_token_amounts=buy_token_anchors,
+                )
+
+        sell_dex_ladder: DexQuoteLadder | None = None
+        if not is_cex_sell and sell_q.chain_id and sell_dex_map is not None:
+            s_chain = self.chain_registry.get_chain(sell_q.chain_id)
+            if s_chain is not None:
+                if is_cross_chain and bridge_ladder is not None and bridge_ladder.tiers:
+                    br_outs = sorted(
+                        {t.to_amount_tokens for t in bridge_ladder.tiers if t.to_amount_tokens > 0.0}
+                    )
+                    sell_token_anchors = (
+                        [*br_outs, br_outs[-1] * 1.10] if br_outs else buy_token_anchors
+                    )
+                else:
+                    sell_token_anchors = buy_token_anchors
+
+                if sell_token_anchors:
+                    sell_dex_ladder = await self._safe_fetch_dex_sell(
+                        s_chain,
+                        sell_dex_map.contract_address,
+                        sell_dex_map.decimals,
+                        sell_token_anchors,
+                    )
 
         ctx = ExecutionContext(
             buy_book=buy_book,
@@ -824,7 +1008,7 @@ class MonitorPipeline:
         else:
             trigger_spread_pct = -1.0
 
-        risk_flags = security.risk_flags if security is not None else []
+        risk_flags = security.risk_flags if security is not None else ["GOPLUS_UNAVAILABLE"]
 
         # Mandatory GoPlus hard-reject before FSM/AI/webhook.
         if security is not None and security.hard_reject:
@@ -1007,6 +1191,7 @@ class MonitorPipeline:
         poll_interval = max(0.0, self.settings.scheduler.poll_interval_s)
 
         while max_cycles is None or len(summaries) < max_cycles:
+            cycle_start = time.monotonic()
             try:
                 summary = await self.run_cycle()
                 summaries.append(summary)
@@ -1028,19 +1213,25 @@ class MonitorPipeline:
             if max_cycles is not None and len(summaries) >= max_cycles:
                 break
             if poll_interval > 0.0:
-                await asyncio.sleep(poll_interval)
+                remaining = max(0.0, poll_interval - (time.monotonic() - cycle_start))
+                if remaining > 0.0:
+                    await asyncio.sleep(remaining)
 
         return summaries
 
     async def close(self) -> None:
         """Flush buffered Parquet datasets and close all collector sessions."""
-        await self.sink.flush_all()
-        for collector in self.cex_collectors:
-            await collector.close()
-        await self.dex_screener.close()
-        await self.dex_quote.close()
-        await self.bridge_collector.close()
-        await self.goplus_collector.close()
+        try:
+            await self.sink.flush_all()
+        finally:
+            collectors = [
+                *self.cex_collectors,
+                self.dex_screener,
+                self.dex_quote,
+                self.bridge_collector,
+                self.goplus_collector,
+            ]
+            await asyncio.gather(*(c.close() for c in collectors), return_exceptions=True)
 
 
 class _ReplayExchangeClient:
@@ -1298,23 +1489,29 @@ class FixturePipelineFactory:
 
         dex_screener = DexScreenerCollector(
             client=httpx.AsyncClient(transport=httpx.MockTransport(_dexscreener_handler)),
+            owns_client=True,
             max_retries=0,
         )
         dex_quote = DexQuoteCollector(
             client=httpx.AsyncClient(transport=httpx.MockTransport(_dex_quote_handler)),
+            owns_client=True,
             max_retries=0,
         )
         bridge_collector = LifiBridgeCollector(
             client=httpx.AsyncClient(transport=httpx.MockTransport(_bridge_handler)),
+            owns_client=True,
             max_retries=0,
         )
         goplus_collector = GoPlusSecurityCollector(
             client=httpx.AsyncClient(transport=httpx.MockTransport(_goplus_handler)),
-            max_combined_tax_threshold=settings.thresholds.max_combined_tax,
+            owns_client=True,
             max_retries=0,
+            max_combined_tax_threshold=settings.thresholds.max_combined_tax,
         )
 
         data_dir = Path(settings.storage.data_dir)
+        if not data_dir.is_absolute() and repo_root is not None:
+            data_dir = repo_root / data_dir
         sink = BufferedParquetSink(
             base_dir=data_dir,
             max_rows=settings.storage.max_buffer_rows,

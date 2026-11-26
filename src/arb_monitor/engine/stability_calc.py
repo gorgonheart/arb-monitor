@@ -6,11 +6,15 @@ from datetime import datetime, timedelta, timezone
 from arb_monitor.models.analysis import StabilityMetrics
 
 
+def _ensure_utc(ts: datetime) -> datetime:
+    if ts.tzinfo is None:
+        return ts.replace(tzinfo=timezone.utc)
+    return ts.astimezone(timezone.utc)
+
+
 def _utc_minute_bucket(ts: datetime) -> datetime:
     """Truncate timestamp to whole UTC minute."""
-    if ts.tzinfo is not None:
-        ts = ts.astimezone(timezone.utc)
-    return ts.replace(second=0, microsecond=0)
+    return _ensure_utc(ts).replace(second=0, microsecond=0)
 
 
 def compute_stability_metrics(
@@ -22,8 +26,9 @@ def compute_stability_metrics(
     coarse_threshold_pct: float = 0.15,
 ) -> StabilityMetrics:
     """Compute consecutive spread duration, 10m OLS decay slope, and sell-turnover warning."""
+    normalized_series = [(_ensure_utc(ts), spread_pct) for ts, spread_pct in spread_series]
     bucket_map: dict[datetime, float] = {}
-    for ts, spread_pct in sorted(spread_series, key=lambda item: item[0]):
+    for ts, spread_pct in sorted(normalized_series, key=lambda item: item[0]):
         bucket_map[_utc_minute_bucket(ts)] = spread_pct
 
     now_bucket = _utc_minute_bucket(now_ts)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from typing import Literal
 
@@ -11,6 +11,12 @@ from pydantic import BaseModel
 from arb_monitor.models import AIVerdictLabel
 
 RouteKey = tuple[str, str, str]
+
+
+def _ensure_utc(ts: datetime) -> datetime:
+    if ts.tzinfo is None:
+        return ts.replace(tzinfo=timezone.utc)
+    return ts.astimezone(timezone.utc)
 
 
 class AnomalyState(StrEnum):
@@ -71,12 +77,13 @@ class AnomalyFSM:
         now_ts: datetime,
     ) -> FSMDecision:
         """Evaluate whether a verified candidate should invoke the Stage 3 AI analyst."""
+        now_utc = _ensure_utc(now_ts)
         entry = self._entries.get(key)
         if entry is None or entry.state == AnomalyState.RESOLVED:
             entry = RouteStateEntry(
                 state=AnomalyState.NEW,
-                first_seen_ts=now_ts,
-                last_seen_ts=now_ts,
+                first_seen_ts=now_utc,
+                last_seen_ts=now_utc,
             )
             entry.state = AnomalyState.VERIFYING
             entry.state = AnomalyState.AI_PENDING
@@ -87,12 +94,12 @@ class AnomalyFSM:
                 reason="new_or_reopened",
             )
 
-        entry.last_seen_ts = now_ts
+        entry.last_seen_ts = now_utc
 
         if (
             entry.state == AnomalyState.COOLDOWN
             and entry.cooldown_until_ts is not None
-            and now_ts < entry.cooldown_until_ts
+            and now_utc < _ensure_utc(entry.cooldown_until_ts)
         ):
             if entry.last_alerted_spread_pct is not None:
                 # Round difference to avoid IEEE-754 float edge misses like 0.35 - 0.25 < 0.10.
@@ -126,17 +133,18 @@ class AnomalyFSM:
         now_ts: datetime,
     ) -> AnomalyState:
         """Record the Stage 3 AI outcome and transition the route into cooldown."""
+        now_utc = _ensure_utc(now_ts)
         entry = self._entries.get(key)
         if entry is None:
             entry = RouteStateEntry(
                 state=AnomalyState.AI_PENDING,
-                first_seen_ts=now_ts,
-                last_seen_ts=now_ts,
+                first_seen_ts=now_utc,
+                last_seen_ts=now_utc,
             )
             self._entries[key] = entry
 
-        entry.last_seen_ts = now_ts
-        entry.last_ai_ts = now_ts
+        entry.last_seen_ts = now_utc
+        entry.last_ai_ts = now_utc
         entry.last_alerted_spread_pct = current_net_spread_pct
         entry.last_ai_verdict = ai_verdict
 
@@ -148,7 +156,7 @@ class AnomalyFSM:
             if ai_verdict == "UNCERTAIN"
             else self.cooldown_minutes
         )
-        entry.cooldown_until_ts = now_ts + timedelta(minutes=duration)
+        entry.cooldown_until_ts = now_utc + timedelta(minutes=duration)
         entry.state = AnomalyState.COOLDOWN
         return AnomalyState.COOLDOWN
 
@@ -158,12 +166,13 @@ class AnomalyFSM:
         now_ts: datetime,
     ) -> list[RouteKey]:
         """Resolve tracked routes absent for at least resolve_after_minutes."""
+        now_utc = _ensure_utc(now_ts)
         threshold = timedelta(minutes=self.resolve_after_minutes)
         resolved: list[RouteKey] = []
         for key, entry in self._entries.items():
             if entry.state == AnomalyState.RESOLVED or key in active_keys:
                 continue
-            if (now_ts - entry.last_seen_ts) >= threshold:
+            if (now_utc - _ensure_utc(entry.last_seen_ts)) >= threshold:
                 entry.state = AnomalyState.RESOLVED
                 resolved.append(key)
         return resolved

@@ -69,6 +69,7 @@ class GoPlusSecurityCollector(AbstractBaseCollector):
         retry_wait_max_s: float = 1.5,
         max_combined_tax_threshold: float = 0.15,
         client: httpx.AsyncClient | None = None,
+        owns_client: bool | None = None,
     ) -> None:
         super().__init__(
             name="goplus",
@@ -81,6 +82,7 @@ class GoPlusSecurityCollector(AbstractBaseCollector):
             retry_wait_min_s=retry_wait_min_s,
             retry_wait_max_s=retry_wait_max_s,
             client=client,
+            owns_client=owns_client,
         )
         self.base_url = base_url.rstrip("/")
         self.max_combined_tax_threshold = max_combined_tax_threshold
