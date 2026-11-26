@@ -1,0 +1,230 @@
+"""Telegram and Feishu webhook formatting and async alert dispatch."""
+
+from __future__ import annotations
+
+import ssl
+from typing import Any
+
+import httpx
+import structlog
+
+from arb_monitor.config import WebhookConfig
+from arb_monitor.models import AIDiligenceResult, AnomalyCandidate
+
+_SHARED_SSL_CONTEXT: ssl.SSLContext | None = None
+
+
+def _get_shared_ssl_context() -> ssl.SSLContext:
+    global _SHARED_SSL_CONTEXT
+    if _SHARED_SSL_CONTEXT is None:
+        _SHARED_SSL_CONTEXT = httpx.create_ssl_context()
+    return _SHARED_SSL_CONTEXT
+
+
+def _build_card_sections(
+    candidate: AnomalyCandidate,
+    ai_verdict: str,
+    diligence: AIDiligenceResult | None,
+) -> dict[str, Any]:
+    """Assemble shared quantitative and AI fields for Telegram and Feishu cards."""
+    raw = candidate.raw_candidate
+    cap = candidate.capacity
+    stab = candidate.stability
+    sec = candidate.security
+
+    buy_vol, sell_vol = stab.bilateral_turnover_15m_usd
+    turnover_badge = " [LOW_SELL_TURNOVER_WARNING]" if stab.low_sell_turnover_warning else ""
+
+    if sec is None:
+        goplus_summary = "UNAVAILABLE"
+    else:
+        flags = ", ".join(sec.risk_flags) if sec.risk_flags else "NONE"
+        goplus_summary = (
+            f"{flags} (buy={sec.buy_tax * 100:.1f}%, "
+            f"sell={sec.sell_tax * 100:.1f}%, "
+            f"transfer={sec.effective_transfer_tax * 100:.1f}%)"
+        )
+
+    if diligence is None:
+        ai_header = "[UNCERTAIN — Manual Review Required]"
+        ai_lines = [
+            f"- AI Verdict: `{ai_verdict}` {ai_header}",
+            "- Evidence: Automated AI due diligence unavailable; inspect venue wallets and pool depth manually.",
+        ]
+        checklist = [
+            "Verify buy-venue withdrawal and sell-venue deposit status",
+            "Inspect live orderbook depth and recent 15m trades",
+        ]
+    else:
+        red_flags = ", ".join(diligence.red_flags) if diligence.red_flags else "None"
+        ai_lines = [
+            f"- AI Verdict: `{ai_verdict}` / `{diligence.verdict}` (Risk Score: {diligence.risk_score}/10)",
+            f"- Root Cause: `{diligence.root_cause_category}` | Rec. Max Capital: ${diligence.recommended_max_capital_usd:,.0f}",
+            f"- Red Flags: {red_flags}",
+            f"- Evidence: {diligence.evidence_summary}",
+        ]
+        checklist = diligence.verification_checklist_for_human or [
+            "Confirm deposit/withdraw routes before execution"
+        ]
+
+    title = (
+        f"[{ai_verdict}] {raw.symbol} ({raw.buy_quote.venue_name} -> {raw.sell_quote.venue_name}) "
+        f"+{candidate.trigger_net_spread_pct * 100:.2f}% Net"
+    )
+    quant_lines = [
+        f"- Asset: `{raw.symbol}` (`{raw.canonical_id}`) | Route: `{raw.buy_quote.venue_name} -> {raw.sell_quote.venue_name}` ({raw.route_type})",
+        f"- Net Spread: **{candidate.trigger_net_spread_pct * 100:.2f}%** (Raw: {raw.raw_spread_pct * 100:.2f}%)",
+        f"- Optimal Size: **${cap.optimal_size_usd:,.0f}** ({cap.sweet_spot_label}) | Max Profit: **${cap.max_single_profit_usd:,.2f}**",
+        f"- Stability (60m): {stab.consecutive_duration_min} min | 10m Decay Slope: {stab.decay_slope_10m:+.4f}",
+        f"- 15m Turnover: Buy ${buy_vol:,.0f} / Sell ${sell_vol:,.0f}{turnover_badge}",
+        f"- GoPlus Security: {goplus_summary}",
+    ]
+    return {
+        "title": title,
+        "quant_lines": quant_lines,
+        "ai_lines": ai_lines,
+        "checklist": checklist,
+    }
+
+
+def format_telegram_markdown(
+    candidate: AnomalyCandidate,
+    ai_verdict: str,
+    diligence: AIDiligenceResult | None,
+) -> str:
+    """Format a concise Telegram Markdown alert card."""
+    sections = _build_card_sections(candidate, ai_verdict, diligence)
+    checklist_lines = [f"  - [ ] {item}" for item in sections["checklist"]]
+    lines = [
+        f"*{sections['title']}*",
+        "",
+        *sections["quant_lines"],
+        *sections["ai_lines"],
+        "- Verification Checklist:",
+        *checklist_lines,
+    ]
+    return "\n".join(lines)
+
+
+def format_feishu_card(
+    candidate: AnomalyCandidate,
+    ai_verdict: str,
+    diligence: AIDiligenceResult | None,
+) -> dict[str, Any]:
+    """Format a Feishu interactive webhook card payload."""
+    sections = _build_card_sections(candidate, ai_verdict, diligence)
+    checklist_lines = [f"- [ ] {item}" for item in sections["checklist"]]
+    body_md = "\n".join(
+        [
+            *sections["quant_lines"],
+            *sections["ai_lines"],
+            "**Verification Checklist**",
+            *checklist_lines,
+        ]
+    )
+    template_color = (
+        "green"
+        if ai_verdict == "OPPORTUNITY"
+        else ("red" if ai_verdict == "TRAP" else "orange")
+    )
+    return {
+        "msg_type": "interactive",
+        "card": {
+            "config": {"wide_screen_mode": True},
+            "header": {
+                "title": {"tag": "plain_text", "content": sections["title"]},
+                "template": template_color,
+            },
+            "elements": [
+                {"tag": "markdown", "content": body_md},
+            ],
+        },
+    }
+
+
+class WebhookNotifier:
+    """Dispatches formatted arbitrage alerts to Telegram and Feishu webhooks."""
+
+    def __init__(self, config: WebhookConfig, proxy: str | None = None) -> None:
+        self.config = config
+        self.proxy = proxy
+        self._logger = structlog.get_logger().bind(component="webhook_notifier")
+
+    def should_notify(self, ai_verdict: str) -> bool:
+        """Return True if the verdict label passes notification policy."""
+        if ai_verdict == "OPPORTUNITY":
+            return True
+        if ai_verdict == "TRAP":
+            return bool(self.config.alert_on_traps)
+        if ai_verdict == "UNCERTAIN":
+            return bool(self.config.alert_on_uncertain)
+        return False
+
+    async def _post_json(
+        self,
+        client: httpx.AsyncClient,
+        channel: str,
+        url: str,
+        payload: dict[str, Any],
+    ) -> bool:
+        try:
+            resp = await client.post(url, json=payload)
+            if 200 <= resp.status_code < 300:
+                return True
+            self._logger.warning(
+                "webhook_http_error",
+                channel=channel,
+                status_code=resp.status_code,
+                body=resp.text[:200],
+            )
+            return False
+        except Exception as exc:
+            self._logger.warning(
+                "webhook_dispatch_failed",
+                channel=channel,
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
+            return False
+
+    async def dispatch(
+        self,
+        candidate: AnomalyCandidate,
+        ai_verdict: str,
+        diligence: AIDiligenceResult | None,
+    ) -> list[bool]:
+        """Dispatch alerts to configured webhooks, returning per-channel success booleans."""
+        if not self.should_notify(ai_verdict):
+            return []
+
+        targets: list[tuple[str, str, dict[str, Any]]] = []
+        if self.config.telegram_bot_token and self.config.telegram_chat_id:
+            tg_url = f"https://api.telegram.org/bot{self.config.telegram_bot_token}/sendMessage"
+            tg_payload = {
+                "chat_id": self.config.telegram_chat_id,
+                "text": format_telegram_markdown(candidate, ai_verdict, diligence),
+                "parse_mode": "Markdown",
+            }
+            targets.append(("telegram", tg_url, tg_payload))
+
+        if self.config.feishu_webhook_url:
+            targets.append(
+                (
+                    "feishu",
+                    self.config.feishu_webhook_url,
+                    format_feishu_card(candidate, ai_verdict, diligence),
+                )
+            )
+
+        if not targets:
+            return []
+
+        outcomes: list[bool] = []
+        async with httpx.AsyncClient(
+            proxy=self.proxy,
+            timeout=10.0,
+            verify=_get_shared_ssl_context(),
+        ) as client:
+            for channel, url, payload in targets:
+                outcomes.append(await self._post_json(client, channel, url, payload))
+        return outcomes
