@@ -1,7 +1,7 @@
 # Web3 Cross-Venue Arbitrage Monitor & AI Anomaly Analyst (Phase 1) — Architecture Design
 
 > **Date**: `2026-11-26`
-> **Repository**: `d:/alphaonline/arb-monitor` (standalone Git repository, excluded from parent `d:/alphaonline` via `.git/info/exclude`)
+> **Repository**: `E:/arbitrage` (standalone Git repository)
 > **Canonical Spec**: [docs/SPEC.md](../../SPEC.md)
 > **Execution Split**: Carbon (`Gemini 4 Carbon High`) authors design/plan and performs per-task + final code reviews; `agy-b --model gemini-4-hydrogen-high` executes TDD tasks in `conda alpha311`.
 
@@ -40,7 +40,7 @@ Phase 1 builds an **observation-only**, high-coverage data & anomaly intelligenc
 - **NEVER** allow LLM prompts or outputs to compute or override raw/net spreads, fees, capacities, or stability numbers.
 - **NEVER** join CEX and DEX assets by `symbol` when contract addresses are missing or mismatched, and never merge native vs. bridged tokens (`USDC` vs `USDC.e`).
 - **NEVER** upgrade or downgrade pre-locked packages in shared `conda alpha311` (`numpy 2.0.2`, `pandas 2.2.3`, `polars 1.36.1`, `pyarrow 17.0.0`, `ccxt 4.5.53`, `xbx-py11 0.1.23`, `pydantic 2.11.7`, `httpx 0.27.2`).
-- **NEVER** touch or commit into the parent `d:/alphaonline` repository.
+- **NEVER** modify external repositories outside `E:/arbitrage`.
 
 ---
 
@@ -65,10 +65,10 @@ Phase 1 builds an **observation-only**, high-coverage data & anomaly intelligenc
 ## 4. Binding Design Decisions & Spec Rulings
 
 1. **Workspace & Packaging**:
-   - Standalone Git repository at `d:/alphaonline/arb-monitor` using `src/` layout (`pyproject.toml` with `setuptools`, `pythonpath = ["src"]` in pytest config so tests run cleanly via `PYTHONPATH=src` or editable metadata without altering `alpha311` global packages).
+   - Standalone Git repository at `E:/arbitrage` using `src/` layout (`pyproject.toml` with `setuptools`, `pythonpath = ["src"]` in pytest config so tests run cleanly via `PYTHONPATH=src` or editable metadata without altering `alpha311` global packages).
    - Standard test command on Windows:
      ```powershell
-     $env:PYTHONPATH="d:/alphaonline/arb-monitor/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest -q -p no:cacheprovider --basetemp=d:/alphaonline/arb-monitor/.tmp-pytest
+     $env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest -q -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest
      ```
 
 2. **Initial Venue & Chain Convergence (`config/settings.example.yaml` & `config/chain_registry.yaml`)**:

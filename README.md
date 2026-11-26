@@ -37,7 +37,7 @@ Copy or customize [`config/settings.example.yaml`](config/settings.example.yaml)
 Replays the multi-minute fixture bundle in `tests/fixtures/recorded_market_bundle.json` with zero live network calls, flushes Parquet artifacts, and prints rendered alert cards:
 
 ```powershell
-$env:PYTHONPATH="d:/alphaonline/arb-monitor/src"
+$env:PYTHONPATH="E:/arbitrage/src"
 & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.main --once --dry-run --config config/settings.example.yaml --data-dir .tmp-pytest/dryrun
 ```
 
@@ -46,7 +46,7 @@ $env:PYTHONPATH="d:/alphaonline/arb-monitor/src"
 Single cycle or continuous polling (strictly read-only, no order placement or private keys):
 
 ```powershell
-$env:PYTHONPATH="d:/alphaonline/arb-monitor/src"
+$env:PYTHONPATH="E:/arbitrage/src"
 & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.main --once --config config/settings.example.yaml
 ```
 
@@ -77,6 +77,6 @@ print(
 ## Running Tests
 
 ```powershell
-$env:PYTHONPATH="d:/alphaonline/arb-monitor/src"
-& "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest -q -p no:cacheprovider --basetemp=d:/alphaonline/arb-monitor/.tmp-pytest
+$env:PYTHONPATH="E:/arbitrage/src"
+& "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest -q -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest
 ```

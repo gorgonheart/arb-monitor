@@ -15,11 +15,11 @@
 - **Observation-Only Invariant**: Zero private keys, zero trading/withdrawal write calls, read-only endpoints only.
 - **Deterministic Math Invariant**: All spread, slippage, fee, tax, capacity, and stability calculations live exclusively in `src/arb_monitor/engine/` with zero network or disk I/O; LLM never computes spreads.
 - **Repository & Environment Isolation**:
-  - Working repository root: `d:/alphaonline/arb-monitor` (independent Git repo; NEVER run `git` commands in or modify files outside `d:/alphaonline/arb-monitor`).
+  - Working repository root: `E:/arbitrage` (independent Git repo; NEVER run `git` commands in or modify files outside `E:/arbitrage`).
   - Python interpreter: `C:/Users/Administrator/miniconda3/envs/alpha311/python.exe` (NEVER run `pip install` or modify environment packages during tasks).
-  - Standard pytest command from `d:/alphaonline/arb-monitor`:
+  - Standard pytest command from `E:/arbitrage`:
     ```powershell
-    $env:PYTHONPATH="d:/alphaonline/arb-monitor/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest -q -p no:cacheprovider --basetemp=d:/alphaonline/arb-monitor/.tmp-pytest
+    $env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest -q -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest
     ```
 - **Address Casing & CAIP-2 Rule**: EVM (`eip155:*`) contract addresses MUST be normalized to lowercase `0x...`; Solana (`solana:mainnet`) mint addresses MUST preserve exact Base58 case.
 - **Canonical Constants**:
@@ -167,7 +167,7 @@ def test_settings_example_loads_initial_4_cexs_and_4_chains():
 
 - [ ] **Step 2: Run pytest to verify RED failure**
 
-Run: `$env:PYTHONPATH="d:/alphaonline/arb-monitor/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest tests/unit/test_models_and_chain_normalizer.py -q -p no:cacheprovider --basetemp=d:/alphaonline/arb-monitor/.tmp-pytest`
+Run: `$env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest tests/unit/test_models_and_chain_normalizer.py -q -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest`
 Expected: FAIL with `ModuleNotFoundError: No module named 'arb_monitor'`
 
 - [ ] **Step 3: Implement `config/*.yaml`, `config.py`, `models/*.py`, and `mapping/chain_normalizer.py`**
@@ -179,14 +179,14 @@ Key requirements:
 
 - [ ] **Step 4: Run pytest to verify GREEN**
 
-Run: `$env:PYTHONPATH="d:/alphaonline/arb-monitor/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest -q -p no:cacheprovider --basetemp=d:/alphaonline/arb-monitor/.tmp-pytest`
+Run: `$env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest -q -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest`
 Expected: PASS (`4 passed`)
 
 - [ ] **Step 5: Commit Task 1**
 
 ```powershell
-git -C d:/alphaonline/arb-monitor add .gitignore pyproject.toml config/ src/arb_monitor/ tests/unit/test_models_and_chain_normalizer.py
-git -C d:/alphaonline/arb-monitor commit -m "feat(models): add config, chain normalizer, and Pydantic v2 domain contracts"
+git -C E:/arbitrage add .gitignore pyproject.toml config/ src/arb_monitor/ tests/unit/test_models_and_chain_normalizer.py
+git -C E:/arbitrage commit -m "feat(models): add config, chain normalizer, and Pydantic v2 domain contracts"
 ```
 
 ---
@@ -231,7 +231,7 @@ Cover all Milestone 1 acceptance cases + Review Focus #2:
 
 - [ ] **Step 2: Run pytest to verify RED**
 
-Run: `$env:PYTHONPATH="d:/alphaonline/arb-monitor/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest tests/unit/test_engine_math.py -q -p no:cacheprovider --basetemp=d:/alphaonline/arb-monitor/.tmp-pytest`
+Run: `$env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest tests/unit/test_engine_math.py -q -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest`
 Expected: FAIL with `ModuleNotFoundError`
 
 - [ ] **Step 3: Implement `normalizer.py`, `coarse_scanner.py`, `spread_calc.py`, `capacity_calc.py`, and `stability_calc.py`**
@@ -242,14 +242,14 @@ Key implementation details:
 
 - [ ] **Step 4: Run full pytest suite to verify GREEN**
 
-Run: `$env:PYTHONPATH="d:/alphaonline/arb-monitor/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest -q -p no:cacheprovider --basetemp=d:/alphaonline/arb-monitor/.tmp-pytest`
+Run: `$env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest -q -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest`
 Expected: PASS
 
 - [ ] **Step 5: Commit Task 2**
 
 ```powershell
-git -C d:/alphaonline/arb-monitor add src/arb_monitor/engine/ tests/unit/test_engine_math.py
-git -C d:/alphaonline/arb-monitor commit -m "feat(engine): implement pure USD normalizer, coarse scanner, flow spread, capacity, and stability math"
+git -C E:/arbitrage add src/arb_monitor/engine/ tests/unit/test_engine_math.py
+git -C E:/arbitrage commit -m "feat(engine): implement pure USD normalizer, coarse scanner, flow spread, capacity, and stability math"
 ```
 
 ---
@@ -287,7 +287,7 @@ Must verify:
 
 - [ ] **Step 2: Run pytest to verify RED**
 
-Run: `$env:PYTHONPATH="d:/alphaonline/arb-monitor/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest tests/unit/test_mapping_builder.py -q -p no:cacheprovider --basetemp=d:/alphaonline/arb-monitor/.tmp-pytest`
+Run: `$env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest tests/unit/test_mapping_builder.py -q -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest`
 Expected: FAIL with `ModuleNotFoundError`
 
 - [ ] **Step 3: Implement `mapping/sources.py` and `mapping/builder.py`**
@@ -299,14 +299,14 @@ Key implementation details:
 
 - [ ] **Step 4: Run full pytest suite to verify GREEN**
 
-Run: `$env:PYTHONPATH="d:/alphaonline/arb-monitor/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest -q -p no:cacheprovider --basetemp=d:/alphaonline/arb-monitor/.tmp-pytest`
+Run: `$env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest -q -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest`
 Expected: PASS
 
 - [ ] **Step 5: Commit Task 3**
 
 ```powershell
-git -C d:/alphaonline/arb-monitor add src/arb_monitor/mapping/ tests/unit/test_mapping_builder.py
-git -C d:/alphaonline/arb-monitor commit -m "feat(mapping): implement anti-scam cross-venue asset mapping builder and Parquet persistence"
+git -C E:/arbitrage add src/arb_monitor/mapping/ tests/unit/test_mapping_builder.py
+git -C E:/arbitrage commit -m "feat(mapping): implement anti-scam cross-venue asset mapping builder and Parquet persistence"
 ```
 
 ---
@@ -358,7 +358,7 @@ Must verify Milestone 3 acceptance criteria + Review Focus #3:
 
 - [ ] **Step 2: Run pytest to verify RED**
 
-Run: `$env:PYTHONPATH="d:/alphaonline/arb-monitor/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest tests/unit/test_collectors_and_storage.py -q -p no:cacheprovider --basetemp=d:/alphaonline/arb-monitor/.tmp-pytest`
+Run: `$env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest tests/unit/test_collectors_and_storage.py -q -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest`
 Expected: FAIL with `ModuleNotFoundError`
 
 - [ ] **Step 3: Implement `collectors/*` and `storage/*`**
@@ -369,14 +369,14 @@ Key implementation details:
 
 - [ ] **Step 4: Run full pytest suite to verify GREEN**
 
-Run: `$env:PYTHONPATH="d:/alphaonline/arb-monitor/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest -q -p no:cacheprovider --basetemp=d:/alphaonline/arb-monitor/.tmp-pytest`
+Run: `$env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest -q -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest`
 Expected: PASS
 
 - [ ] **Step 5: Commit Task 4**
 
 ```powershell
-git -C d:/alphaonline/arb-monitor add src/arb_monitor/collectors/ src/arb_monitor/storage/ tests/unit/test_collectors_and_storage.py
-git -C d:/alphaonline/arb-monitor commit -m "feat(io): add fault-isolated async collectors, buffered Hive Parquet sink, and DuckDB repository"
+git -C E:/arbitrage add src/arb_monitor/collectors/ src/arb_monitor/storage/ tests/unit/test_collectors_and_storage.py
+git -C E:/arbitrage commit -m "feat(io): add fault-isolated async collectors, buffered Hive Parquet sink, and DuckDB repository"
 ```
 
 ---
@@ -419,21 +419,21 @@ Must verify Milestone 4 acceptance criteria + Review Focus #4 & #5:
 
 - [ ] **Step 2: Run pytest to verify RED**
 
-Run: `$env:PYTHONPATH="d:/alphaonline/arb-monitor/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest tests/unit/test_fsm_ai_and_webhook.py -q -p no:cacheprovider --basetemp=d:/alphaonline/arb-monitor/.tmp-pytest`
+Run: `$env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest tests/unit/test_fsm_ai_and_webhook.py -q -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest`
 Expected: FAIL with `ModuleNotFoundError`
 
 - [ ] **Step 3: Implement `state/anomaly_fsm.py`, `ai/prompts.py`, `ai/analyst.py`, and `notifier/webhook.py`**
 
 - [ ] **Step 4: Run full pytest suite to verify GREEN**
 
-Run: `$env:PYTHONPATH="d:/alphaonline/arb-monitor/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest -q -p no:cacheprovider --basetemp=d:/alphaonline/arb-monitor/.tmp-pytest`
+Run: `$env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest -q -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest`
 Expected: PASS
 
 - [ ] **Step 5: Commit Task 5**
 
 ```powershell
-git -C d:/alphaonline/arb-monitor add src/arb_monitor/state/ src/arb_monitor/ai/ src/arb_monitor/notifier/ tests/unit/test_fsm_ai_and_webhook.py
-git -C d:/alphaonline/arb-monitor commit -m "feat(stage3): add anomaly cooldown FSM, LLM due-diligence analyst, and Telegram/Feishu webhooks"
+git -C E:/arbitrage add src/arb_monitor/state/ src/arb_monitor/ai/ src/arb_monitor/notifier/ tests/unit/test_fsm_ai_and_webhook.py
+git -C E:/arbitrage commit -m "feat(stage3): add anomaly cooldown FSM, LLM due-diligence analyst, and Telegram/Feishu webhooks"
 ```
 
 ---
@@ -470,7 +470,7 @@ Must verify Milestone 5 acceptance criteria + Section 四 Item 3:
 
 - [ ] **Step 2: Run pytest to verify RED**
 
-Run: `$env:PYTHONPATH="d:/alphaonline/arb-monitor/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest tests/integration/test_end_to_end_pipeline.py -q -p no:cacheprovider --basetemp=d:/alphaonline/arb-monitor/.tmp-pytest`
+Run: `$env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest tests/integration/test_end_to_end_pipeline.py -q -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest`
 Expected: FAIL with `ModuleNotFoundError: No module named 'arb_monitor.main'`
 
 - [ ] **Step 3: Implement `pipeline.py`, `main.py`, and `README.md`**
@@ -479,15 +479,15 @@ Expected: FAIL with `ModuleNotFoundError: No module named 'arb_monitor.main'`
 
 Run:
 ```powershell
-$env:PYTHONPATH="d:/alphaonline/arb-monitor/src"
-& "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest -v -p no:cacheprovider --basetemp=d:/alphaonline/arb-monitor/.tmp-pytest
-& "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.main --once --dry-run --config d:/alphaonline/arb-monitor/config/settings.example.yaml
+$env:PYTHONPATH="E:/arbitrage/src"
+& "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest -v -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest
+& "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.main --once --dry-run --config E:/arbitrage/config/settings.example.yaml
 ```
 Expected: All unit & integration tests PASS; CLI exits `0` and prints structured alert card.
 
 - [ ] **Step 5: Commit Task 6**
 
 ```powershell
-git -C d:/alphaonline/arb-monitor add src/arb_monitor/pipeline.py src/arb_monitor/main.py tests/fixtures/ tests/integration/ README.md
-git -C d:/alphaonline/arb-monitor commit -m "feat(cli): add end-to-end Stage 0-3 orchestrator, dry-run fixtures, scheduler CLI, and docs"
+git -C E:/arbitrage add src/arb_monitor/pipeline.py src/arb_monitor/main.py tests/fixtures/ tests/integration/ README.md
+git -C E:/arbitrage commit -m "feat(cli): add end-to-end Stage 0-3 orchestrator, dry-run fixtures, scheduler CLI, and docs"
 ```
