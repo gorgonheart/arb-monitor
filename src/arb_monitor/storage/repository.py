@@ -1,0 +1,238 @@
+"""Stateless DuckDB analytical repository unioning flushed Hive Parquet and live sink buffers."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import polars as pl
+import pyarrow as pa
+
+from arb_monitor.engine.stability_calc import compute_stability_metrics
+from arb_monitor.models.analysis import StabilityMetrics
+from arb_monitor.storage.sink import (
+    COARSE_QUOTES_ARROW_SCHEMA,
+    VERIFIED_ANOMALIES_ARROW_SCHEMA,
+    BufferedParquetSink,
+)
+
+
+def _normalize_utc(ts: datetime) -> datetime:
+    if ts.tzinfo is None:
+        return ts.replace(tzinfo=timezone.utc)
+    return ts.astimezone(timezone.utc)
+
+
+class DuckDBRepository:
+    """Ephemeral in-memory DuckDB query runner across Parquet partitions and memory buffers."""
+
+    def __init__(self, base_dir: Path, sink: BufferedParquetSink | None = None) -> None:
+        self.base_dir = Path(base_dir)
+        self.sink = sink
+
+    def _open_table_connection(
+        self,
+        table_name: str,
+        schema: pa.Schema,
+        buffer_rows: list[dict[str, Any]],
+    ) -> duckdb.DuckDBPyConnection | None:
+        table_dir = self.base_dir / "timeseries" / table_name
+        parquet_files = sorted(table_dir.rglob("*.parquet")) if table_dir.exists() else []
+
+        if not parquet_files and not buffer_rows:
+            return None
+
+        conn = duckdb.connect(":memory:")
+        conn.execute("SET TimeZone = 'UTC'")
+        select_cols = ", ".join(field.name for field in schema)
+
+        sources: list[str] = []
+        if parquet_files:
+            file_paths = [p.as_posix() for p in parquet_files]
+            conn.read_parquet(file_paths, hive_partitioning=True).create_view(
+                f"disk_{table_name}"
+            )
+            sources.append(f"SELECT {select_cols} FROM disk_{table_name}")
+
+        if buffer_rows:
+            mem_table = pa.Table.from_pylist(buffer_rows, schema=schema)
+            conn.register(f"mem_{table_name}", mem_table)
+            sources.append(f"SELECT {select_cols} FROM mem_{table_name}")
+
+        union_sql = " UNION ALL ".join(sources)
+        conn.execute(f"CREATE TEMP VIEW {table_name} AS {union_sql}")
+        return conn
+
+    def query_route_stability(
+        self,
+        canonical_id: str,
+        buy_venue: str,
+        sell_venue: str,
+        now_ts: datetime,
+        optimal_size_usd: float,
+        coarse_threshold_pct: float = 0.15,
+    ) -> StabilityMetrics:
+        """Compute rolling 60m duration, 10m decay slope, and 15m bilateral turnover."""
+        now_utc = _normalize_utc(now_ts)
+        buffer_rows = self.sink.peek_coarse_quotes() if self.sink is not None else []
+        conn = self._open_table_connection("coarse_quotes", COARSE_QUOTES_ARROW_SCHEMA, buffer_rows)
+        if conn is None:
+            return compute_stability_metrics(
+                spread_series=[],
+                now_ts=now_utc,
+                buy_vol_15m_usd=0.0,
+                sell_vol_15m_usd=0.0,
+                optimal_size_usd=optimal_size_usd,
+                coarse_threshold_pct=coarse_threshold_pct,
+            )
+
+        try:
+            window_60m = now_utc - timedelta(minutes=60)
+            window_15m = now_utc - timedelta(minutes=15)
+
+            spread_rows = conn.execute(
+                """
+                WITH bucketed AS (
+                    SELECT
+                        date_trunc('minute', ts) AS bucket_ts,
+                        venue_key,
+                        arg_max(COALESCE(NULLIF(ask_usd, 0.0), price_usd),
+                                COALESCE(liquidity_usd, volume_24h_usd, 0.0)) AS eff_buy,
+                        arg_max(COALESCE(NULLIF(bid_usd, 0.0), price_usd),
+                                COALESCE(liquidity_usd, volume_24h_usd, 0.0)) AS eff_sell
+                    FROM coarse_quotes
+                    WHERE canonical_id = ?
+                      AND venue_key IN (?, ?)
+                      AND ts >= ?
+                      AND ts <= ?
+                    GROUP BY 1, 2
+                )
+                SELECT
+                    b.bucket_ts,
+                    (s.eff_sell - b.eff_buy) / b.eff_buy AS raw_spread_pct
+                FROM bucketed b
+                INNER JOIN bucketed s ON b.bucket_ts = s.bucket_ts
+                WHERE b.venue_key = ?
+                  AND s.venue_key = ?
+                  AND b.eff_buy > 0
+                ORDER BY b.bucket_ts ASC
+                """,
+                [canonical_id, buy_venue, sell_venue, window_60m, now_utc, buy_venue, sell_venue],
+            ).fetchall()
+
+            vol_rows = conn.execute(
+                """
+                SELECT
+                    venue_key,
+                    arg_max(COALESCE(vol_15m_usd, 0.0), ts) AS latest_vol_15m
+                FROM coarse_quotes
+                WHERE canonical_id = ?
+                  AND venue_key IN (?, ?)
+                  AND ts >= ?
+                  AND ts <= ?
+                GROUP BY venue_key
+                """,
+                [canonical_id, buy_venue, sell_venue, window_15m, now_utc],
+            ).fetchall()
+        finally:
+            conn.close()
+
+        vol_map = {str(venue): float(vol or 0.0) for venue, vol in vol_rows}
+        spread_series = [(_normalize_utc(ts_val), float(spread)) for ts_val, spread in spread_rows]
+
+        return compute_stability_metrics(
+            spread_series=spread_series,
+            now_ts=now_utc,
+            buy_vol_15m_usd=vol_map.get(buy_venue, 0.0),
+            sell_vol_15m_usd=vol_map.get(sell_venue, 0.0),
+            optimal_size_usd=optimal_size_usd,
+            coarse_threshold_pct=coarse_threshold_pct,
+        )
+
+    def query_recent_price_trajectory(
+        self,
+        canonical_id: str,
+        buy_venue: str,
+        sell_venue: str,
+        now_ts: datetime,
+        window_minutes: int = 15,
+    ) -> list[dict[str, Any]]:
+        """Return minute-bucketed price & raw spread trajectory for Stage 3 AI context."""
+        now_utc = _normalize_utc(now_ts)
+        buffer_rows = self.sink.peek_coarse_quotes() if self.sink is not None else []
+        conn = self._open_table_connection("coarse_quotes", COARSE_QUOTES_ARROW_SCHEMA, buffer_rows)
+        if conn is None:
+            return []
+
+        try:
+            window_start = now_utc - timedelta(minutes=max(1, window_minutes))
+            rows = conn.execute(
+                """
+                WITH bucketed AS (
+                    SELECT
+                        date_trunc('minute', ts) AS bucket_ts,
+                        venue_key,
+                        arg_max(COALESCE(NULLIF(ask_usd, 0.0), price_usd),
+                                COALESCE(liquidity_usd, volume_24h_usd, 0.0)) AS eff_buy,
+                        arg_max(COALESCE(NULLIF(bid_usd, 0.0), price_usd),
+                                COALESCE(liquidity_usd, volume_24h_usd, 0.0)) AS eff_sell
+                    FROM coarse_quotes
+                    WHERE canonical_id = ?
+                      AND venue_key IN (?, ?)
+                      AND ts >= ?
+                      AND ts <= ?
+                    GROUP BY 1, 2
+                ),
+                buy_series AS (
+                    SELECT bucket_ts, eff_buy FROM bucketed WHERE venue_key = ?
+                ),
+                sell_series AS (
+                    SELECT bucket_ts, eff_sell FROM bucketed WHERE venue_key = ?
+                )
+                SELECT
+                    COALESCE(b.bucket_ts, s.bucket_ts) AS bucket_ts,
+                    b.eff_buy AS buy_price_usd,
+                    s.eff_sell AS sell_price_usd
+                FROM buy_series b
+                FULL OUTER JOIN sell_series s ON b.bucket_ts = s.bucket_ts
+                ORDER BY bucket_ts ASC
+                """,
+                [canonical_id, buy_venue, sell_venue, window_start, now_utc, buy_venue, sell_venue],
+            ).fetchall()
+        finally:
+            conn.close()
+
+        trajectory: list[dict[str, Any]] = []
+        for bucket_ts, buy_price, sell_price in rows:
+            ts_iso = _normalize_utc(bucket_ts).isoformat()
+            raw_spread: float | None = None
+            if buy_price is not None and sell_price is not None and buy_price > 0.0:
+                raw_spread = float((sell_price - buy_price) / buy_price)
+            trajectory.append(
+                {
+                    "ts": ts_iso,
+                    "buy_price_usd": float(buy_price) if buy_price is not None else None,
+                    "sell_price_usd": float(sell_price) if sell_price is not None else None,
+                    "raw_spread_pct": raw_spread,
+                }
+            )
+        return trajectory
+
+    def query_verified_anomalies(self, limit: int = 100) -> pl.DataFrame:
+        """Query recent Stage 2 verified_anomalies across Parquet partitions and memory buffer."""
+        buffer_rows = self.sink.peek_verified_anomalies() if self.sink is not None else []
+        conn = self._open_table_connection(
+            "verified_anomalies", VERIFIED_ANOMALIES_ARROW_SCHEMA, buffer_rows
+        )
+        if conn is None:
+            return pl.from_arrow(pa.Table.from_pylist([], schema=VERIFIED_ANOMALIES_ARROW_SCHEMA))
+
+        try:
+            return conn.sql(
+                "SELECT * FROM verified_anomalies ORDER BY ts DESC LIMIT ?",
+                params=[max(1, limit)],
+            ).pl()
+        finally:
+            conn.close()
