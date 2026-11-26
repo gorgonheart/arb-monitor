@@ -1,0 +1,89 @@
+chains:
+  "eip155:1":
+    name: "Ethereum"
+    aliases:
+      - "ETH"
+      - "ERC20"
+      - "ETHEREUM"
+      - "ETH-ERC20"
+      - "MAINNET"
+      - "ETHEREUM MAINNET"
+    dexscreener_id: "ethereum"
+    geckoterminal_id: "eth"
+    goplus_chain_id: "1"
+    lifi_chain_id: 1
+    quote_token:
+      symbol: "USDC"
+      address: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+      decimals: 6
+
+  "eip155:56":
+    name: "BNB Smart Chain"
+    aliases:
+      - "BSC"
+      - "BEP20"
+      - "BNB"
+      - "BNB SMART CHAIN"
+      - "BSC-BEP20"
+      - "BINANCE-SMART-CHAIN"
+      - "BNBCHAIN"
+    dexscreener_id: "bsc"
+    geckoterminal_id: "bsc"
+    goplus_chain_id: "56"
+    lifi_chain_id: 56
+    quote_token:
+      symbol: "USDT"
+      address: "0x55d398326f99059ff775485246999027b3197955"
+      decimals: 18
+
+  "eip155:42161":
+    name: "Arbitrum One"
+    aliases:
+      - "ARBITRUM"
+      - "ARBONE"
+      - "ARB"
+      - "ARBITRUM ONE"
+      - "ARBITRUM-ONE"
+      - "ETH-ARBITRUM"
+      - "ARBITRUM_ONE"
+    dexscreener_id: "arbitrum"
+    geckoterminal_id: "arbitrum"
+    goplus_chain_id: "42161"
+    lifi_chain_id: 42161
+    quote_token:
+      symbol: "USDC"
+      address: "0xaf88d065e77c8cc2239327c5edb3a432268e5831"
+      decimals: 6
+
+  "eip155:8453":
+    name: "Base"
+    aliases:
+      - "BASE"
+      - "BASE-MAINNET"
+      - "ETH-BASE"
+      - "BASE MAINNET"
+    dexscreener_id: "base"
+    geckoterminal_id: "base"
+    goplus_chain_id: "8453"
+    lifi_chain_id: 8453
+    quote_token:
+      symbol: "USDC"
+      address: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      decimals: 6
+
+  "solana:mainnet":
+    name: "Solana"
+    aliases:
+      - "SOL"
+      - "SOLANA"
+      - "SPL"
+      - "SOL-SOLANA"
+      - "SOLANA-MAINNET"
+    dexscreener_id: "solana"
+    geckoterminal_id: "solana"
+    goplus_chain_id: "solana"
+    lifi_chain_id: 1151111081099710
+    quote_token:
+      symbol: "USDC"
+      address: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+      decimals: 6

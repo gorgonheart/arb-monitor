@@ -1,0 +1,83 @@
+"""CAIP-2 chain normalization, contract address casing, and multiplier symbol parsing."""
+
+import re
+from decimal import Decimal
+from pathlib import Path
+
+import yaml
+
+from arb_monitor.models.asset import ChainInfo
+
+_MULTIPLIER_RE = re.compile(r"^(10{3,})([A-Z0-9]{2,})$")
+_PUNCT_WS_RE = re.compile(r"[\s\-_]+")
+
+
+def _canonical_alias_key(raw: str) -> str:
+    """Normalize whitespace, case, and separator punctuation for chain alias matching."""
+    return _PUNCT_WS_RE.sub("", raw.strip().upper())
+
+
+class ChainRegistry:
+    """Registry mapping vendor network aliases and CAIP-2 IDs to canonical ChainInfo."""
+
+    def __init__(self, chains: dict[str, ChainInfo]) -> None:
+        self.chains: dict[str, ChainInfo] = chains
+        self._exact_map: dict[str, str] = {}
+        self._collapsed_map: dict[str, str] = {}
+
+        for chain_id, info in chains.items():
+            candidates = [
+                chain_id,
+                info.name,
+                info.dexscreener_id,
+                info.geckoterminal_id,
+                *info.aliases,
+            ]
+            for alias in candidates:
+                stripped = alias.strip().upper()
+                if stripped:
+                    self._exact_map.setdefault(stripped, chain_id)
+                collapsed = _canonical_alias_key(alias)
+                if collapsed:
+                    self._collapsed_map.setdefault(collapsed, chain_id)
+
+    @classmethod
+    def from_yaml(cls, path: Path) -> "ChainRegistry":
+        """Load chain definitions from a YAML registry file."""
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        chain_entries = raw.get("chains", raw)
+        chains = {
+            chain_id: ChainInfo(chain_id=chain_id, **entry)
+            for chain_id, entry in chain_entries.items()
+        }
+        return cls(chains=chains)
+
+    def normalize_chain(self, raw_network: str) -> str | None:
+        """Resolve a vendor network string or CAIP-2 ID to canonical CAIP-2 chain_id."""
+        if not raw_network or not raw_network.strip():
+            return None
+        stripped = raw_network.strip().upper()
+        if stripped in self._exact_map:
+            return self._exact_map[stripped]
+        return self._collapsed_map.get(_canonical_alias_key(raw_network))
+
+    def get_chain(self, chain_id: str) -> ChainInfo | None:
+        """Look up ChainInfo by canonical CAIP-2 chain_id."""
+        return self.chains.get(chain_id)
+
+
+def normalize_contract_address(chain_id: str, address: str) -> str:
+    """Normalize contract address casing per chain family (lowercase EVM, verbatim Solana)."""
+    cleaned = address.strip()
+    if chain_id.startswith("eip155:"):
+        return cleaned.lower()
+    return cleaned
+
+
+def parse_multiplier_symbol(raw_symbol: str) -> tuple[Decimal, str]:
+    """Split CEX lot multiplier prefixes like 1000PEPE into (Decimal('1000'), 'PEPE')."""
+    upper = raw_symbol.strip().upper()
+    match = _MULTIPLIER_RE.fullmatch(upper)
+    if match:
+        return Decimal(match.group(1)), match.group(2)
+    return Decimal("1"), upper

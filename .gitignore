@@ -1,0 +1,10 @@
+data/
+.tmp-pytest/
+.superpowers/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+build/
+dist/
+.pytest_cache/
