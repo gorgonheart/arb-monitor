@@ -1,0 +1,1356 @@
+"""End-to-end Stage 0-3 arbitrage monitoring pipeline orchestrator and offline fixture replay."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import Awaitable, Callable, Sequence
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import httpx
+import structlog
+from pydantic import BaseModel, Field
+
+from arb_monitor.ai import AIAnalyst
+from arb_monitor.collectors import (
+    CEXCollector,
+    DexQuoteCollector,
+    DexScreenerCollector,
+    GoPlusSecurityCollector,
+    LifiBridgeCollector,
+)
+from arb_monitor.config import AppSettings, CEXVenueConfig, WebhookConfig
+from arb_monitor.engine import (
+    ExecutionContext,
+    compute_capacity_profile,
+    simulate_ladder,
+)
+from arb_monitor.mapping import (
+    AssetMappingBuilder,
+    ChainRegistry,
+    RawCEXCurrencyNetwork,
+    RawCoinGeckoCoin,
+    RawCoinGeckoExchangeTicker,
+    RawLifiToken,
+    fetch_coingecko_coins_list,
+    fetch_coingecko_exchange_tickers,
+    fetch_lifi_tokens,
+    load_mapping_parquet,
+    normalize_contract_address,
+    parse_ccxt_currencies,
+    save_mapping_parquet,
+)
+from arb_monitor.models import (
+    AnomalyCandidate,
+    BridgeQuoteLadder,
+    ChainInfo,
+    CoarseQuote,
+    DexQuoteLadder,
+    OrderBookSnapshot,
+    RawSpreadCandidate,
+    SecurityReport,
+    VenueAssetMapping,
+    VerifiedSpreadRecord,
+)
+from arb_monitor.notifier import WebhookNotifier, format_telegram_markdown
+from arb_monitor.state import AnomalyFSM, RouteKey
+from arb_monitor.storage import BufferedParquetSink, DuckDBRepository
+
+_USD_STABLES = frozenset({"USDT", "USDC", "USD", "FDUSD"})
+_DEFAULT_QUOTE_PRIORITY = ("USDT", "USDC", "USD", "FDUSD")
+
+
+def _ensure_utc(ts: datetime) -> datetime:
+    if ts.tzinfo is None:
+        return ts.replace(tzinfo=timezone.utc)
+    return ts.astimezone(timezone.utc)
+
+
+def _derive_quote_usd_rate(pair_symbol: str, coarse_quotes: Sequence[CoarseQuote]) -> float:
+    if "/" not in pair_symbol:
+        return 1.0
+    quote_ccy = pair_symbol.split("/", 1)[1].strip().upper()
+    if quote_ccy in _USD_STABLES:
+        return 1.0
+    for q in coarse_quotes:
+        if q.symbol.upper() == quote_ccy and q.price_usd > 0.0:
+            return q.price_usd
+    return 1.0
+
+
+def _expand_cex_mapping_symbols(
+    mappings: Sequence[VenueAssetMapping],
+    venue_pairs: dict[str, dict[str, str]] | None = None,
+) -> list[VenueAssetMapping]:
+    """Ensure CEX mappings carry CCXT-compatible BASE/QUOTE venue_symbol values."""
+    expanded: list[VenueAssetMapping] = []
+    for mapping in mappings:
+        if mapping.venue_type != "CEX" or "/" in mapping.venue_symbol:
+            expanded.append(mapping)
+            continue
+
+        pair_symbol: str | None = None
+        if venue_pairs is not None:
+            venue_map = venue_pairs.get(mapping.venue_name, {})
+            pair_symbol = venue_map.get(mapping.venue_symbol.upper())
+
+        if not pair_symbol:
+            pair_symbol = f"{mapping.venue_symbol}/USDT"
+
+        expanded.append(mapping.model_copy(update={"venue_symbol": pair_symbol}))
+    return expanded
+
+
+class CycleSummary(BaseModel):
+    """Per-cycle Stage 1-3 execution telemetry and rendered alert cards."""
+
+    ts: datetime
+    coarse_quotes_count: int
+    raw_candidates_count: int
+    verified_records_count: int
+    ai_calls_count: int
+    alerts_dispatched: int
+    rendered_cards: list[str] = Field(default_factory=list)
+
+
+class MonitorPipeline:
+    """Coordinates Stage 0 mapping, Stage 1 scanning, Stage 2 simulation, and Stage 3 AI/alerts."""
+
+    def __init__(
+        self,
+        *,
+        settings: AppSettings,
+        chain_registry: ChainRegistry,
+        cex_collectors: Sequence[CEXCollector],
+        dex_screener: DexScreenerCollector,
+        dex_quote: DexQuoteCollector,
+        bridge_collector: LifiBridgeCollector,
+        goplus_collector: GoPlusSecurityCollector,
+        sink: BufferedParquetSink,
+        repo: DuckDBRepository,
+        fsm: AnomalyFSM,
+        ai_analyst: AIAnalyst,
+        webhook_notifier: WebhookNotifier,
+        mapping_fetcher: Callable[[], Awaitable[list[VenueAssetMapping]]] | None = None,
+        clock: Callable[[], datetime] | None = None,
+        before_cycle_hook: Callable[[int, datetime], None] | None = None,
+    ) -> None:
+        self.settings = settings
+        self.chain_registry = chain_registry
+        self.cex_collectors = list(cex_collectors)
+        self._cex_by_id: dict[str, CEXCollector] = {c.cfg.id: c for c in self.cex_collectors}
+        self._cex_cfg_by_id: dict[str, CEXVenueConfig] = {c.id: c for c in settings.cexs}
+        self.dex_screener = dex_screener
+        self.dex_quote = dex_quote
+        self.bridge_collector = bridge_collector
+        self.goplus_collector = goplus_collector
+        self.sink = sink
+        self.repo = repo
+        self.fsm = fsm
+        self.ai_analyst = ai_analyst
+        self.webhook_notifier = webhook_notifier
+        self._mapping_fetcher = mapping_fetcher
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._before_cycle_hook = before_cycle_hook
+
+        self.mapping_path = Path(settings.storage.data_dir) / "mappings" / "asset_mapping.parquet"
+        self.mappings: list[VenueAssetMapping] = []
+        self._last_mapping_refresh: datetime | None = None
+        self._cycle_count = 0
+        self._logger = structlog.get_logger().bind(component="monitor_pipeline")
+
+    @classmethod
+    def from_settings(
+        cls,
+        settings: AppSettings,
+        *,
+        repo_root: Path | None = None,
+    ) -> "MonitorPipeline":
+        """Build a live read-only MonitorPipeline from AppSettings."""
+        root = repo_root or Path.cwd()
+        registry_path = Path(settings.scheduler.chain_registry_path)
+        if not registry_path.is_absolute():
+            registry_path = root / registry_path
+        chain_registry = ChainRegistry.from_yaml(registry_path)
+
+        proxies = settings.proxies
+        default_proxy = proxies.get("default")
+
+        cex_collectors = [
+            CEXCollector(
+                cfg=cex_cfg.model_copy(
+                    update={"proxy": cex_cfg.proxy if cex_cfg.proxy is not None else default_proxy}
+                ),
+                wallet_refresh_s=settings.scheduler.wallet_refresh_s,
+                chain_registry=chain_registry,
+            )
+            for cex_cfg in settings.cexs
+            if cex_cfg.enabled
+        ]
+
+        dex_screener = DexScreenerCollector(
+            proxy=proxies.get("dexscreener") or default_proxy,
+        )
+        dex_quote = DexQuoteCollector(
+            proxy=proxies.get("jupiter") or proxies.get("lifi") or default_proxy,
+        )
+        bridge_collector = LifiBridgeCollector(
+            proxy=proxies.get("lifi") or default_proxy,
+        )
+        goplus_collector = GoPlusSecurityCollector(
+            proxy=proxies.get("goplus") or default_proxy,
+            max_combined_tax_threshold=settings.thresholds.max_combined_tax,
+        )
+
+        data_dir = Path(settings.storage.data_dir)
+        sink = BufferedParquetSink(
+            base_dir=data_dir,
+            max_rows=settings.storage.max_buffer_rows,
+            flush_interval_s=settings.storage.flush_interval_s,
+        )
+        repo = DuckDBRepository(base_dir=data_dir, sink=sink)
+        fsm = AnomalyFSM(
+            cooldown_minutes=settings.fsm.cooldown_minutes,
+            uncertain_cooldown_minutes=settings.fsm.uncertain_cooldown_minutes,
+            spread_jump_threshold=settings.fsm.spread_jump_threshold,
+            resolve_after_minutes=settings.fsm.resolve_after_minutes,
+        )
+        ai_analyst = AIAnalyst(
+            config=settings.llm,
+            proxy=proxies.get("llm") or default_proxy,
+        )
+        webhook_notifier = WebhookNotifier(
+            config=settings.webhook,
+            proxy=proxies.get("webhook") or default_proxy,
+        )
+
+        return cls(
+            settings=settings,
+            chain_registry=chain_registry,
+            cex_collectors=cex_collectors,
+            dex_screener=dex_screener,
+            dex_quote=dex_quote,
+            bridge_collector=bridge_collector,
+            goplus_collector=goplus_collector,
+            sink=sink,
+            repo=repo,
+            fsm=fsm,
+            ai_analyst=ai_analyst,
+            webhook_notifier=webhook_notifier,
+        )
+
+    async def _fetch_live_mappings(self) -> list[VenueAssetMapping]:
+        proxies = self.settings.proxies
+        default_proxy = proxies.get("default")
+        cg_proxy = proxies.get("coingecko") or default_proxy
+        lifi_proxy = proxies.get("lifi") or default_proxy
+
+        cex_networks: list[RawCEXCurrencyNetwork] = []
+        cg_coins: list[RawCoinGeckoCoin] = []
+        lifi_tokens: list[RawLifiToken] = []
+        cg_exchange_tickers: list[RawCoinGeckoExchangeTicker] = []
+        venue_pairs: dict[str, dict[str, str]] = {}
+
+        async with (
+            httpx.AsyncClient(proxy=cg_proxy, timeout=20.0) as cg_client,
+            httpx.AsyncClient(proxy=lifi_proxy, timeout=20.0) as lifi_client,
+        ):
+            try:
+                cg_coins = await fetch_coingecko_coins_list(cg_client)
+            except Exception as exc:
+                self._logger.warning("stage0_coingecko_coins_failed", error=str(exc))
+
+            try:
+                lifi_tokens = await fetch_lifi_tokens(
+                    lifi_client,
+                    self.chain_registry,
+                    self.settings.enabled_chains,
+                )
+            except Exception as exc:
+                self._logger.warning("stage0_lifi_tokens_failed", error=str(exc))
+
+            for collector in self.cex_collectors:
+                venue_id = collector.cfg.id
+                if collector._currencies_supported and hasattr(collector._exchange, "fetch_currencies"):
+                    try:
+                        payload = await collector._exchange.fetch_currencies()
+                        if isinstance(payload, dict):
+                            cex_networks.extend(
+                                parse_ccxt_currencies(venue_id, payload, self.chain_registry)
+                            )
+                    except Exception as exc:
+                        self._logger.warning(
+                            "stage0_fetch_currencies_failed", venue=venue_id, error=str(exc)
+                        )
+
+                if hasattr(collector._exchange, "load_markets"):
+                    try:
+                        markets = await collector._exchange.load_markets()
+                        if isinstance(markets, dict):
+                            vmap: dict[str, str] = {}
+                            for sym, market in markets.items():
+                                if not isinstance(market, dict):
+                                    continue
+                                if market.get("active") is False:
+                                    continue
+                                base = str(market.get("base") or "").strip().upper()
+                                quote = str(market.get("quote") or "").strip().upper()
+                                if not base or quote not in _DEFAULT_QUOTE_PRIORITY:
+                                    continue
+                                existing = vmap.get(base)
+                                if existing is None:
+                                    vmap[base] = sym
+                                else:
+                                    ex_q = existing.split("/", 1)[1].upper()
+                                    if _DEFAULT_QUOTE_PRIORITY.index(quote) < _DEFAULT_QUOTE_PRIORITY.index(ex_q):
+                                        vmap[base] = sym
+                            venue_pairs[venue_id] = vmap
+                    except Exception as exc:
+                        self._logger.warning(
+                            "stage0_load_markets_failed", venue=venue_id, error=str(exc)
+                        )
+
+                if collector.cfg.coingecko_exchange_id:
+                    try:
+                        tickers = await fetch_coingecko_exchange_tickers(
+                            cg_client,
+                            venue_name=venue_id,
+                            cg_exchange_id=collector.cfg.coingecko_exchange_id,
+                        )
+                        cg_exchange_tickers.extend(tickers)
+                        vmap = venue_pairs.setdefault(venue_id, {})
+                        for t in tickers:
+                            base_u = t.base.strip().upper()
+                            target_u = t.target.strip().upper()
+                            if base_u and target_u in _DEFAULT_QUOTE_PRIORITY and base_u not in vmap:
+                                vmap[base_u] = f"{base_u}/{target_u}"
+                    except Exception as exc:
+                        self._logger.warning(
+                            "stage0_cg_tickers_failed", venue=venue_id, error=str(exc)
+                        )
+
+        builder = AssetMappingBuilder(
+            chain_registry=self.chain_registry,
+            enabled_chains=self.settings.enabled_chains,
+        )
+        built = builder.build_mappings(
+            cex_networks=cex_networks,
+            cg_coins=cg_coins,
+            lifi_tokens=lifi_tokens,
+            cg_exchange_tickers=cg_exchange_tickers,
+        )
+        return _expand_cex_mapping_symbols(built, venue_pairs)
+
+    async def refresh_mappings_if_due(
+        self,
+        now_ts: datetime | None = None,
+        *,
+        force: bool = False,
+    ) -> list[VenueAssetMapping]:
+        """Load or rebuild Stage 0 asset mappings when cache TTL expires."""
+        ts = _ensure_utc(now_ts or self._clock())
+        ttl = timedelta(hours=self.settings.storage.mapping_refresh_hours)
+
+        if not force and self.mappings and self._last_mapping_refresh is not None:
+            if (ts - self._last_mapping_refresh) < ttl:
+                return self.mappings
+
+        if not force and not self.mappings and self.mapping_path.exists():
+            mtime = datetime.fromtimestamp(self.mapping_path.stat().st_mtime, tz=timezone.utc)
+            if (ts - mtime) < ttl:
+                self.mappings = load_mapping_parquet(self.mapping_path)
+                self._last_mapping_refresh = mtime
+                return self.mappings
+
+        try:
+            mappings = (
+                await self._mapping_fetcher()
+                if self._mapping_fetcher is not None
+                else await self._fetch_live_mappings()
+            )
+            if mappings:
+                save_mapping_parquet(mappings, self.mapping_path)
+                self.mappings = mappings
+                self._last_mapping_refresh = ts
+            elif not self.mappings and self.mapping_path.exists():
+                self.mappings = load_mapping_parquet(self.mapping_path)
+                self._last_mapping_refresh = ts
+        except Exception as exc:
+            self._logger.warning("stage0_mapping_refresh_failed", error=str(exc))
+            if not self.mappings and self.mapping_path.exists():
+                self.mappings = load_mapping_parquet(self.mapping_path)
+                self._last_mapping_refresh = ts
+
+        return self.mappings
+
+    def _find_cex_mapping(
+        self,
+        canonical_id: str,
+        venue_name: str,
+        preferred_chain_id: str | None,
+    ) -> VenueAssetMapping | None:
+        matches = [
+            m
+            for m in self.mappings
+            if m.canonical_id == canonical_id
+            and m.venue_type == "CEX"
+            and m.venue_name == venue_name
+        ]
+        if not matches:
+            return None
+        if preferred_chain_id:
+            for m in matches:
+                if m.chain_id == preferred_chain_id:
+                    return m
+        return matches[0]
+
+    def _find_dex_mapping(
+        self,
+        canonical_id: str,
+        chain_id: str | None,
+    ) -> VenueAssetMapping | None:
+        if not chain_id:
+            return None
+        for m in self.mappings:
+            if m.canonical_id == canonical_id and m.venue_type == "DEX" and m.chain_id == chain_id:
+                return m
+        for m in self.mappings:
+            if m.canonical_id == canonical_id and m.chain_id == chain_id:
+                return m
+        return None
+
+    async def _collect_stage1_quotes(self, now_ts: datetime) -> list[CoarseQuote]:
+        tasks: list[tuple[str, Awaitable[list[CoarseQuote]]]] = []
+        for collector in self.cex_collectors:
+            tasks.append(
+                (
+                    f"cex:{collector.cfg.id}",
+                    collector.fetch_coarse_quotes(self.mappings, now_ts=now_ts),
+                )
+            )
+
+        for raw_chain in self.settings.enabled_chains:
+            chain_id = self.chain_registry.normalize_chain(raw_chain) or raw_chain
+            chain_info = self.chain_registry.get_chain(chain_id)
+            if chain_info is None:
+                continue
+            chain_mappings = [
+                m for m in self.mappings if m.venue_type == "DEX" and m.chain_id == chain_id
+            ]
+            if not chain_mappings:
+                continue
+            tasks.append(
+                (
+                    f"dexscreener:{chain_id}",
+                    self.dex_screener.fetch_pool_quotes(chain_info, chain_mappings, now_ts=now_ts),
+                )
+            )
+
+        if not tasks:
+            return []
+
+        results = await asyncio.gather(*(coro for _, coro in tasks), return_exceptions=True)
+        quotes: list[CoarseQuote] = []
+        for (label, _), res in zip(tasks, results):
+            if isinstance(res, BaseException):
+                self._logger.warning(
+                    "stage1_collector_exception",
+                    source=label,
+                    error_type=type(res).__name__,
+                    error=str(res),
+                )
+                continue
+            quotes.extend(res)
+        return quotes
+
+    async def _safe_fetch_cex_depth(
+        self,
+        venue_name: str,
+        pair_symbol: str,
+        quote_usd_rate: float,
+        unit_multiplier: Decimal,
+        now_ts: datetime,
+    ) -> tuple[OrderBookSnapshot | None, float]:
+        collector = self._cex_by_id.get(venue_name)
+        if collector is None:
+            return None, 0.0
+        try:
+            return await collector.fetch_orderbook_and_vol15m(
+                symbol=pair_symbol,
+                quote_usd_rate=quote_usd_rate,
+                unit_multiplier=unit_multiplier,
+                now_ts=now_ts,
+            )
+        except Exception as exc:
+            self._logger.warning(
+                "stage2_cex_depth_failed",
+                venue=venue_name,
+                symbol=pair_symbol,
+                error=str(exc),
+            )
+            return None, 0.0
+
+    async def _safe_fetch_dex_buy(
+        self,
+        chain_info: ChainInfo,
+        token_address: str,
+        token_decimals: int,
+    ) -> DexQuoteLadder | None:
+        try:
+            return await self.dex_quote.fetch_buy_ladder(
+                chain_info=chain_info,
+                token_address=token_address,
+                token_decimals=token_decimals,
+                anchor_sizes_usd=self.settings.thresholds.quote_anchor_sizes_usd,
+            )
+        except Exception as exc:
+            self._logger.warning("stage2_dex_buy_failed", chain=chain_info.chain_id, error=str(exc))
+            return None
+
+    async def _safe_fetch_dex_sell(
+        self,
+        chain_info: ChainInfo,
+        token_address: str,
+        token_decimals: int,
+        anchor_token_amounts: Sequence[float],
+    ) -> DexQuoteLadder | None:
+        try:
+            return await self.dex_quote.fetch_sell_ladder(
+                chain_info=chain_info,
+                token_address=token_address,
+                token_decimals=token_decimals,
+                anchor_token_amounts=anchor_token_amounts,
+            )
+        except Exception as exc:
+            self._logger.warning("stage2_dex_sell_failed", chain=chain_info.chain_id, error=str(exc))
+            return None
+
+    async def _safe_fetch_bridge(
+        self,
+        from_chain: ChainInfo,
+        to_chain: ChainInfo,
+        from_token: str,
+        to_token: str,
+        from_decimals: int,
+        to_decimals: int,
+        anchor_token_amounts: Sequence[float],
+    ) -> BridgeQuoteLadder | None:
+        try:
+            return await self.bridge_collector.fetch_bridge_ladder(
+                from_chain=from_chain,
+                to_chain=to_chain,
+                from_token=from_token,
+                to_token=to_token,
+                from_decimals=from_decimals,
+                to_decimals=to_decimals,
+                anchor_token_amounts=anchor_token_amounts,
+            )
+        except Exception as exc:
+            self._logger.warning(
+                "stage2_bridge_failed",
+                from_chain=from_chain.chain_id,
+                to_chain=to_chain.chain_id,
+                error=str(exc),
+            )
+            return None
+
+    async def _safe_fetch_goplus(
+        self,
+        chain_info: ChainInfo,
+        contract_address: str,
+    ) -> SecurityReport | None:
+        try:
+            return await self.goplus_collector.fetch_security_report(
+                chain_id=chain_info.chain_id,
+                goplus_chain_id=chain_info.goplus_chain_id,
+                contract_address=contract_address,
+            )
+        except Exception as exc:
+            self._logger.warning(
+                "stage2_goplus_failed",
+                chain=chain_info.chain_id,
+                contract=contract_address,
+                error=str(exc),
+            )
+            return None
+
+    @staticmethod
+    def _build_verified_record(
+        *,
+        ts: datetime,
+        candidate: RawSpreadCandidate,
+        net_spread_500_pct: float | None,
+        optimal_size_usd: float,
+        max_single_profit_usd: float,
+        consecutive_duration_min: int,
+        decay_slope_10m: float,
+        sell_venue_vol_15m_usd: float,
+        goplus_risk_flags: Sequence[str],
+        ai_verdict: str,
+        ai_report_json: str,
+    ) -> VerifiedSpreadRecord:
+        return VerifiedSpreadRecord(
+            ts=ts,
+            canonical_id=candidate.canonical_id,
+            buy_venue=candidate.buy_quote.venue_key,
+            sell_venue=candidate.sell_quote.venue_key,
+            route_type=candidate.route_type,
+            raw_spread_pct=candidate.raw_spread_pct,
+            net_spread_500_pct=net_spread_500_pct,
+            optimal_size_usd=optimal_size_usd,
+            max_single_profit_usd=max_single_profit_usd,
+            consecutive_duration_min=consecutive_duration_min,
+            decay_slope_10m=decay_slope_10m,
+            sell_venue_vol_15m_usd=sell_venue_vol_15m_usd,
+            goplus_risk_flags=json.dumps(list(goplus_risk_flags)),
+            ai_verdict=ai_verdict,  # type: ignore[arg-type]
+            ai_report_json=ai_report_json,
+        )
+
+    async def _evaluate_candidate(
+        self,
+        candidate: RawSpreadCandidate,
+        coarse_quotes: Sequence[CoarseQuote],
+        now_ts: datetime,
+        seen_stage2_keys: set[RouteKey],
+    ) -> tuple[bool, bool, str | None]:
+        """Evaluate one Stage 1 candidate through Stage 2 and Stage 3.
+
+        Returns (ai_called, alert_dispatched, rendered_card_or_none).
+        """
+        thresholds = self.settings.thresholds
+        buy_q = candidate.buy_quote
+        sell_q = candidate.sell_quote
+        is_cex_buy = buy_q.venue_type == "CEX"
+        is_cex_sell = sell_q.venue_type == "CEX"
+        is_cross_chain = (
+            candidate.route_type == "DEX_DEX_CROSSCHAIN"
+            and candidate.transfer_chain_id is not None
+            and candidate.dest_chain_id is not None
+            and candidate.transfer_chain_id != candidate.dest_chain_id
+        )
+
+        buy_cex_map = (
+            self._find_cex_mapping(
+                candidate.canonical_id, buy_q.venue_name, candidate.transfer_chain_id
+            )
+            if is_cex_buy
+            else None
+        )
+        sell_cex_map = (
+            self._find_cex_mapping(
+                candidate.canonical_id, sell_q.venue_name, candidate.dest_chain_id
+            )
+            if is_cex_sell
+            else None
+        )
+        buy_dex_map = (
+            self._find_dex_mapping(candidate.canonical_id, buy_q.chain_id)
+            if not is_cex_buy
+            else None
+        )
+        sell_dex_map = (
+            self._find_dex_mapping(candidate.canonical_id, sell_q.chain_id)
+            if not is_cex_sell
+            else None
+        )
+
+        ref_price = buy_q.ask_usd or buy_q.price_usd or sell_q.price_usd or 1.0
+        anchor_tokens = [
+            usd / ref_price for usd in thresholds.quote_anchor_sizes_usd if usd > 0.0 and ref_price > 0.0
+        ]
+
+        # Prepare concurrent Stage 2 tasks.
+        buy_book_task: Awaitable[tuple[OrderBookSnapshot | None, float]] | None = None
+        sell_book_task: Awaitable[tuple[OrderBookSnapshot | None, float]] | None = None
+        buy_dex_task: Awaitable[DexQuoteLadder | None] | None = None
+        sell_dex_task: Awaitable[DexQuoteLadder | None] | None = None
+        bridge_task: Awaitable[BridgeQuoteLadder | None] | None = None
+        goplus_task: Awaitable[SecurityReport | None] | None = None
+
+        if is_cex_buy:
+            buy_book_task = self._safe_fetch_cex_depth(
+                buy_q.venue_name,
+                buy_q.pool_or_pair,
+                _derive_quote_usd_rate(buy_q.pool_or_pair, coarse_quotes),
+                buy_cex_map.unit_multiplier if buy_cex_map else Decimal("1"),
+                now_ts,
+            )
+        elif buy_q.chain_id and buy_dex_map is not None:
+            b_chain = self.chain_registry.get_chain(buy_q.chain_id)
+            if b_chain is not None:
+                buy_dex_task = self._safe_fetch_dex_buy(
+                    b_chain, buy_dex_map.contract_address, buy_dex_map.decimals
+                )
+
+        if is_cex_sell:
+            sell_book_task = self._safe_fetch_cex_depth(
+                sell_q.venue_name,
+                sell_q.pool_or_pair,
+                _derive_quote_usd_rate(sell_q.pool_or_pair, coarse_quotes),
+                sell_cex_map.unit_multiplier if sell_cex_map else Decimal("1"),
+                now_ts,
+            )
+        elif sell_q.chain_id and sell_dex_map is not None:
+            s_chain = self.chain_registry.get_chain(sell_q.chain_id)
+            if s_chain is not None:
+                sell_dex_task = self._safe_fetch_dex_sell(
+                    s_chain, sell_dex_map.contract_address, sell_dex_map.decimals, anchor_tokens
+                )
+
+        if is_cross_chain and buy_dex_map is not None and sell_dex_map is not None:
+            from_chain = self.chain_registry.get_chain(candidate.transfer_chain_id or "")
+            to_chain = self.chain_registry.get_chain(candidate.dest_chain_id or "")
+            if from_chain is not None and to_chain is not None:
+                bridge_task = self._safe_fetch_bridge(
+                    from_chain=from_chain,
+                    to_chain=to_chain,
+                    from_token=buy_dex_map.contract_address,
+                    to_token=sell_dex_map.contract_address,
+                    from_decimals=buy_dex_map.decimals,
+                    to_decimals=sell_dex_map.decimals,
+                    anchor_token_amounts=anchor_tokens,
+                )
+
+        sec_chain_id = sell_q.chain_id or buy_q.chain_id or candidate.transfer_chain_id
+        sec_map = sell_dex_map or buy_dex_map or buy_cex_map or sell_cex_map
+        if sec_chain_id and sec_map is not None and sec_map.contract_address:
+            sec_chain = self.chain_registry.get_chain(sec_chain_id)
+            if sec_chain is not None:
+                goplus_task = self._safe_fetch_goplus(
+                    sec_chain,
+                    normalize_contract_address(sec_chain_id, sec_map.contract_address),
+                )
+
+        async def _noop(val: Any = None) -> Any:
+            return val
+
+        (
+            (buy_book, buy_cex_vol15m),
+            (sell_book, sell_cex_vol15m),
+            buy_dex_ladder,
+            sell_dex_ladder,
+            bridge_ladder,
+            security,
+        ) = await asyncio.gather(
+            buy_book_task if buy_book_task is not None else _noop((None, 0.0)),
+            sell_book_task if sell_book_task is not None else _noop((None, 0.0)),
+            buy_dex_task if buy_dex_task is not None else _noop(None),
+            sell_dex_task if sell_dex_task is not None else _noop(None),
+            bridge_task if bridge_task is not None else _noop(None),
+            goplus_task if goplus_task is not None else _noop(None),
+        )
+
+        buy_fee_rate = (
+            self._cex_cfg_by_id[buy_q.venue_name].taker_fee
+            if is_cex_buy and buy_q.venue_name in self._cex_cfg_by_id
+            else 0.0
+        )
+        sell_fee_rate = (
+            self._cex_cfg_by_id[sell_q.venue_name].taker_fee
+            if is_cex_sell and sell_q.venue_name in self._cex_cfg_by_id
+            else 0.0
+        )
+
+        ctx = ExecutionContext(
+            buy_book=buy_book,
+            buy_dex_ladder=buy_dex_ladder,
+            sell_book=sell_book,
+            sell_dex_ladder=sell_dex_ladder,
+            bridge_ladder=bridge_ladder,
+            buy_fee_rate=buy_fee_rate,
+            sell_fee_rate=sell_fee_rate,
+            withdraw_fee_tokens=buy_cex_map.withdraw_fee_tokens if buy_cex_map else 0.0,
+            min_withdraw_tokens=buy_cex_map.min_withdraw_tokens if buy_cex_map else 0.0,
+            security=security,
+            is_cex_buy=is_cex_buy,
+            is_cex_sell=is_cex_sell,
+            is_cross_chain=is_cross_chain,
+        )
+
+        simulations = simulate_ladder(ctx, thresholds.ladder_sizes_usd)
+        capacity = compute_capacity_profile(
+            simulations,
+            min_marginal_spread_pct=thresholds.marginal_capacity_spread_pct,
+        )
+        stability = self.repo.query_route_stability(
+            canonical_id=candidate.canonical_id,
+            buy_venue=buy_q.venue_key,
+            sell_venue=sell_q.venue_key,
+            now_ts=now_ts,
+            optimal_size_usd=capacity.optimal_size_usd,
+            coarse_threshold_pct=thresholds.coarse_spread_pct,
+        )
+
+        # Override CEX buy/sell 15m volume with live Stage 2 trade turnover.
+        buy_vol_15m = (
+            buy_cex_vol15m if is_cex_buy else stability.bilateral_turnover_15m_usd[0]
+        )
+        sell_vol_15m = (
+            sell_cex_vol15m if is_cex_sell else stability.bilateral_turnover_15m_usd[1]
+        )
+        low_sell_warn = bool(
+            capacity.optimal_size_usd > 0.0 and sell_vol_15m < capacity.optimal_size_usd
+        )
+        stability = stability.model_copy(
+            update={
+                "bilateral_turnover_15m_usd": (buy_vol_15m, sell_vol_15m),
+                "low_sell_turnover_warning": low_sell_warn,
+            }
+        )
+
+        sim_500 = next(
+            (s for s in capacity.simulations if abs(s.capital_usd - 500.0) < 1e-6),
+            None,
+        )
+        net_spread_500_pct = (
+            sim_500.net_spread_pct if (sim_500 is not None and sim_500.feasible) else None
+        )
+        if net_spread_500_pct is not None:
+            trigger_spread_pct = net_spread_500_pct
+        elif capacity.optimal_size_usd >= 100.0:
+            opt_sim = next(
+                (
+                    s
+                    for s in capacity.simulations
+                    if abs(s.capital_usd - capacity.optimal_size_usd) < 1e-6 and s.feasible
+                ),
+                None,
+            )
+            trigger_spread_pct = opt_sim.net_spread_pct if opt_sim is not None else -1.0
+        else:
+            trigger_spread_pct = -1.0
+
+        risk_flags = security.risk_flags if security is not None else []
+
+        # Mandatory GoPlus hard-reject before FSM/AI/webhook.
+        if security is not None and security.hard_reject:
+            record = self._build_verified_record(
+                ts=now_ts,
+                candidate=candidate,
+                net_spread_500_pct=net_spread_500_pct,
+                optimal_size_usd=capacity.optimal_size_usd,
+                max_single_profit_usd=capacity.max_single_profit_usd,
+                consecutive_duration_min=stability.consecutive_duration_min,
+                decay_slope_10m=stability.decay_slope_10m,
+                sell_venue_vol_15m_usd=sell_vol_15m,
+                goplus_risk_flags=risk_flags,
+                ai_verdict="TRAP",
+                ai_report_json=json.dumps(
+                    {"source": "goplus_hard_reject", "flags": risk_flags}
+                ),
+            )
+            await self.sink.enqueue_verified_anomaly(record)
+            return False, False, None
+
+        # Quantitative net-spread + persistence gate.
+        if (
+            trigger_spread_pct < thresholds.net_spread_pct
+            or stability.consecutive_duration_min < thresholds.min_duration_minutes
+        ):
+            record = self._build_verified_record(
+                ts=now_ts,
+                candidate=candidate,
+                net_spread_500_pct=net_spread_500_pct,
+                optimal_size_usd=capacity.optimal_size_usd,
+                max_single_profit_usd=capacity.max_single_profit_usd,
+                consecutive_duration_min=stability.consecutive_duration_min,
+                decay_slope_10m=stability.decay_slope_10m,
+                sell_venue_vol_15m_usd=sell_vol_15m,
+                goplus_risk_flags=risk_flags,
+                ai_verdict="SKIPPED",
+                ai_report_json=json.dumps(
+                    {
+                        "source": "quant_gate_filtered",
+                        "trigger_spread_pct": trigger_spread_pct,
+                        "consecutive_duration_min": stability.consecutive_duration_min,
+                    }
+                ),
+            )
+            await self.sink.enqueue_verified_anomaly(record)
+            return False, False, None
+
+        route_key: RouteKey = (candidate.canonical_id, buy_q.venue_key, sell_q.venue_key)
+        seen_stage2_keys.add(route_key)
+        decision = self.fsm.evaluate_candidate(route_key, trigger_spread_pct, now_ts)
+
+        if not decision.should_invoke_ai:
+            record = self._build_verified_record(
+                ts=now_ts,
+                candidate=candidate,
+                net_spread_500_pct=net_spread_500_pct,
+                optimal_size_usd=capacity.optimal_size_usd,
+                max_single_profit_usd=capacity.max_single_profit_usd,
+                consecutive_duration_min=stability.consecutive_duration_min,
+                decay_slope_10m=stability.decay_slope_10m,
+                sell_venue_vol_15m_usd=sell_vol_15m,
+                goplus_risk_flags=risk_flags,
+                ai_verdict="SKIPPED",
+                ai_report_json=json.dumps(
+                    {"source": "fsm_cooldown", "reason": decision.reason}
+                ),
+            )
+            await self.sink.enqueue_verified_anomaly(record)
+            return False, False, None
+
+        price_trajectory = self.repo.query_recent_price_trajectory(
+            canonical_id=candidate.canonical_id,
+            buy_venue=buy_q.venue_key,
+            sell_venue=sell_q.venue_key,
+            now_ts=now_ts,
+            window_minutes=15,
+        )
+        cex_maps = [m for m in (buy_cex_map, sell_cex_map) if m is not None]
+        wallet_verified = all(m.wallet_status_verified for m in cex_maps) if cex_maps else True
+
+        anomaly_candidate = AnomalyCandidate(
+            raw_candidate=candidate,
+            capacity=capacity,
+            stability=stability,
+            security=security,
+            trigger_net_spread_pct=trigger_spread_pct,
+            wallet_status_verified=wallet_verified,
+            price_trajectory=price_trajectory,
+        )
+
+        ai_verdict, diligence, ai_report_json = await self.ai_analyst.analyze(anomaly_candidate)
+        fsm_verdict = ai_verdict if ai_verdict in ("OPPORTUNITY", "TRAP", "UNCERTAIN") else "UNCERTAIN"
+        self.fsm.record_ai_outcome(route_key, fsm_verdict, trigger_spread_pct, now_ts)  # type: ignore[arg-type]
+
+        record = self._build_verified_record(
+            ts=now_ts,
+            candidate=candidate,
+            net_spread_500_pct=net_spread_500_pct,
+            optimal_size_usd=capacity.optimal_size_usd,
+            max_single_profit_usd=capacity.max_single_profit_usd,
+            consecutive_duration_min=stability.consecutive_duration_min,
+            decay_slope_10m=stability.decay_slope_10m,
+            sell_venue_vol_15m_usd=sell_vol_15m,
+            goplus_risk_flags=risk_flags,
+            ai_verdict=ai_verdict,
+            ai_report_json=ai_report_json,
+        )
+        await self.sink.enqueue_verified_anomaly(record)
+
+        rendered_card: str | None = None
+        alert_dispatched = False
+        if self.webhook_notifier.should_notify(ai_verdict):
+            rendered_card = format_telegram_markdown(anomaly_candidate, ai_verdict, diligence)
+            outcomes = await self.webhook_notifier.dispatch(
+                anomaly_candidate, ai_verdict, diligence
+            )
+            alert_dispatched = any(outcomes)
+
+        return True, alert_dispatched, rendered_card
+
+    async def run_cycle(self, now_ts: datetime | None = None) -> CycleSummary:
+        """Execute one complete Stage 0-3 monitoring cycle."""
+        ts = _ensure_utc(now_ts or self._clock())
+        if self._before_cycle_hook is not None:
+            self._before_cycle_hook(self._cycle_count, ts)
+        self._cycle_count += 1
+
+        await self.refresh_mappings_if_due(now_ts=ts)
+
+        coarse_quotes = await self._collect_stage1_quotes(ts)
+        await self.sink.enqueue_coarse_quotes(coarse_quotes)
+
+        from arb_monitor.engine import scan_coarse_candidates
+
+        candidates = scan_coarse_candidates(
+            coarse_quotes,
+            self.mappings,
+            min_raw_spread_pct=self.settings.thresholds.coarse_spread_pct,
+            min_dex_liquidity_usd=self.settings.thresholds.min_dex_liquidity_usd,
+            min_volume_24h_usd=self.settings.thresholds.min_volume_24h_usd,
+        )
+
+        seen_stage2_keys: set[RouteKey] = set()
+        verified_count = 0
+        ai_calls_count = 0
+        alerts_dispatched = 0
+        rendered_cards: list[str] = []
+
+        for candidate in candidates:
+            ai_called, dispatched, card = await self._evaluate_candidate(
+                candidate=candidate,
+                coarse_quotes=coarse_quotes,
+                now_ts=ts,
+                seen_stage2_keys=seen_stage2_keys,
+            )
+            verified_count += 1
+            if ai_called:
+                ai_calls_count += 1
+            if dispatched:
+                alerts_dispatched += 1
+            if card is not None:
+                rendered_cards.append(card)
+
+        self.fsm.mark_missing_resolved(seen_stage2_keys, ts)
+
+        return CycleSummary(
+            ts=ts,
+            coarse_quotes_count=len(coarse_quotes),
+            raw_candidates_count=len(candidates),
+            verified_records_count=verified_count,
+            ai_calls_count=ai_calls_count,
+            alerts_dispatched=alerts_dispatched,
+            rendered_cards=rendered_cards,
+        )
+
+    async def run_loop(self, max_cycles: int | None = None) -> list[CycleSummary]:
+        """Run bounded or continuous fault-tolerant monitoring cycles."""
+        summaries: list[CycleSummary] = []
+        poll_interval = max(0.0, self.settings.scheduler.poll_interval_s)
+
+        while max_cycles is None or len(summaries) < max_cycles:
+            try:
+                summary = await self.run_cycle()
+                summaries.append(summary)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._logger.exception("pipeline_cycle_unhandled_error", error=str(exc))
+                summaries.append(
+                    CycleSummary(
+                        ts=_ensure_utc(self._clock()),
+                        coarse_quotes_count=0,
+                        raw_candidates_count=0,
+                        verified_records_count=0,
+                        ai_calls_count=0,
+                        alerts_dispatched=0,
+                    )
+                )
+
+            if max_cycles is not None and len(summaries) >= max_cycles:
+                break
+            if poll_interval > 0.0:
+                await asyncio.sleep(poll_interval)
+
+        return summaries
+
+    async def close(self) -> None:
+        """Flush buffered Parquet datasets and close all collector sessions."""
+        await self.sink.flush_all()
+        for collector in self.cex_collectors:
+            await collector.close()
+        await self.dex_screener.close()
+        await self.dex_quote.close()
+        await self.bridge_collector.close()
+        await self.goplus_collector.close()
+
+
+class _ReplayExchangeClient:
+    """In-memory async CCXT-like exchange replay backed by recorded_market_bundle.json."""
+
+    def __init__(
+        self,
+        venue_id: str,
+        bundle: dict[str, Any],
+        get_frame_idx: Callable[[], int],
+    ) -> None:
+        self.venue_id = venue_id
+        self.bundle = bundle
+        self.get_frame_idx = get_frame_idx
+
+    async def fetch_currencies(self) -> dict[str, Any]:
+        return dict(self.bundle.get("stage0", {}).get("cex_currencies", {}).get(self.venue_id, {}))
+
+    async def fetch_tickers(self) -> dict[str, Any]:
+        frames = self.bundle.get("frames", [])
+        if not frames:
+            return {}
+        idx = min(self.get_frame_idx(), len(frames) - 1)
+        return dict(frames[idx].get("cex_tickers", {}).get(self.venue_id, {}))
+
+    async def fetch_order_book(self, symbol: str, limit: int = 50) -> dict[str, Any]:
+        books = self.bundle.get("stage2", {}).get("cex_orderbooks", {}).get(self.venue_id, {})
+        book = books.get(symbol, {"bids": [], "asks": []})
+        return {"bids": list(book.get("bids", []))[:limit], "asks": list(book.get("asks", []))[:limit]}
+
+    async def fetch_trades(self, symbol: str) -> list[dict[str, Any]]:
+        vol_map = self.bundle.get("stage2", {}).get("cex_vol_15m_usd", {}).get(self.venue_id, {})
+        vol_usd = float(vol_map.get(symbol, 0.0))
+        if vol_usd <= 0.0:
+            return []
+        frames = self.bundle.get("frames", [])
+        idx = min(self.get_frame_idx(), len(frames) - 1) if frames else 0
+        ts_str = frames[idx]["ts"] if frames else datetime.now(timezone.utc).isoformat()
+        ts_dt = _ensure_utc(datetime.fromisoformat(ts_str))
+        # Synthetic single trade inside trailing 15m window matching recorded 15m turnover.
+        return [{"timestamp": int(ts_dt.timestamp() * 1000), "cost": vol_usd}]
+
+    async def close(self) -> None:
+        return None
+
+
+class _ReplayAIAnalyst(AIAnalyst):
+    """Offline AIAnalyst executing real payload validation against recorded diligence JSON."""
+
+    def __init__(self, config: Any, diligence_payload: dict[str, Any]) -> None:
+        super().__init__(config=config.model_copy(update={"enabled": True, "api_key": "dry-run"}))
+        self._diligence_json = json.dumps(diligence_payload)
+
+    async def _call_openai_compatible(
+        self,
+        client: httpx.AsyncClient,
+        user_payload: dict[str, Any],
+    ) -> str:
+        return self._diligence_json
+
+
+class FixturePipelineFactory:
+    """Constructs an offline deterministic MonitorPipeline from recorded_market_bundle.json."""
+
+    @staticmethod
+    def build(
+        *,
+        settings: AppSettings,
+        bundle_path: Path | None = None,
+        repo_root: Path | None = None,
+    ) -> MonitorPipeline:
+        root = repo_root or Path(__file__).resolve().parents[2]
+        resolved_bundle = bundle_path or (root / "tests" / "fixtures" / "recorded_market_bundle.json")
+        bundle = json.loads(resolved_bundle.read_text(encoding="utf-8"))
+
+        registry_path = Path(settings.scheduler.chain_registry_path)
+        if not registry_path.is_absolute():
+            registry_path = root / registry_path
+        chain_registry = ChainRegistry.from_yaml(registry_path)
+
+        frames: list[dict[str, Any]] = bundle.get("frames", [])
+        base_ts = (
+            _ensure_utc(datetime.fromisoformat(frames[0]["ts"]))
+            if frames
+            else datetime.now(timezone.utc)
+        )
+        replay_state = {"frame_idx": 0}
+
+        def _clock() -> datetime:
+            idx = replay_state["frame_idx"]
+            if idx < len(frames):
+                return _ensure_utc(datetime.fromisoformat(frames[idx]["ts"]))
+            last_ts = _ensure_utc(datetime.fromisoformat(frames[-1]["ts"]))
+            return last_ts + timedelta(minutes=(idx - len(frames) + 1))
+
+        def _before_cycle(cycle_idx: int, _now_ts: datetime) -> None:
+            replay_state["frame_idx"] = cycle_idx
+
+        def _get_frame_idx() -> int:
+            return replay_state["frame_idx"]
+
+        # Build offline mapping fetcher from recorded Stage 0 payload.
+        async def _offline_mapping_fetcher() -> list[VenueAssetMapping]:
+            stage0 = bundle.get("stage0", {})
+            cex_networks: list[RawCEXCurrencyNetwork] = []
+            for venue_id, currencies_payload in stage0.get("cex_currencies", {}).items():
+                cex_networks.extend(
+                    parse_ccxt_currencies(venue_id, currencies_payload, chain_registry)
+                )
+
+            cg_coins = [
+                RawCoinGeckoCoin.model_validate(item) for item in stage0.get("cg_coins", [])
+            ]
+            cg_tickers = [
+                RawCoinGeckoExchangeTicker.model_validate(item)
+                for item in stage0.get("cg_exchange_tickers", [])
+            ]
+
+            lifi_tokens: list[RawLifiToken] = []
+            lifi_to_caip2 = {
+                str(info.lifi_chain_id): cid for cid, info in chain_registry.chains.items()
+            }
+            for raw_chain_key, tok_list in stage0.get("lifi_tokens", {}).items():
+                cid = lifi_to_caip2.get(str(raw_chain_key)) or chain_registry.normalize_chain(
+                    str(raw_chain_key)
+                )
+                if cid is None:
+                    continue
+                for tok in tok_list:
+                    lifi_tokens.append(
+                        RawLifiToken(
+                            chain_id=cid,
+                            address=normalize_contract_address(cid, tok["address"]),
+                            symbol=tok["symbol"],
+                            decimals=int(tok.get("decimals", 18)),
+                            name=tok.get("name", ""),
+                        )
+                    )
+
+            builder = AssetMappingBuilder(
+                chain_registry=chain_registry,
+                enabled_chains=settings.enabled_chains,
+            )
+            built = builder.build_mappings(
+                cex_networks=cex_networks,
+                cg_coins=cg_coins,
+                lifi_tokens=lifi_tokens,
+                cg_exchange_tickers=cg_tickers,
+            )
+            return _expand_cex_mapping_symbols(built, stage0.get("cex_venue_symbols"))
+
+        # DexScreener MockTransport
+        def _dexscreener_handler(request: httpx.Request) -> httpx.Response:
+            parts = request.url.path.strip("/").split("/")
+            dex_chain = parts[2] if len(parts) >= 4 else ""
+            wanted_raw = parts[3].split(",") if len(parts) >= 4 else []
+            wanted = {w.lower() for w in wanted_raw}
+            idx = min(replay_state["frame_idx"], max(0, len(frames) - 1))
+            pairs = frames[idx].get("dexscreener_pairs", {}).get(dex_chain, []) if frames else []
+            filtered = [
+                p
+                for p in pairs
+                if str((p.get("baseToken") or {}).get("address", "")).lower() in wanted
+            ]
+            return httpx.Response(200, json=filtered)
+
+        # DexQuote & LI.FI MockTransport
+        sell_rates = bundle.get("stage2", {}).get("dex_sell_rates", {})
+        sell_rates_ci = {k.lower(): (k, v) for k, v in sell_rates.items()}
+        lifi_to_chain = {str(info.lifi_chain_id): info for info in chain_registry.chains.values()}
+        token_decimals_map: dict[str, int] = {}
+        for tok_list in bundle.get("stage0", {}).get("lifi_tokens", {}).values():
+            for tok in tok_list:
+                token_decimals_map[str(tok["address"]).lower()] = int(tok.get("decimals", 18))
+
+        def _dex_quote_handler(request: httpx.Request) -> httpx.Response:
+            params = request.url.params
+            if request.url.host == "quote-api.jup.ag":
+                in_mint = params.get("inputMint", "")
+                amount_raw = int(params.get("amount", "0"))
+                rate_entry = sell_rates.get(in_mint)
+                if not rate_entry:
+                    return httpx.Response(404, json={"error": "no_route"})
+                in_dec = token_decimals_map.get(in_mint.lower(), 6)
+                out_dec = chain_registry.chains["solana:mainnet"].quote_token.decimals
+                tokens_in = amount_raw / (10**in_dec)
+                usd_out = tokens_in * float(rate_entry["effective_price_usd"])
+                out_raw = int(round(usd_out * (10**out_dec)))
+                return httpx.Response(
+                    200,
+                    json={
+                        "outAmount": str(out_raw),
+                        "prioritizationFeeUsd": float(rate_entry.get("gas_cost_usd", 0.05)),
+                    },
+                )
+
+            # LI.FI same-chain EVM quote
+            from_chain = params.get("fromChain", "")
+            from_tok = params.get("fromToken", "").lower()
+            amount_raw = int(params.get("fromAmount", "0"))
+            matched = sell_rates_ci.get(from_tok)
+            chain_info = lifi_to_chain.get(str(from_chain))
+            if matched is None or chain_info is None:
+                return httpx.Response(404, json={"error": "no_quote"})
+            _, rate_entry = matched
+            in_dec = token_decimals_map.get(from_tok, 18)
+            out_dec = chain_info.quote_token.decimals
+            tokens_in = amount_raw / (10**in_dec)
+            usd_out = tokens_in * float(rate_entry["effective_price_usd"])
+            out_raw = int(round(usd_out * (10**out_dec)))
+            return httpx.Response(
+                200,
+                json={
+                    "estimate": {
+                        "toAmount": str(out_raw),
+                        "gasCosts": [{"amountUSD": float(rate_entry.get("gas_cost_usd", 0.35))}],
+                    }
+                },
+            )
+
+        def _bridge_handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(404, json={"error": "no_bridge_in_fixture"})
+
+        goplus_data = bundle.get("stage2", {}).get("goplus", {})
+        goplus_chain_lookup = {
+            info.goplus_chain_id: cid for cid, info in chain_registry.chains.items()
+        }
+
+        def _goplus_handler(request: httpx.Request) -> httpx.Response:
+            addr = request.url.params.get("contract_addresses", "")
+            if "/solana/" in request.url.path:
+                caip2 = "solana:mainnet"
+            else:
+                gp_id = request.url.path.rstrip("/").split("/")[-1]
+                caip2 = goplus_chain_lookup.get(gp_id, gp_id)
+            chain_entries = goplus_data.get(caip2, {})
+            entry = chain_entries.get(addr) or chain_entries.get(addr.lower())
+            if entry is None:
+                return httpx.Response(200, json={"result": {}})
+            return httpx.Response(200, json={"result": {addr: entry}})
+
+        cex_collectors = [
+            CEXCollector(
+                cfg=cex_cfg,
+                wallet_refresh_s=settings.scheduler.wallet_refresh_s,
+                exchange_client=_ReplayExchangeClient(cex_cfg.id, bundle, _get_frame_idx),
+                chain_registry=chain_registry,
+                max_retries=0,
+                retry_wait_min_s=0.0,
+                retry_wait_max_s=0.0,
+            )
+            for cex_cfg in settings.cexs
+            if cex_cfg.enabled
+        ]
+
+        dex_screener = DexScreenerCollector(
+            client=httpx.AsyncClient(transport=httpx.MockTransport(_dexscreener_handler)),
+            max_retries=0,
+        )
+        dex_quote = DexQuoteCollector(
+            client=httpx.AsyncClient(transport=httpx.MockTransport(_dex_quote_handler)),
+            max_retries=0,
+        )
+        bridge_collector = LifiBridgeCollector(
+            client=httpx.AsyncClient(transport=httpx.MockTransport(_bridge_handler)),
+            max_retries=0,
+        )
+        goplus_collector = GoPlusSecurityCollector(
+            client=httpx.AsyncClient(transport=httpx.MockTransport(_goplus_handler)),
+            max_combined_tax_threshold=settings.thresholds.max_combined_tax,
+            max_retries=0,
+        )
+
+        data_dir = Path(settings.storage.data_dir)
+        sink = BufferedParquetSink(
+            base_dir=data_dir,
+            max_rows=settings.storage.max_buffer_rows,
+            flush_interval_s=settings.storage.flush_interval_s,
+        )
+        repo = DuckDBRepository(base_dir=data_dir, sink=sink)
+        fsm = AnomalyFSM(
+            cooldown_minutes=settings.fsm.cooldown_minutes,
+            uncertain_cooldown_minutes=settings.fsm.uncertain_cooldown_minutes,
+            spread_jump_threshold=settings.fsm.spread_jump_threshold,
+            resolve_after_minutes=settings.fsm.resolve_after_minutes,
+        )
+        diligence_payload = bundle.get("stage3", {}).get("default_diligence", {})
+        ai_analyst = _ReplayAIAnalyst(settings.llm, diligence_payload)
+        # Keep dry-run offline by stripping real webhook credentials.
+        dry_webhook_cfg = WebhookConfig(
+            alert_on_traps=settings.webhook.alert_on_traps,
+            alert_on_uncertain=settings.webhook.alert_on_uncertain,
+        )
+        webhook_notifier = WebhookNotifier(config=dry_webhook_cfg)
+
+        _ = base_ts
+        return MonitorPipeline(
+            settings=settings,
+            chain_registry=chain_registry,
+            cex_collectors=cex_collectors,
+            dex_screener=dex_screener,
+            dex_quote=dex_quote,
+            bridge_collector=bridge_collector,
+            goplus_collector=goplus_collector,
+            sink=sink,
+            repo=repo,
+            fsm=fsm,
+            ai_analyst=ai_analyst,
+            webhook_notifier=webhook_notifier,
+            mapping_fetcher=_offline_mapping_fetcher,
+            clock=_clock,
+            before_cycle_hook=_before_cycle,
+        )

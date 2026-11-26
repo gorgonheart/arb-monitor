@@ -1,0 +1,484 @@
+{
+  "metadata": {
+    "description": "Recorded offline Stage 0-3 market bundle covering ARB, FAKE_PEPE_BSC, PAUSED_COIN, HONEYPOT_MEME, and JUP.",
+    "base_ts": "2026-11-26T11:58:00+00:00"
+  },
+  "stage0": {
+    "cex_currencies": {
+      "binance": {
+        "ARB": {
+          "code": "ARB",
+          "networks": {
+            "ARBITRUM": {
+              "network": "ARBITRUM",
+              "contractAddress": "0x912ce59144191c1204e64559fe8253a0e49e6548",
+              "decimals": 18,
+              "deposit": true,
+              "withdraw": true,
+              "fee": 0.5,
+              "limits": {"withdraw": {"min": 2.0}}
+            }
+          }
+        },
+        "PEPE": {
+          "code": "PEPE",
+          "networks": {
+            "ETH": {
+              "network": "ERC20",
+              "contractAddress": "0x6982508145454ce325ddbe47a25d4ec3d2311933",
+              "decimals": 18,
+              "deposit": true,
+              "withdraw": true,
+              "fee": 100000.0,
+              "limits": {"withdraw": {"min": 500000.0}}
+            }
+          }
+        },
+        "JUP": {
+          "code": "JUP",
+          "networks": {
+            "SOL": {
+              "network": "SOL",
+              "contractAddress": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+              "decimals": 6,
+              "deposit": true,
+              "withdraw": true,
+              "fee": 1.0,
+              "limits": {"withdraw": {"min": 5.0}}
+            }
+          }
+        }
+      },
+      "okx": {
+        "PAUSED": {
+          "code": "PAUSED",
+          "networks": {
+            "BASE": {
+              "network": "BASE",
+              "contractAddress": "0x1111111111111111111111111111111111111111",
+              "decimals": 18,
+              "deposit": true,
+              "withdraw": false,
+              "fee": 1.0,
+              "limits": {"withdraw": {"min": 5.0}}
+            }
+          }
+        }
+      },
+      "gate": {
+        "HONEYPOT_MEME": {
+          "code": "HONEYPOT_MEME",
+          "networks": {
+            "BSC": {
+              "network": "BEP20",
+              "contractAddress": "0xbeef000000000000000000000000000000000001",
+              "decimals": 18,
+              "deposit": true,
+              "withdraw": true,
+              "fee": 10.0,
+              "limits": {"withdraw": {"min": 50.0}}
+            }
+          }
+        }
+      },
+      "mexc": {}
+    },
+    "cex_venue_symbols": {
+      "binance": {
+        "ARB": "ARB/USDT",
+        "PEPE": "PEPE/USDT",
+        "JUP": "JUP/USDT"
+      },
+      "okx": {
+        "PAUSED": "PAUSED/USDT"
+      },
+      "gate": {
+        "HONEYPOT_MEME": "HONEYPOT_MEME/USDT"
+      }
+    },
+    "cg_coins": [
+      {
+        "id": "arbitrum",
+        "symbol": "arb",
+        "name": "Arbitrum",
+        "platforms": {
+          "arbitrum-one": "0x912ce59144191c1204e64559fe8253a0e49e6548"
+        }
+      },
+      {
+        "id": "pepe",
+        "symbol": "pepe",
+        "name": "Pepe",
+        "platforms": {
+          "ethereum": "0x6982508145454ce325ddbe47a25d4ec3d2311933"
+        }
+      },
+      {
+        "id": "paused-coin",
+        "symbol": "paused",
+        "name": "Paused Coin",
+        "platforms": {
+          "base": "0x1111111111111111111111111111111111111111"
+        }
+      },
+      {
+        "id": "HONEYPOT_MEME",
+        "symbol": "honeypot_meme",
+        "name": "Honeypot Meme",
+        "platforms": {
+          "binance-smart-chain": "0xbeef000000000000000000000000000000000001"
+        }
+      },
+      {
+        "id": "jupiter-exchange-solana",
+        "symbol": "jup",
+        "name": "Jupiter",
+        "platforms": {
+          "solana": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN"
+        }
+      }
+    ],
+    "cg_exchange_tickers": [
+      {"venue_name": "binance", "base": "PEPE", "target": "USDT", "coin_id": "pepe"},
+      {"venue_name": "binance", "base": "JUP", "target": "USDT", "coin_id": "jupiter-exchange-solana"},
+      {"venue_name": "binance", "base": "ARB", "target": "USDT", "coin_id": "arbitrum"},
+      {"venue_name": "okx", "base": "PAUSED", "target": "USDT", "coin_id": "paused-coin"},
+      {"venue_name": "gate", "base": "HONEYPOT_MEME", "target": "USDT", "coin_id": "HONEYPOT_MEME"}
+    ],
+    "lifi_tokens": {
+      "42161": [
+        {
+          "address": "0x912ce59144191c1204e64559fe8253a0e49e6548",
+          "symbol": "ARB",
+          "decimals": 18,
+          "name": "Arbitrum"
+        }
+      ],
+      "56": [
+        {
+          "address": "0xdeadbeef00000000000000000000000000009999",
+          "symbol": "PEPE",
+          "decimals": 18,
+          "name": "Fake Pepe BSC"
+        },
+        {
+          "address": "0xbeef000000000000000000000000000000000001",
+          "symbol": "HONEYPOT_MEME",
+          "decimals": 18,
+          "name": "Honeypot Meme"
+        }
+      ],
+      "8453": [
+        {
+          "address": "0x1111111111111111111111111111111111111111",
+          "symbol": "PAUSED",
+          "decimals": 18,
+          "name": "Paused Coin"
+        }
+      ],
+      "1151111081099710": [
+        {
+          "address": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+          "symbol": "JUP",
+          "decimals": 6,
+          "name": "Jupiter"
+        }
+      ]
+    }
+  },
+  "frames": [
+    {
+      "ts": "2026-11-26T11:58:00+00:00",
+      "cex_tickers": {
+        "binance": {
+          "ARB/USDT": {"last": 0.950, "bid": 0.949, "ask": 0.950, "quoteVolume": 12000000.0},
+          "PEPE/USDT": {"last": 0.000010, "bid": 0.0000099, "ask": 0.000010, "quoteVolume": 50000000.0},
+          "JUP/USDT": {"last": 0.800, "bid": 0.799, "ask": 0.800, "quoteVolume": 18000000.0}
+        },
+        "okx": {
+          "PAUSED/USDT": {"last": 1.000, "bid": 0.998, "ask": 1.000, "quoteVolume": 500000.0}
+        },
+        "gate": {
+          "HONEYPOT_MEME/USDT": {"last": 0.100, "bid": 0.099, "ask": 0.100, "quoteVolume": 600000.0}
+        },
+        "mexc": {}
+      },
+      "dexscreener_pairs": {
+        "arbitrum": [
+          {
+            "chainId": "arbitrum",
+            "dexId": "uniswap_v3",
+            "pairAddress": "0xarbpool0001",
+            "baseToken": {"address": "0x912ce59144191c1204e64559fe8253a0e49e6548", "symbol": "ARB"},
+            "priceUsd": "0.960",
+            "liquidity": {"usd": 500000.0},
+            "volume": {"h24": 2000000.0, "h1": 80000.0}
+          }
+        ],
+        "bsc": [
+          {
+            "chainId": "bsc",
+            "dexId": "pancakeswap_v3",
+            "pairAddress": "0xfakepepepool0001",
+            "baseToken": {"address": "0xdeadbeef00000000000000000000000000009999", "symbol": "PEPE"},
+            "priceUsd": "0.000020",
+            "liquidity": {"usd": 80000.0},
+            "volume": {"h24": 300000.0, "h1": 15000.0}
+          },
+          {
+            "chainId": "bsc",
+            "dexId": "pancakeswap_v3",
+            "pairAddress": "0xhoneypotpool0001",
+            "baseToken": {"address": "0xbeef000000000000000000000000000000000001", "symbol": "HONEYPOT_MEME"},
+            "priceUsd": "0.140",
+            "liquidity": {"usd": 95000.0},
+            "volume": {"h24": 250000.0, "h1": 16000.0}
+          }
+        ],
+        "base": [
+          {
+            "chainId": "base",
+            "dexId": "aerodrome",
+            "pairAddress": "0xpausedpool0001",
+            "baseToken": {"address": "0x1111111111111111111111111111111111111111", "symbol": "PAUSED"},
+            "priceUsd": "1.450",
+            "liquidity": {"usd": 120000.0},
+            "volume": {"h24": 350000.0, "h1": 18000.0}
+          }
+        ],
+        "solana": [
+          {
+            "chainId": "solana",
+            "dexId": "raydium",
+            "pairAddress": "RAYJUPPOOL0001",
+            "baseToken": {"address": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN", "symbol": "JUP"},
+            "priceUsd": "1.040",
+            "liquidity": {"usd": 450000.0},
+            "volume": {"h24": 2500000.0, "h1": 340000.0}
+          }
+        ]
+      }
+    },
+    {
+      "ts": "2026-11-26T11:59:00+00:00",
+      "cex_tickers": {
+        "binance": {
+          "ARB/USDT": {"last": 0.950, "bid": 0.949, "ask": 0.950, "quoteVolume": 12050000.0},
+          "PEPE/USDT": {"last": 0.000010, "bid": 0.0000099, "ask": 0.000010, "quoteVolume": 50100000.0},
+          "JUP/USDT": {"last": 0.800, "bid": 0.799, "ask": 0.800, "quoteVolume": 18100000.0}
+        },
+        "okx": {
+          "PAUSED/USDT": {"last": 1.000, "bid": 0.998, "ask": 1.000, "quoteVolume": 505000.0}
+        },
+        "gate": {
+          "HONEYPOT_MEME/USDT": {"last": 0.100, "bid": 0.099, "ask": 0.100, "quoteVolume": 605000.0}
+        },
+        "mexc": {}
+      },
+      "dexscreener_pairs": {
+        "arbitrum": [
+          {
+            "chainId": "arbitrum",
+            "dexId": "uniswap_v3",
+            "pairAddress": "0xarbpool0001",
+            "baseToken": {"address": "0x912ce59144191c1204e64559fe8253a0e49e6548", "symbol": "ARB"},
+            "priceUsd": "0.960",
+            "liquidity": {"usd": 500000.0},
+            "volume": {"h24": 2005000.0, "h1": 80000.0}
+          }
+        ],
+        "bsc": [
+          {
+            "chainId": "bsc",
+            "dexId": "pancakeswap_v3",
+            "pairAddress": "0xfakepepepool0001",
+            "baseToken": {"address": "0xdeadbeef00000000000000000000000000009999", "symbol": "PEPE"},
+            "priceUsd": "0.000020",
+            "liquidity": {"usd": 80000.0},
+            "volume": {"h24": 300000.0, "h1": 15000.0}
+          },
+          {
+            "chainId": "bsc",
+            "dexId": "pancakeswap_v3",
+            "pairAddress": "0xhoneypotpool0001",
+            "baseToken": {"address": "0xbeef000000000000000000000000000000000001", "symbol": "HONEYPOT_MEME"},
+            "priceUsd": "0.140",
+            "liquidity": {"usd": 95000.0},
+            "volume": {"h24": 250000.0, "h1": 16000.0}
+          }
+        ],
+        "base": [
+          {
+            "chainId": "base",
+            "dexId": "aerodrome",
+            "pairAddress": "0xpausedpool0001",
+            "baseToken": {"address": "0x1111111111111111111111111111111111111111", "symbol": "PAUSED"},
+            "priceUsd": "1.450",
+            "liquidity": {"usd": 120000.0},
+            "volume": {"h24": 350000.0, "h1": 18000.0}
+          }
+        ],
+        "solana": [
+          {
+            "chainId": "solana",
+            "dexId": "raydium",
+            "pairAddress": "RAYJUPPOOL0001",
+            "baseToken": {"address": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN", "symbol": "JUP"},
+            "priceUsd": "1.040",
+            "liquidity": {"usd": 450000.0},
+            "volume": {"h24": 2520000.0, "h1": 340000.0}
+          }
+        ]
+      }
+    },
+    {
+      "ts": "2026-11-26T12:00:00+00:00",
+      "cex_tickers": {
+        "binance": {
+          "ARB/USDT": {"last": 0.950, "bid": 0.949, "ask": 0.950, "quoteVolume": 12100000.0},
+          "PEPE/USDT": {"last": 0.000010, "bid": 0.0000099, "ask": 0.000010, "quoteVolume": 50200000.0},
+          "JUP/USDT": {"last": 0.800, "bid": 0.799, "ask": 0.800, "quoteVolume": 18200000.0}
+        },
+        "okx": {
+          "PAUSED/USDT": {"last": 1.000, "bid": 0.998, "ask": 1.000, "quoteVolume": 510000.0}
+        },
+        "gate": {
+          "HONEYPOT_MEME/USDT": {"last": 0.100, "bid": 0.099, "ask": 0.100, "quoteVolume": 610000.0}
+        },
+        "mexc": {}
+      },
+      "dexscreener_pairs": {
+        "arbitrum": [
+          {
+            "chainId": "arbitrum",
+            "dexId": "uniswap_v3",
+            "pairAddress": "0xarbpool0001",
+            "baseToken": {"address": "0x912ce59144191c1204e64559fe8253a0e49e6548", "symbol": "ARB"},
+            "priceUsd": "0.960",
+            "liquidity": {"usd": 500000.0},
+            "volume": {"h24": 2010000.0, "h1": 80000.0}
+          }
+        ],
+        "bsc": [
+          {
+            "chainId": "bsc",
+            "dexId": "pancakeswap_v3",
+            "pairAddress": "0xfakepepepool0001",
+            "baseToken": {"address": "0xdeadbeef00000000000000000000000000009999", "symbol": "PEPE"},
+            "priceUsd": "0.000020",
+            "liquidity": {"usd": 80000.0},
+            "volume": {"h24": 300000.0, "h1": 15000.0}
+          },
+          {
+            "chainId": "bsc",
+            "dexId": "pancakeswap_v3",
+            "pairAddress": "0xhoneypotpool0001",
+            "baseToken": {"address": "0xbeef000000000000000000000000000000000001", "symbol": "HONEYPOT_MEME"},
+            "priceUsd": "0.140",
+            "liquidity": {"usd": 95000.0},
+            "volume": {"h24": 250000.0, "h1": 16000.0}
+          }
+        ],
+        "base": [
+          {
+            "chainId": "base",
+            "dexId": "aerodrome",
+            "pairAddress": "0xpausedpool0001",
+            "baseToken": {"address": "0x1111111111111111111111111111111111111111", "symbol": "PAUSED"},
+            "priceUsd": "1.450",
+            "liquidity": {"usd": 120000.0},
+            "volume": {"h24": 350000.0, "h1": 18000.0}
+          }
+        ],
+        "solana": [
+          {
+            "chainId": "solana",
+            "dexId": "raydium",
+            "pairAddress": "RAYJUPPOOL0001",
+            "baseToken": {"address": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN", "symbol": "JUP"},
+            "priceUsd": "1.040",
+            "liquidity": {"usd": 450000.0},
+            "volume": {"h24": 2550000.0, "h1": 340000.0}
+          }
+        ]
+      }
+    }
+  ],
+  "stage2": {
+    "cex_orderbooks": {
+      "binance": {
+        "JUP/USDT": {
+          "bids": [[0.799, 10000.0], [0.798, 15000.0]],
+          "asks": [[0.800, 10000.0], [0.801, 15000.0]]
+        }
+      },
+      "gate": {
+        "HONEYPOT_MEME/USDT": {
+          "bids": [[0.099, 50000.0], [0.098, 50000.0]],
+          "asks": [[0.100, 50000.0], [0.101, 50000.0]]
+        }
+      }
+    },
+    "cex_vol_15m_usd": {
+      "binance": {
+        "JUP/USDT": 120000.0
+      },
+      "gate": {
+        "HONEYPOT_MEME/USDT": 25000.0
+      }
+    },
+    "dex_sell_rates": {
+      "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN": {
+        "effective_price_usd": 1.032,
+        "gas_cost_usd": 0.05
+      },
+      "0xbeef000000000000000000000000000000000001": {
+        "effective_price_usd": 0.138,
+        "gas_cost_usd": 0.35
+      }
+    },
+    "goplus": {
+      "solana:mainnet": {
+        "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN": {
+          "is_honeypot": "0",
+          "transfer_pausable": "0",
+          "non_transferable": "0",
+          "buy_tax": "0",
+          "sell_tax": "0",
+          "transfer_tax": "0",
+          "transfer_fee": {"current_fee_rate": "0"},
+          "is_mintable": "0",
+          "can_take_back_ownership": "0",
+          "is_blacklisted": "0"
+        }
+      },
+      "eip155:56": {
+        "0xbeef000000000000000000000000000000000001": {
+          "is_honeypot": "1",
+          "transfer_pausable": "0",
+          "buy_tax": "0",
+          "sell_tax": "0.30",
+          "transfer_tax": "0",
+          "is_mintable": "0",
+          "can_take_back_ownership": "0",
+          "is_blacklisted": "0"
+        }
+      }
+    }
+  },
+  "stage3": {
+    "default_diligence": {
+      "verdict": "HIGH_CONFIDENCE_OPPORTUNITY",
+      "risk_score": 2,
+      "root_cause_category": "BRIDGE_LIQUIDITY_IMBALANCE",
+      "recommended_max_capital_usd": 2500.0,
+      "stability_assessment": "Sustained >26% net spread across consecutive 1-minute snapshots with $85k 15m DEX turnover.",
+      "red_flags": [],
+      "evidence_summary": "Verified Solana JUP mint matches Binance SPL withdrawal; GoPlus reports zero freeze or transfer fee; deep L2 orderbook and Raydium liquidity.",
+      "verification_checklist_for_human": [
+        "Confirm Binance JUP SPL withdrawal queue is active",
+        "Verify Raydium/Jupiter slippage at target trade size"
+      ]
+    }
+  }
+}
