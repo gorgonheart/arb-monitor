@@ -184,7 +184,7 @@ class AssetMappingBuilder:
                 withdraw_enabled=net.withdraw_enabled,
                 withdraw_fee_tokens=float(net.withdraw_fee) * mult_float,
                 min_withdraw_tokens=float(net.min_withdraw) * mult_float,
-                wallet_status_verified=True,
+                wallet_status_verified=net.wallet_status_verified,
                 coingecko_id=coingecko_id,
             )
             mappings.append(mapping)

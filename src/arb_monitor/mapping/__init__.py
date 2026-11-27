@@ -10,6 +10,11 @@ from arb_monitor.mapping.chain_normalizer import (
     normalize_contract_address,
     parse_multiplier_symbol,
 )
+from arb_monitor.mapping.hybrid_dex_networks import (
+    ASTER_SUPPORTED_CHAINS,
+    HYPERLIQUID_UNIT_BRIDGE_ASSETS,
+    enrich_hybrid_dex_networks,
+)
 from arb_monitor.mapping.sources import (
     RawCEXCurrencyNetwork,
     RawCoinGeckoCoin,
@@ -22,12 +27,15 @@ from arb_monitor.mapping.sources import (
 )
 
 __all__ = [
+    "ASTER_SUPPORTED_CHAINS",
     "AssetMappingBuilder",
     "ChainRegistry",
+    "HYPERLIQUID_UNIT_BRIDGE_ASSETS",
     "RawCEXCurrencyNetwork",
     "RawCoinGeckoCoin",
     "RawCoinGeckoExchangeTicker",
     "RawLifiToken",
+    "enrich_hybrid_dex_networks",
     "fetch_coingecko_coins_list",
     "fetch_coingecko_exchange_tickers",
     "fetch_lifi_tokens",

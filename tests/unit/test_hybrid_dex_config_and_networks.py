@@ -1,11 +1,19 @@
 from __future__ import annotations
 
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
 from arb_monitor.config import AppSettings
+from arb_monitor.mapping.builder import AssetMappingBuilder
 from arb_monitor.mapping.chain_normalizer import ChainRegistry
+from arb_monitor.mapping.sources import (
+    RawCEXCurrencyNetwork,
+    RawCoinGeckoCoin,
+    RawLifiToken,
+    parse_ccxt_currencies,
+)
 
 
 def test_settings_example_loads_cex_and_hybrid_dex_venues() -> None:
@@ -65,3 +73,224 @@ def test_chain_registry_registers_hyperevm() -> None:
     assert "USDC" in hyperevm.hub_tokens
     assert "HYPE" in hyperevm.hub_tokens
     assert "WHYPE" in hyperevm.hub_tokens
+
+
+def test_hyperliquid_spot_meta_enrichment_hyperevm_usdc_and_unit_tokens() -> None:
+    from arb_monitor.mapping.hybrid_dex_networks import enrich_hybrid_dex_networks
+
+    reg = ChainRegistry.from_yaml(Path("config/chain_registry.yaml"))
+    currencies_payload = {
+        "HYPE": {
+            "id": "HYPE",
+            "code": "HYPE",
+            "networks": None,
+            "info": {
+                "name": "HYPE",
+                "weiDecimals": 8,
+                "evmContract": {
+                    "address": "0x5555555555555555555555555555555555555555",
+                    "evm_extra_wei_decimals": 10,
+                },
+            },
+        },
+        "USDC": {
+            "id": "USDC",
+            "code": "USDC",
+            "networks": None,
+            "info": {"name": "USDC", "weiDecimals": 8},
+        },
+        "USOL": {
+            "id": "USOL",
+            "code": "USOL",
+            "networks": None,
+            "info": {"name": "USOL", "fullName": "Unit Solana", "weiDecimals": 9},
+        },
+        "UUNKNOWN": {
+            "id": "UUNKNOWN",
+            "code": "UUNKNOWN",
+            "networks": None,
+            "info": {"name": "UUNKNOWN", "fullName": "Unit Unknown", "weiDecimals": 8},
+        },
+    }
+    markets_payload = {
+        "HYPE/USDC": {"symbol": "HYPE/USDC", "base": "HYPE", "quote": "USDC", "baseName": "HYPE", "spot": True},
+        "SOL/USDC": {"symbol": "SOL/USDC", "base": "SOL", "quote": "USDC", "baseName": "USOL", "spot": True},
+        "UUNKNOWN/USDC": {
+            "symbol": "UUNKNOWN/USDC",
+            "base": "UUNKNOWN",
+            "quote": "USDC",
+            "baseName": "UUNKNOWN",
+            "spot": True,
+        },
+    }
+
+    nets = enrich_hybrid_dex_networks(
+        "hyperliquid",
+        "hyperliquid",
+        currencies_payload,
+        markets_payload,
+        reg,
+    )
+
+    hype_nets = [n for n in nets if n.currency_code == "HYPE" and n.chain_id == "eip155:999"]
+    assert len(hype_nets) == 1
+    assert hype_nets[0].decimals == 18
+    assert hype_nets[0].withdraw_fee == pytest.approx(0.0)
+    assert hype_nets[0].wallet_status_verified is True
+    assert hype_nets[0].contract_address == "0x5555555555555555555555555555555555555555"
+
+    usdc_arb = [n for n in nets if n.currency_code == "USDC" and n.chain_id == "eip155:42161"]
+    assert len(usdc_arb) == 1
+    assert usdc_arb[0].withdraw_fee == pytest.approx(1.0)
+    assert usdc_arb[0].min_withdraw == pytest.approx(5.0)
+    assert usdc_arb[0].wallet_status_verified is True
+
+    sol_nets = [n for n in nets if n.currency_code == "SOL" and n.chain_id == "solana:mainnet"]
+    assert len(sol_nets) == 1
+    assert sol_nets[0].contract_address == "So11111111111111111111111111111111111111112"
+    assert sol_nets[0].wallet_status_verified is True
+
+    assert [n for n in nets if n.currency_code == "UUNKNOWN"] == []
+
+
+def test_aster_spot_v3_enrichment_and_conservative_verification() -> None:
+    from arb_monitor.mapping.hybrid_dex_networks import (
+        ASTER_SUPPORTED_CHAINS,
+        enrich_hybrid_dex_networks,
+    )
+
+    reg = ChainRegistry.from_yaml(Path("config/chain_registry.yaml"))
+    cake_addr = "0x0e09fabb73bd3ade0a17ecc321fd13a19e81ce82"
+    lifi_tokens = [
+        RawLifiToken(
+            chain_id="eip155:56",
+            address=cake_addr,
+            symbol="CAKE",
+            decimals=18,
+            name="PancakeSwap",
+        )
+    ]
+    markets_payload = {
+        "CAKE/USDT": {
+            "symbol": "CAKE/USDT",
+            "base": "CAKE",
+            "quote": "USDT",
+            "spot": True,
+            "info": {"baseAssetAddress": cake_addr},
+        },
+        "SCAM/USDT": {
+            "symbol": "SCAM/USDT",
+            "base": "SCAM",
+            "quote": "USDT",
+            "spot": True,
+            "info": {"baseAssetAddress": ""},
+        },
+        "SOL/USDC": {"symbol": "SOL/USDC", "base": "SOL", "quote": "USDC", "spot": True, "info": {}},
+        "BNB/USDT": {"symbol": "BNB/USDT", "base": "BNB", "quote": "USDT", "spot": True, "info": {}},
+        "ETH/USDT": {"symbol": "ETH/USDT", "base": "ETH", "quote": "USDT", "spot": True, "info": {}},
+    }
+
+    nets = enrich_hybrid_dex_networks(
+        "aster",
+        "aster",
+        None,
+        markets_payload,
+        reg,
+        lifi_tokens=lifi_tokens,
+    )
+
+    cake_nets = [n for n in nets if n.currency_code == "CAKE"]
+    assert len(cake_nets) == 1
+    assert cake_nets[0].venue_name == "aster"
+    assert cake_nets[0].chain_id == "eip155:56"
+    assert cake_nets[0].contract_address == cake_addr
+    assert cake_nets[0].wallet_status_verified is False
+
+    assert [n for n in nets if n.currency_code == "SCAM"] == []
+
+    for hub in ("SOL", "BNB", "ETH", "USDT", "USDC"):
+        hub_nets = [n for n in nets if n.currency_code == hub]
+        assert len(hub_nets) >= 1
+        for hn in hub_nets:
+            assert hn.chain_id in ASTER_SUPPORTED_CHAINS
+            assert hn.wallet_status_verified is False
+            assert hn.contract_address
+
+
+def test_backpack_native_ccxt_currencies_and_builder_verified_propagation() -> None:
+    from arb_monitor.mapping.hybrid_dex_networks import enrich_hybrid_dex_networks
+
+    reg = ChainRegistry.from_yaml(Path("config/chain_registry.yaml"))
+    backpack_payload = {
+        "SOL": {
+            "code": "SOL",
+            "networks": {
+                "Solana": {
+                    "network": "Solana",
+                    "deposit": True,
+                    "withdraw": True,
+                    "fee": 0.001,
+                    "limits": {"withdraw": {"min": 0.01}},
+                    "info": {
+                        "contractAddress": "So11111111111111111111111111111111111111112",
+                        "decimals": 9,
+                    },
+                },
+                "Arbitrum": {
+                    "network": "Arbitrum",
+                    "deposit": True,
+                    "withdraw": True,
+                    "fee": 0.002,
+                    "limits": {"withdraw": {"min": 0.01}},
+                    "info": {
+                        "contractAddress": "0x1111111111111111111111111111111111111111",
+                        "decimals": 9,
+                    },
+                },
+            },
+        }
+    }
+
+    assert enrich_hybrid_dex_networks("backpack", "backpack", backpack_payload, {}, reg) == []
+
+    parsed = parse_ccxt_currencies("backpack", backpack_payload, reg)
+    assert len(parsed) == 2
+    assert all(n.wallet_status_verified is True for n in parsed)
+    assert {n.chain_id for n in parsed} == {"solana:mainnet", "eip155:42161"}
+
+    aster_net_unverified = RawCEXCurrencyNetwork(
+        venue_name="aster",
+        currency_code="SOL",
+        raw_network="solana:mainnet",
+        chain_id="solana:mainnet",
+        contract_address="So11111111111111111111111111111111111111112",
+        decimals=9,
+        wallet_status_verified=False,
+    )
+    hl_net_verified = RawCEXCurrencyNetwork(
+        venue_name="hyperliquid",
+        currency_code="SOL",
+        raw_network="solana:mainnet",
+        chain_id="solana:mainnet",
+        contract_address="So11111111111111111111111111111111111111112",
+        decimals=9,
+        wallet_status_verified=True,
+    )
+    cg_coins = [
+        RawCoinGeckoCoin(
+            id="solana",
+            symbol="sol",
+            name="Solana",
+            platforms={"solana": "So11111111111111111111111111111111111111112"},
+        )
+    ]
+
+    builder = AssetMappingBuilder(reg, enabled_chains=["solana:mainnet", "eip155:42161", "eip155:56"])
+    mappings = builder.build_mappings(
+        cex_networks=[aster_net_unverified, hl_net_verified],
+        cg_coins=cg_coins,
+        lifi_tokens=[],
+    )
+    by_venue = {m.venue_name: m for m in mappings if m.venue_type == "CEX"}
+    assert by_venue["aster"].wallet_status_verified is False
+    assert by_venue["hyperliquid"].wallet_status_verified is True

@@ -33,6 +33,7 @@ class RawCEXCurrencyNetwork(BaseModel):
     withdraw_enabled: bool = True
     withdraw_fee: float = 0.0
     min_withdraw: float = 0.0
+    wallet_status_verified: bool = True
 
 
 class RawCoinGeckoCoin(BaseModel):
