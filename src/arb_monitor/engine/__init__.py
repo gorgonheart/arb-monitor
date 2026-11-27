@@ -6,6 +6,10 @@ from arb_monitor.engine.normalizer import (
     normalize_cex_ticker_to_coarse_quote,
     normalize_orderbook_snapshot,
 )
+from arb_monitor.engine.sanity_guard import (
+    detect_price_dislocation_suspect,
+    estimate_mev_exposure,
+)
 from arb_monitor.engine.spread_calc import (
     ExecutionContext,
     simulate_ladder,
@@ -17,6 +21,8 @@ __all__ = [
     "ExecutionContext",
     "compute_capacity_profile",
     "compute_stability_metrics",
+    "detect_price_dislocation_suspect",
+    "estimate_mev_exposure",
     "normalize_cex_ticker_to_coarse_quote",
     "normalize_orderbook_snapshot",
     "scan_coarse_candidates",

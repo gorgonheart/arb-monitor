@@ -10,6 +10,7 @@ from typing import Any
 
 import ccxt
 import ccxt.async_support as ccxt_async
+from pydantic import BaseModel
 
 from arb_monitor.collectors.base import AbstractBaseCollector
 from arb_monitor.config import CEXVenueConfig
@@ -55,6 +56,16 @@ def _derive_reference_usd_rates(tickers: dict[str, Any]) -> dict[str, float]:
     return rates
 
 
+class WalletNetworkState(BaseModel):
+    """Per-(currency, chain_id) CEX deposit/withdraw availability and fee snapshot."""
+
+    deposit_enabled: bool | None = None
+    withdraw_enabled: bool | None = None
+    withdraw_fee_tokens: float | None = None
+    min_withdraw_tokens: float | None = None
+    verified: bool = True
+
+
 class CEXCollector(AbstractBaseCollector):
     """Fault-isolated read-only CCXT exchange collector."""
 
@@ -88,6 +99,7 @@ class CEXCollector(AbstractBaseCollector):
         self._owns_exchange = exchange_client is None
         self._exchange = exchange_client if exchange_client is not None else self._build_ccxt_client(cfg)
         self._wallet_cache: dict[tuple[str, str | None], tuple[bool | None, bool | None]] = {}
+        self._wallet_network_states: dict[tuple[str, str | None], WalletNetworkState] = {}
         self._wallet_cache_ts: float | None = None
         self._currencies_supported = hasattr(self._exchange, "fetch_currencies")
         self.last_quote_usd_rates: dict[str, float] = {
@@ -161,15 +173,26 @@ class CEXCollector(AbstractBaseCollector):
             return
 
         updated: dict[tuple[str, str | None], tuple[bool | None, bool | None]] = {}
+        updated_states: dict[tuple[str, str | None], WalletNetworkState] = {}
         for currency_code, entry in payload.items():
             if not isinstance(entry, dict):
                 continue
             code = str(entry.get("code") or currency_code).strip().upper()
             top_dep = entry.get("deposit")
             top_wd = entry.get("withdraw")
-            updated[(code, None)] = (
-                bool(top_dep) if top_dep is not None else None,
-                bool(top_wd) if top_wd is not None else None,
+            top_dep_bool = bool(top_dep) if top_dep is not None else None
+            top_wd_bool = bool(top_wd) if top_wd is not None else None
+            entry_wd_limits = (entry.get("limits") or {}).get("withdraw") or {}
+            top_fee = _opt_float(entry.get("fee"))
+            top_min_wd = _opt_float(entry_wd_limits.get("min"))
+
+            updated[(code, None)] = (top_dep_bool, top_wd_bool)
+            updated_states[(code, None)] = WalletNetworkState(
+                deposit_enabled=top_dep_bool,
+                withdraw_enabled=top_wd_bool,
+                withdraw_fee_tokens=top_fee,
+                min_withdraw_tokens=top_min_wd,
+                verified=True,
             )
             networks = entry.get("networks")
             if isinstance(networks, dict):
@@ -182,15 +205,55 @@ class CEXCollector(AbstractBaseCollector):
                         if self.chain_registry is not None
                         else raw_net
                     )
+                    resolved_chain = chain_id or raw_net
                     dep = net_info.get("deposit", top_dep)
                     wd = net_info.get("withdraw", top_wd)
-                    updated[(code, chain_id or raw_net)] = (
-                        bool(dep) if dep is not None else None,
-                        bool(wd) if wd is not None else None,
+                    dep_bool = bool(dep) if dep is not None else None
+                    wd_bool = bool(wd) if wd is not None else None
+                    info = net_info.get("info") if isinstance(net_info.get("info"), dict) else {}
+                    net_wd_limits = (net_info.get("limits") or {}).get("withdraw") or {}
+                    fee_val = None
+                    for cand in (
+                        net_info.get("fee"),
+                        entry.get("fee"),
+                        info.get("wdFee"),
+                        info.get("withdrawFee"),
+                    ):
+                        if cand is not None and cand != "":
+                            try:
+                                fee_val = float(cand)
+                                break
+                            except (TypeError, ValueError):
+                                continue
+                    min_wd_val = None
+                    for cand in (
+                        net_wd_limits.get("min"),
+                        entry_wd_limits.get("min"),
+                        info.get("minWd"),
+                        info.get("withdrawMin"),
+                    ):
+                        if cand is not None and cand != "":
+                            try:
+                                min_wd_val = float(cand)
+                                break
+                            except (TypeError, ValueError):
+                                continue
+                    updated[(code, resolved_chain)] = (dep_bool, wd_bool)
+                    updated_states[(code, resolved_chain)] = WalletNetworkState(
+                        deposit_enabled=dep_bool,
+                        withdraw_enabled=wd_bool,
+                        withdraw_fee_tokens=fee_val,
+                        min_withdraw_tokens=min_wd_val,
+                        verified=True,
                     )
 
         self._wallet_cache = updated
+        self._wallet_network_states = updated_states
         self._wallet_cache_ts = time.monotonic()
+
+    def get_wallet_network_states(self) -> dict[tuple[str, str | None], WalletNetworkState]:
+        """Return cached per-(currency, chain_id) wallet availability and fee states."""
+        return dict(self._wallet_network_states)
 
     def _resolve_wallet_flags(self, mapping: VenueAssetMapping) -> tuple[bool | None, bool | None]:
         venue_base = mapping.venue_symbol.split("/")[0].strip().upper()
@@ -272,15 +335,16 @@ class CEXCollector(AbstractBaseCollector):
 
         return quotes
 
-    async def fetch_orderbook_and_vol15m(
+    async def fetch_raw_orderbook_and_vol15m(
         self,
         symbol: str,
+        *,
         quote_usd_rate: float,
         unit_multiplier: Decimal = Decimal("1"),
         now_ts: datetime | None = None,
         limit: int = 50,
-    ) -> tuple[OrderBookSnapshot | None, float]:
-        """Fetch Stage 2 L2 orderbook and trailing 15-minute USD trade volume."""
+    ) -> tuple[OrderBookSnapshot | None, OrderBookSnapshot | None, float]:
+        """Fetch Stage 2 L2 orderbook (both USD-normalized and raw quote-denominated) and 15m USD volume."""
         ts = now_ts or datetime.now(timezone.utc)
         if ts.tzinfo is None:
             ts = ts.replace(tzinfo=timezone.utc)
@@ -313,7 +377,7 @@ class CEXCollector(AbstractBaseCollector):
                         vol_15m_usd += cost * quote_usd_rate
 
         if not isinstance(raw_book, dict):
-            return None, vol_15m_usd
+            return None, None, vol_15m_usd
 
         raw_bids = [
             (float(lvl[0]), float(lvl[1]))
@@ -326,7 +390,7 @@ class CEXCollector(AbstractBaseCollector):
             if isinstance(lvl, (list, tuple)) and len(lvl) >= 2
         ]
 
-        snapshot = normalize_orderbook_snapshot(
+        usd_snapshot = normalize_orderbook_snapshot(
             ts=ts,
             venue_name=self.cfg.id,
             symbol=symbol,
@@ -335,7 +399,34 @@ class CEXCollector(AbstractBaseCollector):
             quote_usd_rate=quote_usd_rate,
             unit_multiplier=unit_multiplier,
         )
-        return snapshot, vol_15m_usd
+        raw_snapshot = normalize_orderbook_snapshot(
+            ts=ts,
+            venue_name=self.cfg.id,
+            symbol=symbol,
+            raw_bids=raw_bids,
+            raw_asks=raw_asks,
+            quote_usd_rate=1.0,
+            unit_multiplier=unit_multiplier,
+        )
+        return usd_snapshot, raw_snapshot, vol_15m_usd
+
+    async def fetch_orderbook_and_vol15m(
+        self,
+        symbol: str,
+        quote_usd_rate: float,
+        unit_multiplier: Decimal = Decimal("1"),
+        now_ts: datetime | None = None,
+        limit: int = 50,
+    ) -> tuple[OrderBookSnapshot | None, float]:
+        """Fetch Stage 2 L2 orderbook and trailing 15-minute USD trade volume."""
+        usd_snapshot, _, vol_15m_usd = await self.fetch_raw_orderbook_and_vol15m(
+            symbol,
+            quote_usd_rate=quote_usd_rate,
+            unit_multiplier=unit_multiplier,
+            now_ts=now_ts,
+            limit=limit,
+        )
+        return usd_snapshot, vol_15m_usd
 
     async def close(self) -> None:
         """Close the underlying CCXT async exchange session."""

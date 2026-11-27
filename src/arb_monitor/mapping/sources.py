@@ -234,13 +234,14 @@ async def fetch_coingecko_exchange_tickers(
     venue_name: str,
     cg_exchange_id: str,
     base_url: str = "https://api.coingecko.com/api/v3",
-    max_pages: int = 3,
+    max_pages: int = 10,
     page_delay_s: float = 0.25,
 ) -> list[RawCoinGeckoExchangeTicker]:
     """Fetch CoinGecko exchange tickers to resolve unauthenticated CEX coin IDs."""
     url = f"{base_url.rstrip('/')}/exchanges/{cg_exchange_id}/tickers"
     results: list[RawCoinGeckoExchangeTicker] = []
     seen: set[tuple[str, str, str, str]] = set()
+    zero_addition_streak = 0
 
     for page in range(1, max_pages + 1):
         if page > 1 and page_delay_s > 0.0:
@@ -275,7 +276,11 @@ async def fetch_coingecko_exchange_tickers(
             )
 
         if added_on_page == 0:
-            break
+            zero_addition_streak += 1
+            if zero_addition_streak >= 2:
+                break
+        else:
+            zero_addition_streak = 0
 
     return results
 

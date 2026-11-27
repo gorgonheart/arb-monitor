@@ -129,6 +129,20 @@ class AssetMappingBuilder:
         verified_cex_coins: set[tuple[str, str]] = set()
         cex_seen: set[tuple[str, str, str, str]] = set()
         cex_contract_records: list[VenueAssetMapping] = []
+        wallet_backfill_by_key: dict[tuple[str, str, str], RawCEXCurrencyNetwork] = {}
+
+        for net in cex_networks:
+            norm_chain = self.chain_registry.normalize_chain(
+                net.chain_id
+            ) or self.chain_registry.normalize_chain(net.raw_network)
+            if not self._is_chain_enabled(norm_chain):
+                continue
+            assert norm_chain is not None
+            key = (net.venue_name, net.currency_code.strip().upper(), norm_chain)
+            if not net.contract_address or not net.contract_address.strip():
+                wallet_backfill_by_key.setdefault(key, net)
+            else:
+                wallet_backfill_by_key[key] = net
 
         # 1. Verified CEX network entries with explicit contract addresses
         for net in cex_networks:
@@ -204,8 +218,17 @@ class AssetMappingBuilder:
                 fallback_seen.add(fb_key)
 
                 lifi_tok = lifi_by_contract.get((chain_id, norm_addr))
-                decimals = lifi_tok.decimals if lifi_tok is not None else 18
+                backfill = wallet_backfill_by_key.get(
+                    (ticker.venue_name, venue_symbol, chain_id)
+                ) or wallet_backfill_by_key.get((ticker.venue_name, base_symbol, chain_id))
+                if lifi_tok is not None:
+                    decimals = lifi_tok.decimals
+                elif backfill is not None:
+                    decimals = backfill.decimals
+                else:
+                    decimals = 18
 
+                mult_float = float(unit_multiplier)
                 mapping = VenueAssetMapping(
                     canonical_id=ticker.coin_id,
                     venue_type="CEX",
@@ -216,11 +239,19 @@ class AssetMappingBuilder:
                     chain_id=chain_id,
                     contract_address=norm_addr,
                     decimals=decimals,
-                    deposit_enabled=True,
-                    withdraw_enabled=True,
-                    withdraw_fee_tokens=0.0,
-                    min_withdraw_tokens=0.0,
-                    wallet_status_verified=False,
+                    deposit_enabled=backfill.deposit_enabled if backfill is not None else True,
+                    withdraw_enabled=backfill.withdraw_enabled if backfill is not None else True,
+                    withdraw_fee_tokens=(
+                        float(backfill.withdraw_fee) * mult_float
+                        if backfill is not None
+                        else 0.0
+                    ),
+                    min_withdraw_tokens=(
+                        float(backfill.min_withdraw) * mult_float
+                        if backfill is not None
+                        else 0.0
+                    ),
+                    wallet_status_verified=backfill is not None,
                     coingecko_id=ticker.coin_id,
                 )
                 mappings.append(mapping)
@@ -280,6 +311,39 @@ class AssetMappingBuilder:
                     coingecko_id=cex_mapping.coingecko_id,
                 )
             )
+
+        for chain_info in self.chain_registry.chains.values():
+            if not self._is_chain_enabled(chain_info.chain_id):
+                continue
+            for hub_tok in chain_info.hub_tokens.values():
+                norm_addr = normalize_contract_address(chain_info.chain_id, hub_tok.address)
+                key = (chain_info.chain_id, norm_addr)
+                if key in dex_seen:
+                    continue
+                dex_seen.add(key)
+                canonical_id, coingecko_id, underlying_symbol = self._resolve_canonical_identity(
+                    chain_info.chain_id, norm_addr, contract_to_cg, lifi_by_contract
+                )
+                symbol = hub_tok.symbol.strip().upper() or (underlying_symbol or canonical_id)
+                mappings.append(
+                    VenueAssetMapping(
+                        canonical_id=canonical_id,
+                        venue_type="DEX",
+                        venue_name="onchain",
+                        venue_symbol=symbol,
+                        base_symbol=symbol,
+                        unit_multiplier=Decimal("1"),
+                        chain_id=chain_info.chain_id,
+                        contract_address=norm_addr,
+                        decimals=hub_tok.decimals,
+                        deposit_enabled=True,
+                        withdraw_enabled=True,
+                        withdraw_fee_tokens=0.0,
+                        min_withdraw_tokens=0.0,
+                        wallet_status_verified=True,
+                        coingecko_id=coingecko_id,
+                    )
+                )
 
         return mappings
 
