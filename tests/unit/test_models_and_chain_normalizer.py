@@ -272,8 +272,10 @@ def test_dex_and_bridge_quote_ladder_interpolation():
 
 def test_settings_example_loads_initial_4_cexs_and_4_chains(monkeypatch):
     settings = AppSettings.from_yaml(Path("config/settings.example.yaml"))
-    cex_ids = [c.id for c in settings.cexs if c.enabled]
+    cex_ids = [c.id for c in settings.cexs if c.enabled and c.venue_class == "CEX"]
+    hybrid_ids = [c.id for c in settings.cexs if c.enabled and c.venue_class == "HYBRID_DEX"]
     assert cex_ids == ["binance", "okx", "gate", "mexc"]
+    assert hybrid_ids == ["hyperliquid", "aster", "backpack"]
     gate_cfg = next(c for c in settings.cexs if c.id == "gate")
     assert gate_cfg.ccxt_id == "gateio"
     assert gate_cfg.coingecko_exchange_id == "gate"

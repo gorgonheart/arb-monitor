@@ -244,3 +244,37 @@ chains:
         symbol: "JitoSOL"
         address: "J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn"
         decimals: 9
+
+  "eip155:999":
+    name: "HyperEVM"
+    aliases:
+      - "HYPEREVM"
+      - "HYPERLIQUID"
+      - "HYPERLIQUID-EVM"
+      - "HYPERLIQUID_EVM"
+      - "HYPE"
+    dexscreener_id: "hyperevm"
+    geckoterminal_id: "hyperevm"
+    goplus_chain_id: "999"
+    lifi_chain_id: 999
+    estimated_withdraw_s: 5
+    estimated_deposit_s: 5
+    estimated_swap_s: 3
+    mev_public_mempool: false
+    quote_token:
+      symbol: "USDC"
+      address: "0xb88339cb7199b77e23db6e890353e22632ba630f"
+      decimals: 6
+    hub_tokens:
+      USDC:
+        symbol: "USDC"
+        address: "0xb88339cb7199b77e23db6e890353e22632ba630f"
+        decimals: 6
+      HYPE:
+        symbol: "HYPE"
+        address: "0x5555555555555555555555555555555555555555"
+        decimals: 18
+      WHYPE:
+        symbol: "WHYPE"
+        address: "0x5555555555555555555555555555555555555555"
+        decimals: 18

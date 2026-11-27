@@ -11,11 +11,13 @@ from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, Settings
 
 
 class CEXVenueConfig(BaseModel):
-    """Per-CEX read-only connectivity, fee, and rate-limit settings."""
+    """Per-CEX or Hybrid DEX read-only connectivity, fee, and rate-limit settings."""
 
     id: str
     ccxt_id: str
     coingecko_exchange_id: str | None = None
+    venue_class: Literal["CEX", "HYBRID_DEX"] = "CEX"
+    requires_auth: bool = True
     enabled: bool = True
     taker_fee: float = 0.001
     api_key: str | None = None
@@ -24,6 +26,9 @@ class CEXVenueConfig(BaseModel):
     proxy: str | None = None
     rate_limit_rps: float = 5.0
     timeout_s: float = 10.0
+    default_deposit_s: int | None = None
+    default_withdraw_s: int | None = None
+    hourly_withdraw_cap_usd: float | None = None
 
 
 class ThresholdsConfig(BaseModel):
@@ -212,6 +217,9 @@ def hydrate_cex_credentials_from_env(
     env = os.environ if environ is None else environ
     hydrated: list[CEXVenueConfig] = []
     for cex in cexs:
+        if not cex.requires_auth:
+            hydrated.append(cex.model_copy())
+            continue
         prefix = f"ARB_MONITOR_CEX_{cex.id.upper()}_"
         updates: dict[str, str] = {}
         for suffix, field_name in (

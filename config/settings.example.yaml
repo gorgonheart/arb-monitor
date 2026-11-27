@@ -31,6 +31,43 @@ cexs:
     rate_limit_rps: 5.0
     timeout_s: 20.0
 
+  - id: "hyperliquid"
+    ccxt_id: "hyperliquid"
+    coingecko_exchange_id: null
+    venue_class: "HYBRID_DEX"
+    requires_auth: false
+    enabled: true
+    taker_fee: 0.0007
+    default_deposit_s: 60
+    default_withdraw_s: 90
+    rate_limit_rps: 5.0
+    timeout_s: 20.0
+
+  - id: "aster"
+    ccxt_id: "aster"
+    coingecko_exchange_id: null
+    venue_class: "HYBRID_DEX"
+    requires_auth: false
+    enabled: true
+    taker_fee: 0.001
+    default_deposit_s: 60
+    default_withdraw_s: 120
+    hourly_withdraw_cap_usd: 100000.0
+    rate_limit_rps: 5.0
+    timeout_s: 20.0
+
+  - id: "backpack"
+    ccxt_id: "backpack"
+    coingecko_exchange_id: null
+    venue_class: "HYBRID_DEX"
+    requires_auth: false
+    enabled: true
+    taker_fee: 0.001
+    default_deposit_s: 45
+    default_withdraw_s: 60
+    rate_limit_rps: 5.0
+    timeout_s: 20.0
+
 enabled_chains:
   - "solana:mainnet"
   - "eip155:8453"
