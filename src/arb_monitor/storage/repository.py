@@ -300,3 +300,34 @@ class DuckDBRepository:
             ).pl()
         finally:
             conn.close()
+
+    def query_cex_quoted_assets(self, hours: float = 72.0) -> pl.DataFrame:
+        """Distinct CEX-quoted (venue_name, canonical_id) pairs inside the trailing window.
+
+        Used to measure *executability* coverage — of the assets a venue actually quotes,
+        how many have a verified deposit/withdraw mapping — instead of the full-universe
+        mapping ratio, which is dominated by assets that never enter a candidate path.
+        """
+        conn = self._open_table_connection("coarse_quotes", COARSE_QUOTES_ARROW_SCHEMA, [])
+        if conn is None:
+            return pl.DataFrame({"venue_name": [], "canonical_id": []})
+
+        try:
+            window_sql = "SELECT MAX(ts) FROM coarse_quotes"
+            max_rows = conn.execute(window_sql).fetchall()
+            max_ts = max_rows[0][0] if max_rows else None
+            if max_ts is None:
+                return pl.DataFrame({"venue_name": [], "canonical_id": []})
+            cutoff = _normalize_utc(max_ts) - timedelta(hours=hours) if hours > 0.0 else None
+            if cutoff is None:
+                return conn.sql(
+                    "SELECT DISTINCT venue_name, canonical_id FROM coarse_quotes "
+                    "WHERE venue_type = 'CEX'"
+                ).pl()
+            return conn.sql(
+                "SELECT DISTINCT venue_name, canonical_id FROM coarse_quotes "
+                "WHERE venue_type = 'CEX' AND ts >= ?",
+                params=[cutoff],
+            ).pl()
+        finally:
+            conn.close()

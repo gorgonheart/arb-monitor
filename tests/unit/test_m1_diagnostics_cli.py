@@ -240,3 +240,50 @@ async def test_shadow_run_report_populated_26h_passes_exit_gate(tmp_path: Path) 
     assert strict.regular_p95_limit_s == pytest.approx(0.001)
     relaxed = generate_shadow_run_report(tmp_path, hours=72.0, max_regular_p95_s=120.0)
     assert relaxed.exit_gate.regular_cycle_p95_ok is True
+
+
+async def test_wallet_coverage_grades_quoted_assets_not_full_universe(tmp_path: Path) -> None:
+    """The gate must measure executability of quoted assets, not the CoinGecko fallback universe."""
+    from arb_monitor.diagnostics.report import _compute_wallet_coverage
+    from arb_monitor.models.market import CoarseQuote
+
+    now = datetime.now(timezone.utc)
+    sink = BufferedParquetSink(base_dir=tmp_path, max_rows=5000, flush_interval_s=300.0)
+    quotes = [
+        CoarseQuote(
+            ts=now,
+            canonical_id=cid,
+            symbol=f"{cid.upper()}",
+            venue_type="CEX",
+            venue_name="binance",
+            venue_key="binance",
+            pool_or_pair=f"{cid.upper()}/USDT",
+            price_usd=1.0,
+        )
+        for cid in ("asset-0", "asset-1")
+    ]
+    await sink.enqueue_coarse_quotes(quotes)
+    await sink.flush_all()
+
+    mappings = [
+        VenueAssetMapping(
+            canonical_id=f"asset-{i}",
+            venue_type="CEX",
+            venue_name="binance",
+            venue_symbol=f"A{i}/USDT",
+            base_symbol=f"A{i}",
+            chain_id="solana:mainnet",
+            contract_address=f"Addr{i}",
+            decimals=9,
+            wallet_status_verified=(i < 2),
+        )
+        for i in range(10)
+    ]
+    save_mapping_parquet(mappings, tmp_path / "mapping" / "asset_mapping.parquet")
+
+    coverage = _compute_wallet_coverage(tmp_path, [], hours=72.0)
+    binance = coverage["binance"]
+    assert binance["quoted_total"] == 2
+    assert binance["quoted_verified"] == 2
+    assert binance["ratio"] == pytest.approx(1.0)
+    assert binance["legacy_ratio"] == pytest.approx(0.2)

@@ -98,7 +98,17 @@ def _compute_quantiles(values: list[float]) -> dict[str, float]:
 def _compute_wallet_coverage(
     base_dir: Path,
     telemetry_rows: list[dict[str, Any]],
+    *,
+    hours: float = 72.0,
+    repo: DuckDBRepository | None = None,
 ) -> dict[str, dict[str, float | int | str]]:
+    """Per-venue wallet coverage.
+
+    ``ratio`` grades *executability*: of the assets the venue actually quoted in the window,
+    how many have a CEX mapping with a verified deposit/withdraw route. ``legacy_ratio`` keeps
+    the old verified/all-mapping-rows number, which is dominated by CoinGecko fallback rows for
+    assets that never enter a candidate path (binance 479/797 = 60% vs 100% of quoted assets).
+    """
     telemetry_stats: dict[str, dict[str, float | int | str]] = {}
     telemetry_classes: dict[str, str] = {}
     if telemetry_rows:
@@ -125,6 +135,7 @@ def _compute_wallet_coverage(
     if mapping_path.exists():
         mappings = load_mapping_parquet(mapping_path)
         stats: dict[str, dict[str, float | int | str]] = {}
+        verified_keys: set[tuple[str, str]] = set()
         for m in mappings:
             if m.venue_type != "CEX":
                 continue
@@ -140,9 +151,37 @@ def _compute_wallet_coverage(
             entry["total"] = int(entry["total"]) + 1
             if m.wallet_status_verified:
                 entry["verified"] = int(entry["verified"]) + 1
-        for entry in stats.values():
+                verified_keys.add((m.venue_name, m.canonical_id))
+
+        quoted: dict[str, dict[str, int]] = {}
+        try:
+            quote_repo = repo if repo is not None else DuckDBRepository(base_dir=base_dir)
+            quoted_df = quote_repo.query_cex_quoted_assets(hours=hours)
+            for row in quoted_df.iter_rows(named=True):
+                venue = str(row["venue_name"])
+                canonical_id = str(row["canonical_id"])
+                bucket = quoted.setdefault(venue, {"total": 0, "verified": 0})
+                bucket["total"] += 1
+                if (venue, canonical_id) in verified_keys:
+                    bucket["verified"] += 1
+        except Exception:
+            quoted = {}
+
+        for venue, entry in stats.items():
             total = int(entry["total"])
-            entry["ratio"] = round(int(entry["verified"]) / total, 4) if total > 0 else 0.0
+            legacy_ratio = round(int(entry["verified"]) / total, 4) if total > 0 else 0.0
+            entry["legacy_ratio"] = legacy_ratio
+            bucket = quoted.get(venue)
+            quoted_total = int(bucket["total"]) if bucket else 0
+            if quoted_total > 0:
+                quoted_verified = int(bucket["verified"])
+                entry["quoted_total"] = quoted_total
+                entry["quoted_verified"] = quoted_verified
+                entry["ratio"] = round(quoted_verified / quoted_total, 4)
+            else:
+                entry["quoted_total"] = 0
+                entry["quoted_verified"] = 0
+                entry["ratio"] = legacy_ratio
         if stats:
             return stats
 
@@ -207,7 +246,9 @@ def generate_shadow_run_report(
         total_noise_pools_filtered = 0
         total_collector_errors = 0
 
-    wallet_verified_by_venue = _compute_wallet_coverage(base_dir, telemetry_rows)
+    wallet_verified_by_venue = _compute_wallet_coverage(
+        base_dir, telemetry_rows, hours=hours, repo=repo
+    )
 
     packets_df = repo.query_candidate_packets(limit=100000)
     packet_rows = packets_df.to_dicts()
@@ -310,7 +351,7 @@ def generate_shadow_run_report(
         )
     if not wallet_coverage_ok:
         reasons.append(
-            f"CEX venues >= {MIN_CEX_VERIFIED_RATIO * 100:.0f}% wallet-verified: "
+            f"CEX venues with >= {MIN_CEX_VERIFIED_RATIO * 100:.0f}% quoted-asset executability: "
             f"{verified_cexs} < {MIN_VERIFIED_CEXS}."
         )
     if not zero_fatal_errors_ok:
@@ -422,16 +463,28 @@ def render_shadow_report_markdown(report: ShadowRunReport) -> str:
     if report.wallet_verified_by_venue:
         lines.extend(
             [
-                "| Venue | Class | Verified | Total | Coverage |",
-                "| :--- | :--- | ---: | ---: | ---: |",
+                "| Venue | Class | Quoted | Quoted Verified | Executability | All Mapped | Verified | Map Coverage |",
+                "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
             ]
         )
         for venue, stats in sorted(report.wallet_verified_by_venue.items()):
             venue_class = str(stats.get("venue_class", "CEX"))
+            legacy_ratio = float(stats.get("legacy_ratio", stats.get("ratio", 0.0)))
             lines.append(
-                f"| {venue} | {venue_class} | {int(stats.get('verified', 0))} | "
-                f"{int(stats.get('total', 0))} | {float(stats.get('ratio', 0.0)) * 100:.2f}% |"
+                f"| {venue} | {venue_class} | {int(stats.get('quoted_total', 0))} | "
+                f"{int(stats.get('quoted_verified', 0))} | "
+                f"{float(stats.get('ratio', 0.0)) * 100:.2f}% | "
+                f"{int(stats.get('total', 0))} | {int(stats.get('verified', 0))} | "
+                f"{legacy_ratio * 100:.2f}% |"
             )
+        lines.extend(
+            [
+                "",
+                "_`Executability` = verified CEX mappings / assets the venue actually quoted in the "
+                "window (the M1 gate basis). `Map Coverage` = verified / all mapped rows, which is "
+                "diluted by CoinGecko fallback rows that never enter a candidate path._",
+            ]
+        )
     else:
         lines.append("_No CEX wallet mapping telemetry available yet._")
 

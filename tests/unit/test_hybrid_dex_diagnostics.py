@@ -97,7 +97,10 @@ async def test_m1_exit_gate_rejects_when_only_hybrid_dex_venues_verified(tmp_pat
     assert report.exit_gate.passed is False
 
     md = render_shadow_report_markdown(report)
-    assert "| Venue | Class | Verified | Total | Coverage |" in md
+    assert (
+        "| Venue | Class | Quoted | Quoted Verified | Executability "
+        "| All Mapped | Verified | Map Coverage |"
+    ) in md
     assert "| hyperliquid | HYBRID_DEX |" in md
     assert "| binance | CEX |" in md
 
