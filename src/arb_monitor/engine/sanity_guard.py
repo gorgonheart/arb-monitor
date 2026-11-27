@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from arb_monitor.models.handoff import MEVExposureLevel
 from arb_monitor.models.market import CoarseQuote
 
-_CANONICAL_SPLIT_FACTORS = (4, 5, 10, 20, 25, 50, 100, 1000, 10000)
+_CANONICAL_SPLIT_FACTORS = (2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 25, 50, 100, 1000, 10000)
 
 
 def detect_price_dislocation_suspect(

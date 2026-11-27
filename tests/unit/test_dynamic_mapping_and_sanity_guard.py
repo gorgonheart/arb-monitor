@@ -81,6 +81,18 @@ def test_split_dislocation_and_mev_exposure_guards():
     )
     assert normal_flags == []
 
+    # 2026-11-27 M1 shadow run: Binance BEP20 SNDKB at $80.34 vs PancakeSwap $640.55
+    # (ratio 7.97) was promoted to TIER_A because the 8x split factor was missing from the
+    # canonical list, so the tokenized-stock mismatch was never quarantined.
+    eight_x_flags = detect_price_dislocation_suspect(
+        80.34,
+        640.55,
+        canonical_id="sandisk-bstocks-tokenized-stock",
+        wallet_status_verified=True,
+        sell_vol_15m_usd=92072.0,
+    )
+    assert "CORP_ACTION_SPLIT_SUSPECT" in eight_x_flags
+
     mev_lvl, mev_notes = estimate_mev_exposure(
         capital_usd=2500.0,
         dex_pool_liquidity_usd=20000.0,
