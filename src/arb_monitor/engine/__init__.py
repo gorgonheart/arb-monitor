@@ -15,6 +15,7 @@ from arb_monitor.engine.path_graph import discover_multihop_paths, select_active
 from arb_monitor.engine.sanity_guard import (
     detect_price_dislocation_suspect,
     estimate_mev_exposure,
+    filter_noisy_stage1_quotes,
 )
 from arb_monitor.engine.scoring import (
     build_execution_candidate_packet,
@@ -36,6 +37,7 @@ __all__ = [
     "detect_price_dislocation_suspect",
     "discover_multihop_paths",
     "estimate_mev_exposure",
+    "filter_noisy_stage1_quotes",
     "normalize_cex_ticker_to_coarse_quote",
     "normalize_orderbook_snapshot",
     "scan_coarse_candidates",

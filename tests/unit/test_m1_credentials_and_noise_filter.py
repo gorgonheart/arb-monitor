@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from pathlib import Path
 
 from arb_monitor.config import AppSettings, CEXVenueConfig, hydrate_cex_credentials_from_env
+from arb_monitor.engine.sanity_guard import filter_noisy_stage1_quotes
+from arb_monitor.models.market import CoarseQuote
 
 
 def test_cex_env_hydration_overrides_specific_venue_only(monkeypatch) -> None:
@@ -45,3 +48,110 @@ def test_gitignore_protects_local_settings_and_env() -> None:
     assert "config/settings.local.yaml" in gi
     assert ".env" in gi
     assert "reports/" in gi
+
+
+def _quote(
+    *,
+    cid: str,
+    symbol: str,
+    venue_type: str,
+    venue_name: str,
+    price_usd: float,
+    chain_id: str | None = None,
+) -> CoarseQuote:
+    now = datetime(2026, 11, 27, 12, 0, tzinfo=timezone.utc)
+    venue_key = venue_name if venue_type == "CEX" else f"{venue_name}:{chain_id}"
+    return CoarseQuote(
+        ts=now,
+        canonical_id=cid,
+        symbol=symbol,
+        venue_type=venue_type,  # type: ignore[arg-type]
+        venue_name=venue_name,
+        venue_key=venue_key,
+        chain_id=chain_id,
+        pool_or_pair=f"{symbol}/USDT" if venue_type == "CEX" else "pool1",
+        price_usd=price_usd,
+        bid_usd=price_usd,
+        ask_usd=price_usd,
+        volume_24h_usd=50000.0,
+        liquidity_usd=6000.0 if venue_type == "DEX" else None,
+    )
+
+
+def test_filter_noisy_stage1_quotes_drops_dust_pool_against_cex() -> None:
+    quotes = [
+        _quote(cid="endurance", symbol="ACE", venue_type="CEX", venue_name="binance", price_usd=0.073),
+        _quote(
+            cid="endurance",
+            symbol="ACE",
+            venue_type="DEX",
+            venue_name="uniswap_v4",
+            chain_id="eip155:56",
+            price_usd=1.875e-18,
+        ),
+    ]
+    clean, dropped = filter_noisy_stage1_quotes(quotes)
+    assert dropped == 1
+    assert len(clean) == 1
+    assert clean[0].venue_type == "CEX"
+
+
+def test_filter_noisy_stage1_quotes_drops_150x_outlier_but_preserves_split_suspect() -> None:
+    quotes = [
+        _quote(cid="tok-a", symbol="TOKA", venue_type="CEX", venue_name="binance", price_usd=0.10),
+        _quote(cid="tok-a", symbol="TOKA", venue_type="CEX", venue_name="okx", price_usd=0.10),
+        _quote(
+            cid="tok-a",
+            symbol="TOKA",
+            venue_type="DEX",
+            venue_name="pancakeswap",
+            chain_id="eip155:56",
+            price_usd=15.0,
+        ),
+        _quote(
+            cid="netflix-ondo-tokenized-stock",
+            symbol="NFLXON",
+            venue_type="CEX",
+            venue_name="gate",
+            price_usd=587.06,
+        ),
+        _quote(
+            cid="netflix-ondo-tokenized-stock",
+            symbol="NFLXON",
+            venue_type="DEX",
+            venue_name="raydium",
+            chain_id="solana:mainnet",
+            price_usd=60.25,
+        ),
+    ]
+    clean, dropped = filter_noisy_stage1_quotes(quotes)
+    assert dropped == 1
+    cids_and_types = [(q.canonical_id, q.venue_type) for q in clean]
+    assert ("tok-a", "DEX") not in cids_and_types
+    assert ("netflix-ondo-tokenized-stock", "DEX") in cids_and_types
+    assert ("netflix-ondo-tokenized-stock", "CEX") in cids_and_types
+
+
+def test_filter_noisy_stage1_quotes_preserves_pure_crosschain_dex_without_cex() -> None:
+    quotes = [
+        _quote(
+            cid="pure-dex",
+            symbol="PDEX",
+            venue_type="DEX",
+            venue_name="aerodrome",
+            chain_id="eip155:8453",
+            price_usd=1.00,
+        ),
+        _quote(
+            cid="pure-dex",
+            symbol="PDEX",
+            venue_type="DEX",
+            venue_name="uniswap",
+            chain_id="eip155:42161",
+            price_usd=1.30,
+        ),
+    ]
+    clean, dropped = filter_noisy_stage1_quotes(quotes)
+    assert dropped == 0
+    assert len(clean) == 2
+

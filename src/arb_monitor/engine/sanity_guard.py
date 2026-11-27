@@ -1,6 +1,12 @@
 """Deterministic price-dislocation / split quarantine and static MEV exposure heuristics."""
 
+import math
+import statistics
+from collections import defaultdict
+from collections.abc import Sequence
+
 from arb_monitor.models.handoff import MEVExposureLevel
+from arb_monitor.models.market import CoarseQuote
 
 _CANONICAL_SPLIT_FACTORS = (4, 5, 10, 20, 25, 50, 100, 1000, 10000)
 
@@ -73,3 +79,42 @@ def estimate_mev_exposure(
         return "MEDIUM", med_reasons
 
     return "LOW", ["low_impact_or_l2_sequencer"]
+
+
+def filter_noisy_stage1_quotes(
+    quotes: Sequence[CoarseQuote],
+    *,
+    min_sane_price_usd: float = 1e-12,
+    max_dex_cex_price_ratio: float = 100.0,
+) -> tuple[list[CoarseQuote], int]:
+    """Filter broken/dust Stage 1 quotes and extreme DEX outliers against CEX medians."""
+    sane_quotes: list[CoarseQuote] = []
+    cex_prices_by_cid: dict[str, list[float]] = defaultdict(list)
+    dropped = 0
+
+    for quote in quotes:
+        if not math.isfinite(quote.price_usd) or quote.price_usd < min_sane_price_usd:
+            dropped += 1
+            continue
+        sane_quotes.append(quote)
+        if quote.venue_type == "CEX":
+            cex_prices_by_cid[quote.canonical_id].append(quote.price_usd)
+
+    cex_median_by_cid = {
+        cid: statistics.median(prices)
+        for cid, prices in cex_prices_by_cid.items()
+        if prices
+    }
+
+    clean_quotes: list[CoarseQuote] = []
+    for quote in sane_quotes:
+        if quote.venue_type == "DEX" and quote.canonical_id in cex_median_by_cid:
+            cex_med = cex_median_by_cid[quote.canonical_id]
+            if cex_med > 0.0:
+                ratio = max(quote.price_usd / cex_med, cex_med / quote.price_usd)
+                if ratio > max_dex_cex_price_ratio:
+                    dropped += 1
+                    continue
+        clean_quotes.append(quote)
+
+    return clean_quotes, dropped
