@@ -53,6 +53,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional maximum number of polling cycles before graceful shutdown.",
     )
     parser.add_argument(
+        "--max-duration-s",
+        type=float,
+        default=None,
+        help="Optional wall-clock budget in seconds; stops gracefully once exceeded.",
+    )
+    parser.add_argument(
         "--data-dir",
         default=None,
         help="Optional override for storage.data_dir.",
@@ -196,7 +202,9 @@ async def async_main(argv: Sequence[str] | None = None) -> int:
                 summaries.append(await pipeline.run_cycle())
         else:
             max_cycles = 1 if (args.once and args.max_cycles is None) else args.max_cycles
-            summaries = await pipeline.run_loop(max_cycles=max_cycles)
+            summaries = await pipeline.run_loop(
+                max_cycles=max_cycles, max_duration_s=args.max_duration_s
+            )
     finally:
         if server_task is not None and uvi_server is not None:
             uvi_server.should_exit = True

@@ -232,3 +232,11 @@ async def test_shadow_run_report_populated_26h_passes_exit_gate(tmp_path: Path) 
     assert report.top_dislocation_flags["CORP_ACTION_SPLIT_SUSPECT"] == 1
     assert "p50" in report.score_quantiles
     assert len(report.calibration_recommendations) >= 1
+
+    # The p95 gate limit is overridable so a staged rollout can be graded at a looser bound.
+    assert report.regular_p95_limit_s == pytest.approx(15.0)
+    strict = generate_shadow_run_report(tmp_path, hours=72.0, max_regular_p95_s=0.001)
+    assert strict.exit_gate.regular_cycle_p95_ok is False
+    assert strict.regular_p95_limit_s == pytest.approx(0.001)
+    relaxed = generate_shadow_run_report(tmp_path, hours=72.0, max_regular_p95_s=120.0)
+    assert relaxed.exit_gate.regular_cycle_p95_ok is True

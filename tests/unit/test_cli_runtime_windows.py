@@ -52,6 +52,24 @@ def test_structlog_routed_to_stderr_keeps_stdout_clean() -> None:
     assert proc.stdout.strip() == ""
 
 
+def test_duration_budget_and_relaxed_p95_flags_parse() -> None:
+    """Staged rollouts need a wall-clock budget and a relocatable p95 gate."""
+    from arb_monitor.diagnostics.report import (
+        MAX_REGULAR_CYCLE_P95_S,
+        build_arg_parser as build_report_parser,
+    )
+    from arb_monitor.main import build_arg_parser
+
+    run_args = build_arg_parser().parse_args(["--max-duration-s", "3600"])
+    assert run_args.max_duration_s == 3600.0
+    assert build_arg_parser().parse_args([]).max_duration_s is None
+
+    default_report = build_report_parser().parse_args([])
+    assert default_report.max_regular_p95_s == MAX_REGULAR_CYCLE_P95_S
+    relaxed = build_report_parser().parse_args(["--max-regular-p95-s", "120"])
+    assert relaxed.max_regular_p95_s == 120.0
+
+
 def test_preflight_json_stdout_is_parseable_and_strict_blocks_without_keys() -> None:
     proc = subprocess.run(
         [

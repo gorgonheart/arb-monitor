@@ -2754,12 +2754,19 @@ class MonitorPipeline:
             top_packets=top_packets,
         )
 
-    async def run_loop(self, max_cycles: int | None = None) -> list[CycleSummary]:
+    async def run_loop(
+        self,
+        max_cycles: int | None = None,
+        max_duration_s: float | None = None,
+    ) -> list[CycleSummary]:
         """Run bounded or continuous fault-tolerant monitoring cycles."""
         summaries: list[CycleSummary] = []
         poll_interval = max(0.0, self.settings.scheduler.poll_interval_s)
+        deadline = None if max_duration_s is None else time.monotonic() + max(0.0, max_duration_s)
 
         while max_cycles is None or len(summaries) < max_cycles:
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             cycle_start = time.monotonic()
             try:
                 summary = await self.run_cycle()
@@ -2783,6 +2790,8 @@ class MonitorPipeline:
                 break
             if poll_interval > 0.0:
                 remaining = max(0.0, poll_interval - (time.monotonic() - cycle_start))
+                if deadline is not None:
+                    remaining = min(remaining, max(0.0, deadline - time.monotonic()))
                 if remaining > 0.0:
                     await asyncio.sleep(remaining)
 

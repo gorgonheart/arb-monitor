@@ -45,6 +45,7 @@ class ShadowRunReport(BaseModel):
     observed_span_hours: float
     regular_cycle_p50_s: float
     regular_cycle_p95_s: float
+    regular_p95_limit_s: float = MAX_REGULAR_CYCLE_P95_S
     discovery_cycle_max_s: float
     avg_edge_cache_hit_rate: float
     total_noise_pools_filtered: int
@@ -148,7 +149,12 @@ def _compute_wallet_coverage(
     return telemetry_stats
 
 
-def generate_shadow_run_report(data_dir: Path, *, hours: float = 72.0) -> ShadowRunReport:
+def generate_shadow_run_report(
+    data_dir: Path,
+    *,
+    hours: float = 72.0,
+    max_regular_p95_s: float = MAX_REGULAR_CYCLE_P95_S,
+) -> ShadowRunReport:
     """Analyze cycle_telemetry, candidate_packets, anomalies, and mappings via DuckDB."""
     base_dir = Path(data_dir)
     repo = DuckDBRepository(base_dir=base_dir)
@@ -276,7 +282,7 @@ def generate_shadow_run_report(data_dir: Path, *, hours: float = 72.0) -> Shadow
     profit_quantiles_usd = _compute_quantiles(non_rejected_profits)
 
     span_hours_ok = total_cycles > 0 and observed_span_hours >= MIN_SHADOW_HOURS
-    regular_cycle_p95_ok = total_cycles > 0 and regular_cycle_p95_s < MAX_REGULAR_CYCLE_P95_S
+    regular_cycle_p95_ok = total_cycles > 0 and regular_cycle_p95_s < max_regular_p95_s
     verified_cexs = sum(
         1
         for stats in wallet_verified_by_venue.values()
@@ -299,7 +305,7 @@ def generate_shadow_run_report(data_dir: Path, *, hours: float = 72.0) -> Shadow
         )
     if not regular_cycle_p95_ok:
         reasons.append(
-            f"Regular cycle p95 {regular_cycle_p95_s:.2f}s >= limit {MAX_REGULAR_CYCLE_P95_S:.1f}s "
+            f"Regular cycle p95 {regular_cycle_p95_s:.2f}s >= limit {max_regular_p95_s:.1f}s "
             f"(or 0 cycles)."
         )
     if not wallet_coverage_ok:
@@ -323,7 +329,7 @@ def generate_shadow_run_report(data_dir: Path, *, hours: float = 72.0) -> Shadow
         if not regular_cycle_p95_ok:
             recommendations.append(
                 "Lower thresholds.max_stage2_candidates_per_cycle or raise "
-                "thresholds.multihop_coarse_spread_pct to bring regular cycle p95 below 15s."
+                f"thresholds.multihop_coarse_spread_pct to bring regular cycle p95 below {max_regular_p95_s:.0f}s."
             )
         if avg_edge_cache_hit_rate < 0.20:
             recommendations.append(
@@ -361,6 +367,7 @@ def generate_shadow_run_report(data_dir: Path, *, hours: float = 72.0) -> Shadow
         observed_span_hours=observed_span_hours,
         regular_cycle_p50_s=regular_cycle_p50_s,
         regular_cycle_p95_s=regular_cycle_p95_s,
+        regular_p95_limit_s=max_regular_p95_s,
         discovery_cycle_max_s=discovery_cycle_max_s,
         avg_edge_cache_hit_rate=avg_edge_cache_hit_rate,
         total_noise_pools_filtered=total_noise_pools_filtered,
@@ -402,6 +409,7 @@ def render_shadow_report_markdown(report: ShadowRunReport) -> str:
         f"| Observed Span (hours) | {report.observed_span_hours:.2f} |",
         f"| Regular Cycle p50 (s) | {report.regular_cycle_p50_s:.4f} |",
         f"| Regular Cycle p95 (s) | {report.regular_cycle_p95_s:.4f} |",
+        f"| Regular Cycle p95 Limit (s) | {report.regular_p95_limit_s:.1f} |",
         f"| Discovery Cycle Max (s) | {report.discovery_cycle_max_s:.4f} |",
         f"| Avg Stage2EdgeCache Hit Rate | {report.avg_edge_cache_hit_rate * 100:.2f}% |",
         f"| Stage 1 Noise Pools Filtered | {report.total_noise_pools_filtered} |",
@@ -470,7 +478,7 @@ def render_shadow_report_markdown(report: ShadowRunReport) -> str:
             "",
             f"- **Exit Gate Passed**: `{report.exit_gate.passed}`",
             f"- **Span >= 24h**: `{report.exit_gate.span_hours_ok}`",
-            f"- **Regular Cycle p95 < 15s**: `{report.exit_gate.regular_cycle_p95_ok}`",
+            f"- **Regular Cycle p95 < {report.regular_p95_limit_s:.0f}s**: `{report.exit_gate.regular_cycle_p95_ok}`",
             f"- **>= 3 CEXs >= 80% Verified**: `{report.exit_gate.wallet_coverage_ok}`",
             f"- **Zero Fatal Errors**: `{report.exit_gate.zero_fatal_errors_ok}`",
             "",
@@ -492,6 +500,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--data-dir", default="data", help="Base data directory (default: data).")
     parser.add_argument("--hours", type=float, default=72.0, help="Trailing window in hours.")
+    parser.add_argument(
+        "--max-regular-p95-s",
+        type=float,
+        default=MAX_REGULAR_CYCLE_P95_S,
+        help=(
+            "Gate threshold for regular-cycle p95 latency in seconds "
+            f"(default: {MAX_REGULAR_CYCLE_P95_S:.0f})."
+        ),
+    )
     parser.add_argument("--output", default=None, help="Optional Markdown report output path.")
     parser.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output.")
     return parser
@@ -500,7 +517,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
-    report = generate_shadow_run_report(Path(args.data_dir), hours=args.hours)
+    report = generate_shadow_run_report(
+        Path(args.data_dir),
+        hours=args.hours,
+        max_regular_p95_s=args.max_regular_p95_s,
+    )
     md = render_shadow_report_markdown(report)
 
     if args.output:
