@@ -19,12 +19,14 @@ from arb_monitor.engine.normalizer import (
     normalize_orderbook_snapshot,
 )
 from arb_monitor.mapping.chain_normalizer import ChainRegistry
+from arb_monitor.mapping.hybrid_dex_networks import enrich_hybrid_dex_networks
 from arb_monitor.models.asset import VenueAssetMapping
 from arb_monitor.models.market import CoarseQuote, OrderBookSnapshot
 
 _REF_QUOTES = ("USDT", "USDC", "USD")
 _REF_BASES = ("ETH", "BTC", "SOL", "BNB")
 _SPOT_CANDIDATE_QUOTES = ("USDT", "USDC", "USD", "FDUSD", "BTC", "ETH", "SOL", "BNB")
+_UNSUPPORTED_SENTINEL = object()
 
 
 def _opt_float(value: Any) -> float | None:
@@ -102,6 +104,7 @@ class CEXCollector(AbstractBaseCollector):
         self._wallet_network_states: dict[tuple[str, str | None], WalletNetworkState] = {}
         self._wallet_cache_ts: float | None = None
         self._currencies_supported = hasattr(self._exchange, "fetch_currencies")
+        self.last_vol15m_verified: dict[str, bool] = {}
         self.last_quote_usd_rates: dict[str, float] = {
             "USDT": 1.0,
             "USDC": 1.0,
@@ -117,12 +120,13 @@ class CEXCollector(AbstractBaseCollector):
             "timeout": int(cfg.timeout_s * 1000),
             "options": {"defaultType": "spot"},
         }
-        if cfg.api_key:
-            options["apiKey"] = cfg.api_key
-        if cfg.api_secret:
-            options["secret"] = cfg.api_secret
-        if cfg.password:
-            options["password"] = cfg.password
+        if cfg.requires_auth:
+            if cfg.api_key:
+                options["apiKey"] = cfg.api_key
+            if cfg.api_secret:
+                options["secret"] = cfg.api_secret
+            if cfg.password:
+                options["password"] = cfg.password
         if cfg.proxy:
             if cfg.proxy.lower().startswith("socks"):
                 options["socksProxy"] = cfg.proxy
@@ -160,7 +164,10 @@ class CEXCollector(AbstractBaseCollector):
         return payload if isinstance(payload, dict) else None
 
     async def _maybe_refresh_wallet_status(self) -> None:
-        if not self._currencies_supported or not hasattr(self._exchange, "fetch_currencies"):
+        is_hybrid_enriched = self.cfg.ccxt_id.strip().lower() in ("hyperliquid", "aster")
+        if not is_hybrid_enriched and (
+            not self._currencies_supported or not hasattr(self._exchange, "fetch_currencies")
+        ):
             return
         if (
             self._wallet_cache_ts is not None
@@ -169,87 +176,112 @@ class CEXCollector(AbstractBaseCollector):
             return
 
         payload = await self.fetch_currencies_guarded()
-        if not isinstance(payload, dict):
+        if not isinstance(payload, dict) and not is_hybrid_enriched:
             return
 
         updated: dict[tuple[str, str | None], tuple[bool | None, bool | None]] = {}
         updated_states: dict[tuple[str, str | None], WalletNetworkState] = {}
-        for currency_code, entry in payload.items():
-            if not isinstance(entry, dict):
-                continue
-            code = str(entry.get("code") or currency_code).strip().upper()
-            top_dep = entry.get("deposit")
-            top_wd = entry.get("withdraw")
-            top_dep_bool = bool(top_dep) if top_dep is not None else None
-            top_wd_bool = bool(top_wd) if top_wd is not None else None
-            entry_wd_limits = (entry.get("limits") or {}).get("withdraw") or {}
-            top_fee = _opt_float(entry.get("fee"))
-            top_min_wd = _opt_float(entry_wd_limits.get("min"))
+        has_native_networks = False
+        if isinstance(payload, dict):
+            for currency_code, entry in payload.items():
+                if not isinstance(entry, dict):
+                    continue
+                code = str(entry.get("code") or currency_code).strip().upper()
+                top_dep = entry.get("deposit")
+                top_wd = entry.get("withdraw")
+                top_dep_bool = bool(top_dep) if top_dep is not None else None
+                top_wd_bool = bool(top_wd) if top_wd is not None else None
+                entry_wd_limits = (entry.get("limits") or {}).get("withdraw") or {}
+                top_fee = _opt_float(entry.get("fee"))
+                top_min_wd = _opt_float(entry_wd_limits.get("min"))
 
-            updated[(code, None)] = (top_dep_bool, top_wd_bool)
-            updated_states[(code, None)] = WalletNetworkState(
-                deposit_enabled=top_dep_bool,
-                withdraw_enabled=top_wd_bool,
-                withdraw_fee_tokens=top_fee,
-                min_withdraw_tokens=top_min_wd,
-                verified=True,
+                updated[(code, None)] = (top_dep_bool, top_wd_bool)
+                updated_states[(code, None)] = WalletNetworkState(
+                    deposit_enabled=top_dep_bool,
+                    withdraw_enabled=top_wd_bool,
+                    withdraw_fee_tokens=top_fee,
+                    min_withdraw_tokens=top_min_wd,
+                    verified=True,
+                )
+                networks = entry.get("networks")
+                if isinstance(networks, dict):
+                    if networks:
+                        has_native_networks = True
+                    for net_key, net_info in networks.items():
+                        if not isinstance(net_info, dict):
+                            continue
+                        raw_net = str(net_info.get("network") or net_info.get("id") or net_key).strip()
+                        chain_id = (
+                            self.chain_registry.normalize_chain(raw_net)
+                            if self.chain_registry is not None
+                            else raw_net
+                        )
+                        resolved_chain = chain_id or raw_net
+                        dep = net_info.get("deposit", top_dep)
+                        wd = net_info.get("withdraw", top_wd)
+                        dep_bool = bool(dep) if dep is not None else None
+                        wd_bool = bool(wd) if wd is not None else None
+                        info = net_info.get("info") if isinstance(net_info.get("info"), dict) else {}
+                        net_wd_limits = (net_info.get("limits") or {}).get("withdraw") or {}
+                        fee_val = None
+                        for cand in (
+                            net_info.get("fee"),
+                            entry.get("fee"),
+                            info.get("wdFee"),
+                            info.get("withdrawFee"),
+                        ):
+                            if cand is not None and cand != "":
+                                try:
+                                    fee_val = float(cand)
+                                    break
+                                except (TypeError, ValueError):
+                                    continue
+                        min_wd_val = None
+                        for cand in (
+                            net_wd_limits.get("min"),
+                            entry_wd_limits.get("min"),
+                            info.get("minWd"),
+                            info.get("withdrawMin"),
+                        ):
+                            if cand is not None and cand != "":
+                                try:
+                                    min_wd_val = float(cand)
+                                    break
+                                except (TypeError, ValueError):
+                                    continue
+                        updated[(code, resolved_chain)] = (dep_bool, wd_bool)
+                        updated_states[(code, resolved_chain)] = WalletNetworkState(
+                            deposit_enabled=dep_bool,
+                            withdraw_enabled=wd_bool,
+                            withdraw_fee_tokens=fee_val,
+                            min_withdraw_tokens=min_wd_val,
+                            verified=True,
+                        )
+
+        if is_hybrid_enriched and not has_native_networks and self.chain_registry is not None:
+            markets_payload = await self.load_markets_guarded()
+            enriched = enrich_hybrid_dex_networks(
+                self.cfg.id,
+                self.cfg.ccxt_id,
+                payload if isinstance(payload, dict) else None,
+                markets_payload,
+                self.chain_registry,
             )
-            networks = entry.get("networks")
-            if isinstance(networks, dict):
-                for net_key, net_info in networks.items():
-                    if not isinstance(net_info, dict):
-                        continue
-                    raw_net = str(net_info.get("network") or net_info.get("id") or net_key).strip()
-                    chain_id = (
-                        self.chain_registry.normalize_chain(raw_net)
-                        if self.chain_registry is not None
-                        else raw_net
-                    )
-                    resolved_chain = chain_id or raw_net
-                    dep = net_info.get("deposit", top_dep)
-                    wd = net_info.get("withdraw", top_wd)
-                    dep_bool = bool(dep) if dep is not None else None
-                    wd_bool = bool(wd) if wd is not None else None
-                    info = net_info.get("info") if isinstance(net_info.get("info"), dict) else {}
-                    net_wd_limits = (net_info.get("limits") or {}).get("withdraw") or {}
-                    fee_val = None
-                    for cand in (
-                        net_info.get("fee"),
-                        entry.get("fee"),
-                        info.get("wdFee"),
-                        info.get("withdrawFee"),
-                    ):
-                        if cand is not None and cand != "":
-                            try:
-                                fee_val = float(cand)
-                                break
-                            except (TypeError, ValueError):
-                                continue
-                    min_wd_val = None
-                    for cand in (
-                        net_wd_limits.get("min"),
-                        entry_wd_limits.get("min"),
-                        info.get("minWd"),
-                        info.get("withdrawMin"),
-                    ):
-                        if cand is not None and cand != "":
-                            try:
-                                min_wd_val = float(cand)
-                                break
-                            except (TypeError, ValueError):
-                                continue
-                    updated[(code, resolved_chain)] = (dep_bool, wd_bool)
-                    updated_states[(code, resolved_chain)] = WalletNetworkState(
-                        deposit_enabled=dep_bool,
-                        withdraw_enabled=wd_bool,
-                        withdraw_fee_tokens=fee_val,
-                        min_withdraw_tokens=min_wd_val,
-                        verified=True,
-                    )
+            for net in enriched:
+                code = net.currency_code.strip().upper()
+                updated[(code, net.chain_id)] = (net.deposit_enabled, net.withdraw_enabled)
+                updated_states[(code, net.chain_id)] = WalletNetworkState(
+                    deposit_enabled=net.deposit_enabled,
+                    withdraw_enabled=net.withdraw_enabled,
+                    withdraw_fee_tokens=net.withdraw_fee,
+                    min_withdraw_tokens=net.min_withdraw,
+                    verified=net.wallet_status_verified,
+                )
 
-        self._wallet_cache = updated
-        self._wallet_network_states = updated_states
-        self._wallet_cache_ts = time.monotonic()
+        if updated or isinstance(payload, dict):
+            self._wallet_cache = updated
+            self._wallet_network_states = updated_states
+            self._wallet_cache_ts = time.monotonic()
 
     def get_wallet_network_states(self) -> dict[tuple[str, str | None], WalletNetworkState]:
         """Return cached per-(currency, chain_id) wallet availability and fee states."""
@@ -285,7 +317,16 @@ class CEXCollector(AbstractBaseCollector):
             return []
 
         await self._maybe_refresh_wallet_status()
-        tickers = await self._call_with_guards("fetch_tickers", lambda: self._exchange.fetch_tickers())
+
+        async def _fetch_tickers() -> Any:
+            if self.cfg.ccxt_id.strip().lower() in ("hyperliquid", "aster"):
+                try:
+                    return await self._exchange.fetch_tickers(params={"type": "spot"})
+                except TypeError:
+                    return await self._exchange.fetch_tickers()
+            return await self._exchange.fetch_tickers()
+
+        tickers = await self._call_with_guards("fetch_tickers", _fetch_tickers)
         if not isinstance(tickers, dict):
             return []
 
@@ -335,6 +376,74 @@ class CEXCollector(AbstractBaseCollector):
 
         return quotes
 
+    async def _fetch_vol15m_usd_guarded(
+        self,
+        symbol: str,
+        quote_usd_rate: float,
+        cutoff_ms: int,
+    ) -> float | None:
+        if quote_usd_rate <= 0.0:
+            return None
+
+        use_ohlcv_fallback = self.cfg.ccxt_id.strip().lower() == "hyperliquid"
+        if not use_ohlcv_fallback and hasattr(self._exchange, "fetch_trades"):
+            async def _fetch_trades() -> Any:
+                try:
+                    return await self._exchange.fetch_trades(symbol)
+                except (ccxt.ArgumentsRequired, ccxt.AuthenticationError, ccxt.NotSupported):
+                    return _UNSUPPORTED_SENTINEL
+
+            raw_trades = await self._call_with_guards("fetch_trades", _fetch_trades)
+            if raw_trades is _UNSUPPORTED_SENTINEL:
+                use_ohlcv_fallback = True
+            elif isinstance(raw_trades, list):
+                vol_15m_usd = 0.0
+                for trade in raw_trades:
+                    if not isinstance(trade, dict):
+                        continue
+                    t_ms = trade.get("timestamp")
+                    if t_ms is not None and int(t_ms) < cutoff_ms:
+                        continue
+                    price = _opt_float(trade.get("price"))
+                    amount = _opt_float(trade.get("amount"))
+                    if price is not None and amount is not None:
+                        vol_15m_usd += price * amount * quote_usd_rate
+                    else:
+                        cost = _opt_float(trade.get("cost"))
+                        if cost is not None:
+                            vol_15m_usd += cost * quote_usd_rate
+                return vol_15m_usd
+            else:
+                return None
+        elif not use_ohlcv_fallback:
+            use_ohlcv_fallback = True
+
+        if use_ohlcv_fallback and hasattr(self._exchange, "fetch_ohlcv"):
+            async def _fetch_ohlcv() -> Any:
+                try:
+                    return await self._exchange.fetch_ohlcv(symbol, "15m", limit=2)
+                except (ccxt.ArgumentsRequired, ccxt.AuthenticationError, ccxt.NotSupported):
+                    return _UNSUPPORTED_SENTINEL
+
+            raw_ohlcv = await self._call_with_guards("fetch_ohlcv", _fetch_ohlcv)
+            if isinstance(raw_ohlcv, list) and raw_ohlcv:
+                valid = [c for c in raw_ohlcv if isinstance(c, (list, tuple)) and len(c) >= 6]
+                recent = [c for c in valid if c[0] is None or int(c[0]) >= cutoff_ms]
+                if not recent and valid:
+                    recent = [valid[-1]]
+                vol_15m_usd = 0.0
+                computed = False
+                for candle in recent:
+                    close_px = _opt_float(candle[4])
+                    base_vol = _opt_float(candle[5])
+                    if close_px is not None and base_vol is not None:
+                        vol_15m_usd += close_px * base_vol * quote_usd_rate
+                        computed = True
+                    elif candle[5] is not None and float(candle[5]) == 0.0:
+                        computed = True
+                return vol_15m_usd if computed else None
+        return None
+
     async def fetch_raw_orderbook_and_vol15m(
         self,
         symbol: str,
@@ -354,27 +463,9 @@ class CEXCollector(AbstractBaseCollector):
             "fetch_order_book",
             lambda: self._exchange.fetch_order_book(symbol, limit=limit),
         )
-        raw_trades = await self._call_with_guards(
-            "fetch_trades",
-            lambda: self._exchange.fetch_trades(symbol),
-        )
-
-        vol_15m_usd = 0.0
-        if isinstance(raw_trades, list) and quote_usd_rate > 0.0:
-            for trade in raw_trades:
-                if not isinstance(trade, dict):
-                    continue
-                t_ms = trade.get("timestamp")
-                if t_ms is not None and int(t_ms) < cutoff_ms:
-                    continue
-                price = _opt_float(trade.get("price"))
-                amount = _opt_float(trade.get("amount"))
-                if price is not None and amount is not None:
-                    vol_15m_usd += price * amount * quote_usd_rate
-                else:
-                    cost = _opt_float(trade.get("cost"))
-                    if cost is not None:
-                        vol_15m_usd += cost * quote_usd_rate
+        vol_opt = await self._fetch_vol15m_usd_guarded(symbol, quote_usd_rate, cutoff_ms)
+        self.last_vol15m_verified[symbol] = vol_opt is not None
+        vol_15m_usd = vol_opt if vol_opt is not None else 0.0
 
         if not isinstance(raw_book, dict):
             return None, None, vol_15m_usd
