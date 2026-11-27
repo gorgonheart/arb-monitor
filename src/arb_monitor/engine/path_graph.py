@@ -794,12 +794,12 @@ def discover_multihop_paths(
                 entry_venue = (
                     entry_e.venue
                     if entry_e.chain_id is None
-                    else f"{entry_e.chain_id}:{entry_e.venue}"
+                    else f"{entry_e.venue}:{entry_e.chain_id}"
                 )
                 exit_venue = (
                     exit_e.venue
                     if exit_e.chain_id is None
-                    else f"{exit_e.chain_id}:{exit_e.venue}"
+                    else f"{exit_e.venue}:{exit_e.chain_id}"
                 )
                 summary = " -> ".join(
                     f"{leg.kind}({leg.venue}:{leg.pair_or_route})" for leg in legs

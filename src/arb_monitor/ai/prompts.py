@@ -62,7 +62,7 @@ def build_analyst_user_payload(candidate: AnomalyCandidate) -> dict[str, Any]:
             "risk_flags": sec.risk_flags,
         }
 
-    return {
+    payload: dict[str, Any] = {
         "route": {
             "canonical_id": raw.canonical_id,
             "symbol": raw.symbol,
@@ -102,3 +102,10 @@ def build_analyst_user_payload(candidate: AnomalyCandidate) -> dict[str, Any]:
         "wallet_status_verified": candidate.wallet_status_verified,
         "price_trajectory": candidate.price_trajectory,
     }
+    if candidate.path_summary is not None:
+        payload["path_summary"] = candidate.path_summary
+    if candidate.multihop_legs is not None:
+        payload["multihop_legs"] = [leg.model_dump() for leg in candidate.multihop_legs]
+    if candidate.risk_profile is not None:
+        payload["risk_profile"] = candidate.risk_profile.model_dump()
+    return payload

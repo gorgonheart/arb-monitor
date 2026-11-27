@@ -15,6 +15,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from arb_monitor.models.analysis import VerifiedSpreadRecord
+from arb_monitor.models.handoff import ExecutionCandidatePacket, HandoffCycleSnapshot
 from arb_monitor.models.market import CoarseQuote
 
 COARSE_QUOTES_ARROW_SCHEMA = pa.schema(
@@ -58,6 +59,40 @@ VERIFIED_ANOMALIES_ARROW_SCHEMA = pa.schema(
     ]
 )
 
+CANDIDATE_PACKETS_ARROW_SCHEMA = pa.schema(
+    [
+        pa.field("ts", pa.timestamp("us", tz="UTC"), nullable=False),
+        pa.field("candidate_id", pa.string(), nullable=False),
+        pa.field("rank", pa.int32(), nullable=False),
+        pa.field("handoff_tier", pa.string(), nullable=False),
+        pa.field("actionability_score", pa.float64(), nullable=False),
+        pa.field("target_canonical_id", pa.string(), nullable=False),
+        pa.field("target_symbol", pa.string(), nullable=False),
+        pa.field("route_type", pa.string(), nullable=False),
+        pa.field("path_summary", pa.string(), nullable=False),
+        pa.field("hop_count", pa.int32(), nullable=False),
+        pa.field("leg_count", pa.int32(), nullable=False),
+        pa.field("estimated_total_duration_s", pa.int32(), nullable=False),
+        pa.field("optimal_capital_usd", pa.float64(), nullable=False),
+        pa.field("expected_net_spread_pct", pa.float64(), nullable=False),
+        pa.field("expected_net_profit_usd", pa.float64(), nullable=False),
+        pa.field("projected_arrival_spread_pct", pa.float64(), nullable=False),
+        pa.field("ai_verdict", pa.string(), nullable=False),
+        pa.field("packet_json", pa.string(), nullable=False),
+    ]
+)
+
+
+def write_handoff_snapshot(base_dir: Path, snapshot: HandoffCycleSnapshot) -> Path:
+    """Atomically write latest_candidates.json via temporary file + os.replace."""
+    handoff_dir = Path(base_dir) / "handoff"
+    handoff_dir.mkdir(parents=True, exist_ok=True)
+    final_path = handoff_dir / "latest_candidates.json"
+    tmp_path = handoff_dir / "latest_candidates.json.tmp"
+    tmp_path.write_text(snapshot.model_dump_json(indent=2), encoding="utf-8")
+    os.replace(tmp_path, final_path)
+    return final_path
+
 
 def _normalize_utc(ts: datetime) -> datetime:
     if ts.tzinfo is None:
@@ -80,11 +115,16 @@ class BufferedParquetSink:
         self._lock = asyncio.Lock()
         self._coarse_buffer: list[dict[str, Any]] = []
         self._anomaly_buffer: list[dict[str, Any]] = []
+        self._candidate_packet_buffer: list[dict[str, Any]] = []
         self._last_flush_mono = time.monotonic()
         self._seq = 0
 
     def _should_auto_flush(self) -> bool:
-        total_rows = len(self._coarse_buffer) + len(self._anomaly_buffer)
+        total_rows = (
+            len(self._coarse_buffer)
+            + len(self._anomaly_buffer)
+            + len(self._candidate_packet_buffer)
+        )
         if total_rows == 0:
             return False
         if total_rows >= self.max_rows:
@@ -147,6 +187,40 @@ class BufferedParquetSink:
             if self._should_auto_flush():
                 await self._flush_locked()
 
+    async def enqueue_candidate_packets(
+        self, packets: Sequence[ExecutionCandidatePacket]
+    ) -> None:
+        """Buffer ExecutionCandidatePacket records and flush if thresholds are exceeded."""
+        if not packets:
+            return
+        rows = [
+            {
+                "ts": _normalize_utc(pkt.ts),
+                "candidate_id": pkt.candidate_id,
+                "rank": int(pkt.rank),
+                "handoff_tier": pkt.handoff_tier,
+                "actionability_score": float(pkt.actionability_score),
+                "target_canonical_id": pkt.target_canonical_id,
+                "target_symbol": pkt.target_symbol,
+                "route_type": pkt.route_type,
+                "path_summary": pkt.path_summary,
+                "hop_count": int(pkt.hop_count),
+                "leg_count": int(pkt.leg_count),
+                "estimated_total_duration_s": int(pkt.estimated_total_duration_s),
+                "optimal_capital_usd": float(pkt.optimal_capital_usd),
+                "expected_net_spread_pct": float(pkt.expected_net_spread_pct),
+                "expected_net_profit_usd": float(pkt.expected_net_profit_usd),
+                "projected_arrival_spread_pct": float(pkt.projected_arrival_spread_pct),
+                "ai_verdict": pkt.ai_verdict,
+                "packet_json": pkt.model_dump_json(),
+            }
+            for pkt in packets
+        ]
+        async with self._lock:
+            self._candidate_packet_buffer.extend(rows)
+            if self._should_auto_flush():
+                await self._flush_locked()
+
     def peek_coarse_quotes(self) -> list[dict[str, Any]]:
         """Return a shallow snapshot of unflushed coarse quote rows."""
         return list(self._coarse_buffer)
@@ -154,6 +228,10 @@ class BufferedParquetSink:
     def peek_verified_anomalies(self) -> list[dict[str, Any]]:
         """Return a shallow snapshot of unflushed verified anomaly rows."""
         return list(self._anomaly_buffer)
+
+    def peek_candidate_packets(self) -> list[dict[str, Any]]:
+        """Return a shallow snapshot of unflushed candidate packet rows."""
+        return list(self._candidate_packet_buffer)
 
     def _write_partitioned_table(
         self,
@@ -189,6 +267,7 @@ class BufferedParquetSink:
     async def _flush_locked(self) -> list[Path]:
         coarse_rows = self._coarse_buffer
         anomaly_rows = self._anomaly_buffer
+        packet_rows = self._candidate_packet_buffer
 
         written: list[Path] = []
         if coarse_rows:
@@ -205,6 +284,13 @@ class BufferedParquetSink:
                 )
             )
             self._anomaly_buffer = []
+        if packet_rows:
+            written.extend(
+                self._write_partitioned_table(
+                    "candidate_packets", packet_rows, CANDIDATE_PACKETS_ARROW_SCHEMA
+                )
+            )
+            self._candidate_packet_buffer = []
 
         self._last_flush_mono = time.monotonic()
         return written

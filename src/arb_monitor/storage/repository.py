@@ -13,6 +13,7 @@ import pyarrow as pa
 from arb_monitor.engine.stability_calc import compute_stability_metrics
 from arb_monitor.models.analysis import StabilityMetrics
 from arb_monitor.storage.sink import (
+    CANDIDATE_PACKETS_ARROW_SCHEMA,
     COARSE_QUOTES_ARROW_SCHEMA,
     VERIFIED_ANOMALIES_ARROW_SCHEMA,
     BufferedParquetSink,
@@ -248,6 +249,23 @@ class DuckDBRepository:
         try:
             return conn.sql(
                 "SELECT * FROM verified_anomalies ORDER BY ts DESC LIMIT ?",
+                params=[max(1, limit)],
+            ).pl()
+        finally:
+            conn.close()
+
+    def query_candidate_packets(self, limit: int = 100) -> pl.DataFrame:
+        """Query recent Phase 2 candidate_packets across Parquet partitions and memory buffer."""
+        buffer_rows = self.sink.peek_candidate_packets() if self.sink is not None else []
+        conn = self._open_table_connection(
+            "candidate_packets", CANDIDATE_PACKETS_ARROW_SCHEMA, buffer_rows
+        )
+        if conn is None:
+            return pl.from_arrow(pa.Table.from_pylist([], schema=CANDIDATE_PACKETS_ARROW_SCHEMA))
+
+        try:
+            return conn.sql(
+                "SELECT * FROM candidate_packets ORDER BY ts DESC, rank ASC LIMIT ?",
                 params=[max(1, limit)],
             ).pl()
         finally:

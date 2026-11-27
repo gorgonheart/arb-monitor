@@ -26,8 +26,17 @@ from arb_monitor.collectors import (
 from arb_monitor.config import AppSettings, CEXVenueConfig, WebhookConfig
 from arb_monitor.engine import (
     ExecutionContext,
+    ResolvedEdgeData,
+    build_execution_candidate_packet,
     compute_capacity_profile,
+    detect_price_dislocation_suspect,
+    discover_multihop_paths,
+    scan_coarse_candidates,
+    score_and_classify_candidate,
+    select_active_hub_ids,
     simulate_ladder,
+    simulate_multihop_ladder,
+    simulate_multihop_path,
 )
 from arb_monitor.engine.spread_calc import _walk_asks_for_usd
 from arb_monitor.mapping import (
@@ -48,10 +57,14 @@ from arb_monitor.mapping import (
 from arb_monitor.models import (
     AnomalyCandidate,
     BridgeQuoteLadder,
+    CandidatePath,
     ChainInfo,
     CoarseQuote,
     DexQuoteLadder,
+    ExecutionCandidatePacket,
+    HandoffCycleSnapshot,
     OrderBookSnapshot,
+    PathLegSpec,
     RawSpreadCandidate,
     SecurityReport,
     VenueAssetMapping,
@@ -60,6 +73,7 @@ from arb_monitor.models import (
 from arb_monitor.notifier import WebhookNotifier, format_telegram_markdown
 from arb_monitor.state import AnomalyFSM, RouteKey
 from arb_monitor.storage import BufferedParquetSink, DuckDBRepository
+from arb_monitor.storage.sink import write_handoff_snapshot
 
 _USD_STABLES = frozenset({"USDT", "USDC", "USD", "FDUSD"})
 _DEFAULT_QUOTE_PRIORITY = ("USDT", "USDC", "USD", "FDUSD", "BTC", "ETH", "SOL", "BNB")
@@ -218,6 +232,34 @@ class CycleSummary(BaseModel):
     ai_calls_count: int
     alerts_dispatched: int
     rendered_cards: list[str] = Field(default_factory=list)
+    top_candidates_count: int = 0
+    quarantined_count: int = 0
+    handoff_snapshot_path: str | None = None
+    top_packets: list[ExecutionCandidatePacket] = Field(default_factory=list)
+
+
+class Stage2EdgeCache:
+    """Per-cycle memoization cache for CEX books, DEX pair ladders, bridges, and GoPlus."""
+
+    def __init__(self) -> None:
+        self.cex_books_usd: dict[tuple[str, str], OrderBookSnapshot] = {}
+        self.cex_books_raw: dict[tuple[str, str], OrderBookSnapshot] = {}
+        self.cex_vol_15m: dict[tuple[str, str], float] = {}
+        self.dex_ladders: dict[tuple[str, str, str], DexQuoteLadder | None] = {}
+        self.bridge_ladders: dict[tuple[str, str, str, str], BridgeQuoteLadder | None] = {}
+        self.security_by_contract: dict[tuple[str, str], SecurityReport | None] = {}
+        self._cex_fetched: set[tuple[str, str]] = set()
+
+    def to_resolved_edge_data(self) -> ResolvedEdgeData:
+        return ResolvedEdgeData(
+            cex_books_usd=dict(self.cex_books_usd),
+            cex_books_raw=dict(self.cex_books_raw),
+            dex_ladders={k: v for k, v in self.dex_ladders.items() if v is not None},
+            bridge_ladders={k: v for k, v in self.bridge_ladders.items() if v is not None},
+            security_by_contract={
+                k: v for k, v in self.security_by_contract.items() if v is not None
+            },
+        )
 
 
 class MonitorPipeline:
@@ -263,6 +305,7 @@ class MonitorPipeline:
         self.mapping_path = Path(self.sink.base_dir) / "mapping" / "asset_mapping.parquet"
         self.mappings: list[VenueAssetMapping] = []
         self._last_mapping_refresh: datetime | None = None
+        self._last_incremental_refresh: datetime | None = None
         self._dex_active_whitelist: set[tuple[str, str]] | None = None
         self._dex_whitelist_refreshed_at: datetime | None = None
         self._dex_whitelist_mappings_sig: tuple[int, str | None, str | None] | None = None
@@ -402,8 +445,9 @@ class MonitorPipeline:
                                 cg_client,
                                 venue_name=venue_id,
                                 cg_exchange_id=collector.cfg.coingecko_exchange_id,
+                                max_pages=self.settings.scheduler.coingecko_max_ticker_pages,
                             ),
-                            timeout=30.0,
+                            timeout=60.0,
                         )
                         cg_exchange_tickers.extend(tickers)
                         vmap = venue_pairs.setdefault(venue_id, {})
@@ -540,6 +584,104 @@ class MonitorPipeline:
                 self._last_mapping_refresh = ts
 
         return self.mappings
+
+    async def refresh_incremental_if_due(self, now_ts: datetime) -> bool:
+        """Overlay per-chain CEX wallet states and detect new spot listings every 5 minutes."""
+        ts = _ensure_utc(now_ts)
+        if not self.mappings:
+            return False
+
+        refresh_s = max(0.0, self.settings.scheduler.incremental_mapping_refresh_s)
+        if (
+            self._last_incremental_refresh is not None
+            and (ts - self._last_incremental_refresh).total_seconds() < refresh_s
+        ):
+            return False
+
+        updated_any = False
+        new_listing_bases: dict[str, set[str]] = {}
+
+        async def _poll_cex(collector: CEXCollector) -> tuple[str, dict[str, Any] | None]:
+            await collector._maybe_refresh_wallet_status()
+            mkts = await collector.load_markets_guarded()
+            return collector.cfg.id, mkts
+
+        results = await asyncio.gather(
+            *(_poll_cex(c) for c in self.cex_collectors),
+            return_exceptions=True,
+        )
+
+        for collector, res in zip(self.cex_collectors, results):
+            if isinstance(res, BaseException):
+                self._logger.warning(
+                    "incremental_sync_collector_failed",
+                    venue=collector.cfg.id,
+                    error=str(res),
+                )
+                continue
+            venue_id, mkts = res
+            states = collector.get_wallet_network_states()
+            if states:
+                for idx, m in enumerate(self.mappings):
+                    if m.venue_type != "CEX" or m.venue_name != venue_id:
+                        continue
+                    venue_base = m.venue_symbol.split("/", 1)[0].strip().upper()
+                    base_u = m.base_symbol.strip().upper()
+                    st = states.get((venue_base, m.chain_id)) or states.get((base_u, m.chain_id))
+                    if st is None:
+                        continue
+                    mult = float(m.unit_multiplier)
+                    updates: dict[str, Any] = {"wallet_status_verified": st.verified}
+                    if st.deposit_enabled is not None:
+                        updates["deposit_enabled"] = st.deposit_enabled
+                    if st.withdraw_enabled is not None:
+                        updates["withdraw_enabled"] = st.withdraw_enabled
+                    if st.withdraw_fee_tokens is not None:
+                        updates["withdraw_fee_tokens"] = st.withdraw_fee_tokens * mult
+                    if st.min_withdraw_tokens is not None:
+                        updates["min_withdraw_tokens"] = st.min_withdraw_tokens * mult
+                    self.mappings[idx] = m.model_copy(update=updates)
+                    updated_any = True
+
+            if isinstance(mkts, dict):
+                known_bases = {
+                    m.base_symbol.strip().upper()
+                    for m in self.mappings
+                    if m.venue_type == "CEX" and m.venue_name == venue_id
+                } | {
+                    m.venue_symbol.split("/", 1)[0].strip().upper()
+                    for m in self.mappings
+                    if m.venue_type == "CEX" and m.venue_name == venue_id
+                }
+                for sym, market in mkts.items():
+                    if not isinstance(market, dict):
+                        continue
+                    if (
+                        market.get("active") is False
+                        or market.get("spot") is False
+                        or ":" in sym
+                        or market.get("swap")
+                        or market.get("future")
+                    ):
+                        continue
+                    base = str(market.get("base") or "").strip().upper()
+                    quote = str(market.get("quote") or "").strip().upper()
+                    if base and quote in _DEFAULT_QUOTE_PRIORITY and base not in known_bases:
+                        new_listing_bases.setdefault(venue_id, set()).add(base)
+
+        if new_listing_bases:
+            self._logger.info(
+                "incremental_new_listings_detected",
+                venues={k: sorted(v) for k, v in new_listing_bases.items()},
+            )
+            self._dex_active_whitelist = None
+            updated_any = True
+
+        if updated_any and self.mappings:
+            save_mapping_parquet(self.mappings, self.mapping_path)
+
+        self._last_incremental_refresh = ts
+        return updated_any
 
     def _find_cex_mapping(
         self,
@@ -702,12 +844,17 @@ class MonitorPipeline:
                 continue
             liquid_chains_by_canonical.setdefault(q.canonical_id, set()).add(q.chain_id)
 
+        cex_overlap_cids: set[str] = {cid for cid, _ in cex_overlap}
         active: set[tuple[str, str]] = set()
         for m in reachable_dex:
             liq_chains = liquid_chains_by_canonical.get(m.canonical_id)
             if not liq_chains or m.chain_id not in liq_chains:
                 continue
-            if (m.canonical_id, m.chain_id) in cex_overlap or len(liq_chains) >= 2:
+            if (
+                (m.canonical_id, m.chain_id) in cex_overlap
+                or m.canonical_id in cex_overlap_cids
+                or len(liq_chains) >= 2
+            ):
                 active.add((m.chain_id, normalize_contract_address(m.chain_id, m.contract_address)))
 
         self._dex_active_whitelist = active
@@ -764,6 +911,64 @@ class MonitorPipeline:
         if is_discovery:
             self._update_dex_active_whitelist(quotes, selected_dex, now_ts)
         return quotes
+
+    async def _safe_fetch_cex_raw_depth(
+        self,
+        venue_name: str,
+        pair_symbol: str,
+        quote_usd_rate: float,
+        unit_multiplier: Decimal,
+        now_ts: datetime,
+    ) -> tuple[OrderBookSnapshot | None, OrderBookSnapshot | None, float]:
+        collector = self._cex_by_id.get(venue_name)
+        if collector is None:
+            return None, None, 0.0
+        try:
+            return await collector.fetch_raw_orderbook_and_vol15m(
+                symbol=pair_symbol,
+                quote_usd_rate=quote_usd_rate,
+                unit_multiplier=unit_multiplier,
+                now_ts=now_ts,
+            )
+        except Exception as exc:
+            self._logger.warning(
+                "stage2_cex_depth_failed",
+                venue=venue_name,
+                symbol=pair_symbol,
+                error=str(exc),
+            )
+            return None, None, 0.0
+
+    async def _safe_fetch_dex_pair(
+        self,
+        chain_info: ChainInfo,
+        *,
+        from_token: str,
+        from_decimals: int,
+        to_token: str,
+        to_decimals: int,
+        anchor_inputs: Sequence[float],
+        side: str,
+    ) -> DexQuoteLadder | None:
+        try:
+            return await self.dex_quote.fetch_pair_ladder(
+                chain_info,
+                from_token=from_token,
+                from_decimals=from_decimals,
+                to_token=to_token,
+                to_decimals=to_decimals,
+                anchor_inputs=anchor_inputs,
+                side=side,  # type: ignore[arg-type]
+            )
+        except Exception as exc:
+            self._logger.warning(
+                "stage2_dex_pair_failed",
+                chain=chain_info.chain_id,
+                from_token=from_token,
+                to_token=to_token,
+                error=str(exc),
+            )
+            return None
 
     async def _safe_fetch_cex_depth(
         self,
@@ -1301,59 +1506,1040 @@ class MonitorPipeline:
 
         return True, alert_dispatched, rendered_card
 
+    def _raw_candidate_to_path(self, candidate: RawSpreadCandidate) -> CandidatePath | None:
+        """Adapt a Phase 1 RawSpreadCandidate into a 2-hop CandidatePath."""
+        buy_q = candidate.buy_quote
+        sell_q = candidate.sell_quote
+        is_cex_buy = buy_q.venue_type == "CEX"
+        is_cex_sell = sell_q.venue_type == "CEX"
+        buy_cex_map = (
+            self._find_cex_mapping(
+                candidate.canonical_id, buy_q.venue_name, candidate.transfer_chain_id
+            )
+            if is_cex_buy
+            else None
+        )
+        sell_cex_map = (
+            self._find_cex_mapping(
+                candidate.canonical_id, sell_q.venue_name, candidate.dest_chain_id
+            )
+            if is_cex_sell
+            else None
+        )
+        buy_dex_map = (
+            self._find_dex_mapping(candidate.canonical_id, buy_q.chain_id)
+            if not is_cex_buy
+            else None
+        )
+        sell_dex_map = (
+            self._find_dex_mapping(candidate.canonical_id, sell_q.chain_id)
+            if not is_cex_sell
+            else None
+        )
+
+        buy_fee = (
+            self._cex_cfg_by_id[buy_q.venue_name].taker_fee
+            if is_cex_buy and buy_q.venue_name in self._cex_cfg_by_id
+            else 0.0
+        )
+        sell_fee = (
+            self._cex_cfg_by_id[sell_q.venue_name].taker_fee
+            if is_cex_sell and sell_q.venue_name in self._cex_cfg_by_id
+            else 0.0
+        )
+        ask_usd = buy_q.ask_usd if (buy_q.ask_usd and buy_q.ask_usd > 0.0) else buy_q.price_usd
+        bid_usd = sell_q.bid_usd if (sell_q.bid_usd and sell_q.bid_usd > 0.0) else sell_q.price_usd
+        if ask_usd <= 0.0 or bid_usd <= 0.0:
+            return None
+
+        legs: list[PathLegSpec] = []
+        step = 1
+        if is_cex_buy:
+            quote_sym = (
+                buy_q.pool_or_pair.split("/", 1)[1].upper()
+                if "/" in buy_q.pool_or_pair
+                else "USDT"
+            )
+            legs.append(
+                PathLegSpec(
+                    step=step,
+                    kind="CEX_SPOT_BUY",
+                    venue=buy_q.venue_name,
+                    pair_or_route=buy_q.pool_or_pair,
+                    in_asset_id=quote_sym.lower(),
+                    out_asset_id=candidate.canonical_id,
+                    in_symbol=quote_sym,
+                    out_symbol=candidate.symbol,
+                    coarse_rate=(1.0 / ask_usd) * (1.0 - buy_fee),
+                    fee_rate=buy_fee,
+                    estimated_seconds=2,
+                    vol_15m_usd=buy_q.vol_15m_usd,
+                )
+            )
+        else:
+            b_chain = self.chain_registry.get_chain(buy_q.chain_id or "")
+            if b_chain is None or buy_dex_map is None:
+                return None
+            qt = b_chain.quote_token
+            legs.append(
+                PathLegSpec(
+                    step=step,
+                    kind="DEX_SWAP",
+                    venue=buy_q.venue_name,
+                    chain_id=b_chain.chain_id,
+                    pair_or_route=f"{qt.symbol}->{candidate.symbol}",
+                    in_asset_id=qt.symbol.lower(),
+                    out_asset_id=candidate.canonical_id,
+                    in_symbol=qt.symbol,
+                    out_symbol=candidate.symbol,
+                    in_contract=normalize_contract_address(b_chain.chain_id, qt.address),
+                    out_contract=normalize_contract_address(
+                        b_chain.chain_id, buy_dex_map.contract_address
+                    ),
+                    in_decimals=qt.decimals,
+                    out_decimals=buy_dex_map.decimals,
+                    coarse_rate=(1.0 / ask_usd) * 0.997,
+                    fee_rate=0.003,
+                    estimated_gas_usd=0.05 if b_chain.chain_id == "solana:mainnet" else 0.25,
+                    estimated_seconds=b_chain.estimated_swap_s,
+                    pool_liquidity_usd=buy_q.liquidity_usd,
+                    vol_15m_usd=buy_q.vol_15m_usd,
+                )
+            )
+        step += 1
+
+        if candidate.route_type == "DEX_DEX_CROSSCHAIN" and buy_dex_map and sell_dex_map:
+            legs.append(
+                PathLegSpec(
+                    step=step,
+                    kind="CROSSCHAIN_BRIDGE",
+                    venue="lifi",
+                    chain_id=buy_dex_map.chain_id,
+                    dest_chain_id=sell_dex_map.chain_id,
+                    pair_or_route=f"{buy_dex_map.chain_id}->{sell_dex_map.chain_id}",
+                    in_asset_id=candidate.canonical_id,
+                    out_asset_id=candidate.canonical_id,
+                    in_symbol=candidate.symbol,
+                    out_symbol=candidate.symbol,
+                    in_contract=normalize_contract_address(
+                        buy_dex_map.chain_id, buy_dex_map.contract_address
+                    ),
+                    out_contract=normalize_contract_address(
+                        sell_dex_map.chain_id, sell_dex_map.contract_address
+                    ),
+                    in_decimals=buy_dex_map.decimals,
+                    out_decimals=sell_dex_map.decimals,
+                    coarse_rate=0.998,
+                    estimated_gas_usd=1.0,
+                    estimated_seconds=120,
+                )
+            )
+            step += 1
+        else:
+            if is_cex_buy and buy_cex_map is not None:
+                c_info = self.chain_registry.get_chain(buy_cex_map.chain_id)
+                legs.append(
+                    PathLegSpec(
+                        step=step,
+                        kind="ONCHAIN_WITHDRAW",
+                        venue=buy_q.venue_name,
+                        chain_id=buy_cex_map.chain_id,
+                        pair_or_route=f"withdraw:{buy_cex_map.base_symbol}",
+                        in_asset_id=candidate.canonical_id,
+                        out_asset_id=candidate.canonical_id,
+                        in_symbol=candidate.symbol,
+                        out_symbol=candidate.symbol,
+                        in_contract=normalize_contract_address(
+                            buy_cex_map.chain_id, buy_cex_map.contract_address
+                        ),
+                        out_contract=normalize_contract_address(
+                            buy_cex_map.chain_id, buy_cex_map.contract_address
+                        ),
+                        in_decimals=buy_cex_map.decimals,
+                        out_decimals=buy_cex_map.decimals,
+                        fixed_fee_tokens=buy_cex_map.withdraw_fee_tokens,
+                        min_amount_tokens=buy_cex_map.min_withdraw_tokens,
+                        estimated_seconds=c_info.estimated_withdraw_s if c_info else 60,
+                        wallet_status_verified=buy_cex_map.wallet_status_verified,
+                    )
+                )
+                step += 1
+            if is_cex_sell and sell_cex_map is not None:
+                c_info = self.chain_registry.get_chain(sell_cex_map.chain_id)
+                legs.append(
+                    PathLegSpec(
+                        step=step,
+                        kind="ONCHAIN_DEPOSIT",
+                        venue=sell_q.venue_name,
+                        chain_id=sell_cex_map.chain_id,
+                        pair_or_route=f"deposit:{sell_cex_map.base_symbol}",
+                        in_asset_id=candidate.canonical_id,
+                        out_asset_id=candidate.canonical_id,
+                        in_symbol=candidate.symbol,
+                        out_symbol=candidate.symbol,
+                        in_contract=normalize_contract_address(
+                            sell_cex_map.chain_id, sell_cex_map.contract_address
+                        ),
+                        out_contract=normalize_contract_address(
+                            sell_cex_map.chain_id, sell_cex_map.contract_address
+                        ),
+                        in_decimals=sell_cex_map.decimals,
+                        out_decimals=sell_cex_map.decimals,
+                        estimated_seconds=c_info.estimated_deposit_s if c_info else 90,
+                        wallet_status_verified=sell_cex_map.wallet_status_verified,
+                    )
+                )
+                step += 1
+
+        if is_cex_sell:
+            quote_sym = (
+                sell_q.pool_or_pair.split("/", 1)[1].upper()
+                if "/" in sell_q.pool_or_pair
+                else "USDT"
+            )
+            legs.append(
+                PathLegSpec(
+                    step=step,
+                    kind="CEX_SPOT_SELL",
+                    venue=sell_q.venue_name,
+                    pair_or_route=sell_q.pool_or_pair,
+                    in_asset_id=candidate.canonical_id,
+                    out_asset_id=quote_sym.lower(),
+                    in_symbol=candidate.symbol,
+                    out_symbol=quote_sym,
+                    coarse_rate=bid_usd * (1.0 - sell_fee),
+                    fee_rate=sell_fee,
+                    estimated_seconds=2,
+                    vol_15m_usd=sell_q.vol_15m_usd,
+                )
+            )
+        else:
+            s_chain = self.chain_registry.get_chain(sell_q.chain_id or "")
+            if s_chain is None or sell_dex_map is None:
+                return None
+            qt = s_chain.quote_token
+            legs.append(
+                PathLegSpec(
+                    step=step,
+                    kind="DEX_SWAP",
+                    venue=sell_q.venue_name,
+                    chain_id=s_chain.chain_id,
+                    pair_or_route=f"{candidate.symbol}->{qt.symbol}",
+                    in_asset_id=candidate.canonical_id,
+                    out_asset_id=qt.symbol.lower(),
+                    in_symbol=candidate.symbol,
+                    out_symbol=qt.symbol,
+                    in_contract=normalize_contract_address(
+                        s_chain.chain_id, sell_dex_map.contract_address
+                    ),
+                    out_contract=normalize_contract_address(s_chain.chain_id, qt.address),
+                    in_decimals=sell_dex_map.decimals,
+                    out_decimals=qt.decimals,
+                    coarse_rate=bid_usd * 0.997,
+                    fee_rate=0.003,
+                    estimated_gas_usd=0.05 if s_chain.chain_id == "solana:mainnet" else 0.25,
+                    estimated_seconds=s_chain.estimated_swap_s,
+                    pool_liquidity_usd=sell_q.liquidity_usd,
+                    vol_15m_usd=sell_q.vol_15m_usd,
+                )
+            )
+
+        hop_count = sum(
+            1
+            for l in legs
+            if l.kind in ("CEX_SPOT_BUY", "CEX_SPOT_SELL", "DEX_SWAP", "CROSSCHAIN_BRIDGE")
+        )
+        total_dur = sum(l.estimated_seconds for l in legs)
+        sig = f"{candidate.canonical_id}|" + "|".join(
+            f"{l.kind}:{l.venue}:{l.chain_id or ''}:{l.pair_or_route}" for l in legs
+        )
+        summary = " -> ".join(f"{l.kind}({l.venue}:{l.pair_or_route})" for l in legs)
+        return CandidatePath(
+            ts=candidate.ts,
+            target_canonical_id=candidate.canonical_id,
+            target_symbol=candidate.symbol,
+            route_type=candidate.route_type,
+            path_signature=sig,
+            path_summary=summary,
+            legs=legs,
+            hop_count=hop_count,
+            leg_count=len(legs),
+            estimated_total_duration_s=total_dur,
+            coarse_net_spread_pct=candidate.raw_spread_pct,
+            raw_spread_pct=candidate.raw_spread_pct,
+            entry_venue=buy_q.venue_key,
+            exit_venue=sell_q.venue_key,
+        )
+
+    async def _prefetch_edge_cache(
+        self,
+        paths: Sequence[CandidatePath],
+        coarse_quotes: Sequence[CoarseQuote],
+        now_ts: datetime,
+    ) -> Stage2EdgeCache:
+        """Populate per-cycle Stage2EdgeCache in two dependency waves without duplicate calls."""
+        cache = Stage2EdgeCache()
+        thresholds = self.settings.thresholds
+
+        price_by_cid: dict[str, float] = {}
+        for q in coarse_quotes:
+            if q.price_usd > 0.0 and q.canonical_id not in price_by_cid:
+                price_by_cid[q.canonical_id] = q.price_usd
+
+        anchor_usd = sorted({float(u) for u in thresholds.quote_anchor_sizes_usd if u > 0.0})
+        if not anchor_usd:
+            anchor_usd = [100.0, 500.0, 5000.0]
+        max_ladder = max((float(u) for u in thresholds.ladder_sizes_usd if u > 0.0), default=max(anchor_usd))
+        usd_anchors_with_headroom = sorted({*anchor_usd, max_ladder * 1.10})
+
+        # Wave 1: CEX orderbooks, USD/Hub-input DEX swaps, and GoPlus reports
+        cex_requests: dict[tuple[str, str], tuple[str, str, float, Decimal]] = {}
+        dex_wave1_requests: dict[
+            tuple[str, str, str], tuple[ChainInfo, str, int, str, int, list[float], str]
+        ] = {}
+        dex_wave2_legs: list[PathLegSpec] = []
+        bridge_requests: dict[
+            tuple[str, str, str, str], tuple[ChainInfo, ChainInfo, str, str, int, int, list[float]]
+        ] = {}
+        goplus_requests: dict[tuple[str, str], tuple[ChainInfo, str]] = {}
+
+        for path in paths:
+            for leg in path.legs:
+                if leg.kind in ("CEX_SPOT_BUY", "CEX_SPOT_SELL"):
+                    cex_key = (leg.venue, leg.pair_or_route)
+                    if cex_key not in cache._cex_fetched and cex_key not in cex_requests:
+                        col = self._cex_by_id.get(leg.venue)
+                        rates = col.last_quote_usd_rates if col is not None else None
+                        q_rate = _derive_quote_usd_rate(leg.pair_or_route, rates, coarse_quotes)
+                        if q_rate <= 0.0:
+                            q_rate = 1.0
+                        cex_map = self._find_cex_mapping(
+                            path.target_canonical_id, leg.venue, leg.chain_id
+                        )
+                        mult = cex_map.unit_multiplier if cex_map is not None else Decimal("1")
+                        cex_requests[cex_key] = (leg.venue, leg.pair_or_route, q_rate, mult)
+
+                elif leg.kind == "DEX_SWAP" and leg.chain_id and leg.in_contract and leg.out_contract:
+                    c_info = self.chain_registry.get_chain(leg.chain_id)
+                    if c_info is None:
+                        continue
+                    d_key = (leg.chain_id, leg.in_contract, leg.out_contract)
+                    in_sym_u = leg.in_symbol.strip().upper()
+                    if in_sym_u in _USD_STABLES or in_sym_u == "DAI":
+                        if d_key not in cache.dex_ladders and d_key not in dex_wave1_requests:
+                            dex_wave1_requests[d_key] = (
+                                c_info,
+                                leg.in_contract,
+                                leg.in_decimals,
+                                leg.out_contract,
+                                leg.out_decimals,
+                                usd_anchors_with_headroom,
+                                "BUY",
+                            )
+                    elif leg.in_asset_id != path.target_canonical_id:
+                        in_usd = price_by_cid.get(leg.in_asset_id, 0.0)
+                        if in_usd > 0.0 and d_key not in cache.dex_ladders and d_key not in dex_wave1_requests:
+                            hub_anchors = sorted({u / in_usd for u in usd_anchors_with_headroom if u > 0.0})
+                            dex_wave1_requests[d_key] = (
+                                c_info,
+                                leg.in_contract,
+                                leg.in_decimals,
+                                leg.out_contract,
+                                leg.out_decimals,
+                                hub_anchors,
+                                "BUY",
+                            )
+                    else:
+                        dex_wave2_legs.append(leg)
+
+                if leg.chain_id and leg.out_contract and leg.out_symbol.upper() not in _USD_STABLES:
+                    c_info = self.chain_registry.get_chain(leg.chain_id)
+                    if c_info is not None:
+                        norm_c = normalize_contract_address(leg.chain_id, leg.out_contract)
+                        g_key = (leg.chain_id, norm_c)
+                        if g_key not in cache.security_by_contract:
+                            goplus_requests[g_key] = (c_info, norm_c)
+
+                if leg.chain_id and leg.in_contract and leg.in_symbol.upper() not in _USD_STABLES:
+                    c_info = self.chain_registry.get_chain(leg.chain_id)
+                    if c_info is not None:
+                        norm_c = normalize_contract_address(leg.chain_id, leg.in_contract)
+                        g_key = (leg.chain_id, norm_c)
+                        if g_key not in cache.security_by_contract:
+                            goplus_requests[g_key] = (c_info, norm_c)
+
+        wave1_tasks: list[tuple[str, Any, Awaitable[Any]]] = []
+        for k, (venue, pair, q_rate, mult) in cex_requests.items():
+            wave1_tasks.append(
+                ("cex", k, self._safe_fetch_cex_raw_depth(venue, pair, q_rate, mult, now_ts))
+            )
+        for k, (c_info, f_tok, f_dec, t_tok, t_dec, anchors, side) in dex_wave1_requests.items():
+            wave1_tasks.append(
+                (
+                    "dex",
+                    k,
+                    self._safe_fetch_dex_pair(
+                        c_info,
+                        from_token=f_tok,
+                        from_decimals=f_dec,
+                        to_token=t_tok,
+                        to_decimals=t_dec,
+                        anchor_inputs=anchors,
+                        side=side,
+                    ),
+                )
+            )
+        for k, (c_info, norm_c) in goplus_requests.items():
+            wave1_tasks.append(("goplus", k, self._safe_fetch_goplus(c_info, norm_c)))
+
+        if wave1_tasks:
+            wave1_res = await asyncio.gather(*(t[2] for t in wave1_tasks), return_exceptions=True)
+            for (kind, key, _), res in zip(wave1_tasks, wave1_res):
+                if isinstance(res, BaseException):
+                    continue
+                if kind == "cex":
+                    usd_book, raw_book, vol_15m = res
+                    cache._cex_fetched.add(key)
+                    if usd_book is not None:
+                        cache.cex_books_usd[key] = usd_book
+                    if raw_book is not None:
+                        cache.cex_books_raw[key] = raw_book
+                    cache.cex_vol_15m[key] = vol_15m
+                elif kind == "dex":
+                    cache.dex_ladders[key] = res
+                elif kind == "goplus":
+                    cache.security_by_contract[key] = res
+
+        # Wave 2: Target-token DEX sells & Cross-chain bridge ladders
+        dex_wave2_requests: dict[
+            tuple[str, str, str], tuple[ChainInfo, str, int, str, int, list[float], str]
+        ] = {}
+        for path in paths:
+            tok_usd = price_by_cid.get(path.target_canonical_id, 0.0)
+            if tok_usd <= 0.0:
+                continue
+            tok_anchors = sorted({(u / tok_usd) * 1.05 for u in usd_anchors_with_headroom if u > 0.0})
+            for leg in path.legs:
+                if (
+                    leg.kind == "DEX_SWAP"
+                    and leg.chain_id
+                    and leg.in_contract
+                    and leg.out_contract
+                    and leg.in_asset_id == path.target_canonical_id
+                ):
+                    d_key = (leg.chain_id, leg.in_contract, leg.out_contract)
+                    if d_key not in cache.dex_ladders and d_key not in dex_wave2_requests:
+                        c_info = self.chain_registry.get_chain(leg.chain_id)
+                        if c_info is not None:
+                            dex_wave2_requests[d_key] = (
+                                c_info,
+                                leg.in_contract,
+                                leg.in_decimals,
+                                leg.out_contract,
+                                leg.out_decimals,
+                                tok_anchors,
+                                "SELL",
+                            )
+                elif (
+                    leg.kind == "CROSSCHAIN_BRIDGE"
+                    and leg.chain_id
+                    and leg.dest_chain_id
+                    and leg.in_contract
+                    and leg.out_contract
+                ):
+                    b_key = (leg.chain_id, leg.dest_chain_id, leg.in_contract, leg.out_contract)
+                    if b_key not in cache.bridge_ladders and b_key not in bridge_requests:
+                        fc = self.chain_registry.get_chain(leg.chain_id)
+                        tc = self.chain_registry.get_chain(leg.dest_chain_id)
+                        if fc is not None and tc is not None:
+                            bridge_requests[b_key] = (
+                                fc,
+                                tc,
+                                leg.in_contract,
+                                leg.out_contract,
+                                leg.in_decimals,
+                                leg.out_decimals,
+                                tok_anchors,
+                            )
+
+        wave2_tasks: list[tuple[str, Any, Awaitable[Any]]] = []
+        for k, (c_info, f_tok, f_dec, t_tok, t_dec, anchors, side) in dex_wave2_requests.items():
+            wave2_tasks.append(
+                (
+                    "dex",
+                    k,
+                    self._safe_fetch_dex_pair(
+                        c_info,
+                        from_token=f_tok,
+                        from_decimals=f_dec,
+                        to_token=t_tok,
+                        to_decimals=t_dec,
+                        anchor_inputs=anchors,
+                        side=side,
+                    ),
+                )
+            )
+        for k, (fc, tc, f_tok, t_tok, f_dec, t_dec, anchors) in bridge_requests.items():
+            wave2_tasks.append(
+                (
+                    "bridge",
+                    k,
+                    self._safe_fetch_bridge(
+                        from_chain=fc,
+                        to_chain=tc,
+                        from_token=f_tok,
+                        to_token=t_tok,
+                        from_decimals=f_dec,
+                        to_decimals=t_dec,
+                        anchor_token_amounts=anchors,
+                    ),
+                )
+            )
+
+        if wave2_tasks:
+            wave2_res = await asyncio.gather(*(t[2] for t in wave2_tasks), return_exceptions=True)
+            for (kind, key, _), res in zip(wave2_tasks, wave2_res):
+                if isinstance(res, BaseException):
+                    continue
+                if kind == "dex":
+                    cache.dex_ladders[key] = res
+                elif kind == "bridge":
+                    cache.bridge_ladders[key] = res
+
+        return cache
+
+    def _resolve_target_quotes_for_path(
+        self,
+        path: CandidatePath,
+        coarse_quotes: Sequence[CoarseQuote],
+    ) -> tuple[CoarseQuote | None, CoarseQuote | None, str, str]:
+        """Find representative buy/sell CoarseQuotes and venue_keys for target_canonical_id."""
+        target_quotes = [q for q in coarse_quotes if q.canonical_id == path.target_canonical_id]
+        buy_vkey = path.entry_venue
+        sell_vkey = path.exit_venue
+
+        for leg in path.legs:
+            if leg.out_asset_id == path.target_canonical_id and leg.kind in ("CEX_SPOT_BUY", "DEX_SWAP"):
+                buy_vkey = leg.venue if leg.chain_id is None else f"{leg.venue}:{leg.chain_id}"
+                break
+        for leg in reversed(path.legs):
+            if leg.in_asset_id == path.target_canonical_id and leg.kind in ("CEX_SPOT_SELL", "DEX_SWAP"):
+                sell_vkey = leg.venue if leg.chain_id is None else f"{leg.venue}:{leg.chain_id}"
+                break
+
+        buy_q = next(
+            (q for q in target_quotes if q.venue_key == buy_vkey or f"{q.venue_name}:{q.chain_id}" == buy_vkey),
+            None,
+        )
+        sell_q = next(
+            (q for q in target_quotes if q.venue_key == sell_vkey or f"{q.venue_name}:{q.chain_id}" == sell_vkey),
+            None,
+        )
+        if buy_q is None and target_quotes:
+            buy_q = min(target_quotes, key=lambda q: q.ask_usd or q.price_usd)
+            buy_vkey = buy_q.venue_key
+        elif buy_q is not None:
+            buy_vkey = buy_q.venue_key
+
+        if sell_q is None and target_quotes:
+            sell_q = max(target_quotes, key=lambda q: q.bid_usd or q.price_usd)
+            sell_vkey = sell_q.venue_key
+        elif sell_q is not None:
+            sell_vkey = sell_q.venue_key
+
+        return buy_q, sell_q, buy_vkey, sell_vkey
+
     async def run_cycle(self, now_ts: datetime | None = None) -> CycleSummary:
         """Execute one complete Stage 0-3 monitoring cycle."""
+        cycle_t0 = time.monotonic()
         ts = _ensure_utc(now_ts or self._clock())
         if self._before_cycle_hook is not None:
             self._before_cycle_hook(self._cycle_count, ts)
         self._cycle_count += 1
 
         await self.refresh_mappings_if_due(now_ts=ts)
+        await self.refresh_incremental_if_due(now_ts=ts)
 
         coarse_quotes = await self._collect_stage1_quotes(ts)
         await self.sink.enqueue_coarse_quotes(coarse_quotes)
 
-        from arb_monitor.engine import scan_coarse_candidates
-
-        candidates = scan_coarse_candidates(
+        thresholds = self.settings.thresholds
+        cex_taker_fees = {c.id: c.taker_fee for c in self.settings.cexs if c.enabled}
+        active_hub_ids = select_active_hub_ids(
             coarse_quotes,
             self.mappings,
-            min_raw_spread_pct=self.settings.thresholds.coarse_spread_pct,
-            min_dex_liquidity_usd=self.settings.thresholds.min_dex_liquidity_usd,
-            min_volume_24h_usd=self.settings.thresholds.min_volume_24h_usd,
+            core_hub_symbols=thresholds.core_hub_symbols,
+            enable_dynamic_hubs=thresholds.enable_dynamic_hubs,
+            hub_min_volume_24h_usd=thresholds.hub_min_volume_24h_usd,
+            hub_min_dex_liquidity_usd=thresholds.hub_min_dex_liquidity_usd,
+            max_dynamic_hubs=thresholds.max_dynamic_hubs,
         )
 
+        candidate_paths = discover_multihop_paths(
+            coarse_quotes,
+            self.mappings,
+            self.chain_registry,
+            cex_taker_fees=cex_taker_fees,
+            core_hub_symbols=thresholds.core_hub_symbols,
+            enable_dynamic_hubs=thresholds.enable_dynamic_hubs,
+            hub_min_volume_24h_usd=thresholds.hub_min_volume_24h_usd,
+            hub_min_dex_liquidity_usd=thresholds.hub_min_dex_liquidity_usd,
+            max_dynamic_hubs=thresholds.max_dynamic_hubs,
+            max_transform_hops=thresholds.max_transform_hops,
+            max_total_legs=thresholds.max_total_legs,
+            min_coarse_net_spread_pct=thresholds.multihop_coarse_spread_pct,
+            min_dex_liquidity_usd=thresholds.min_dex_liquidity_usd,
+            min_volume_24h_usd=thresholds.min_volume_24h_usd,
+            max_total_path_duration_s=thresholds.max_total_path_duration_s,
+            max_paths=thresholds.max_stage2_candidates_per_cycle,
+        )
+
+        raw_candidates = scan_coarse_candidates(
+            coarse_quotes,
+            self.mappings,
+            min_raw_spread_pct=thresholds.coarse_spread_pct,
+            min_dex_liquidity_usd=thresholds.min_dex_liquidity_usd,
+            min_volume_24h_usd=thresholds.min_volume_24h_usd,
+        )
+        covered_pairs = {
+            (p.target_canonical_id, p.entry_venue, p.exit_venue) for p in candidate_paths
+        }
+        for rc in raw_candidates:
+            key = (rc.canonical_id, rc.buy_quote.venue_key, rc.sell_quote.venue_key)
+            if key not in covered_pairs:
+                adapted = self._raw_candidate_to_path(rc)
+                if adapted is not None:
+                    candidate_paths.append(adapted)
+                    covered_pairs.add(key)
+
+        candidate_paths = candidate_paths[: thresholds.max_stage2_candidates_per_cycle]
+        edge_cache = await self._prefetch_edge_cache(candidate_paths, coarse_quotes, ts)
+        resolved_edges = edge_cache.to_resolved_edge_data()
+
+        evaluated_items: list[dict[str, Any]] = []
         seen_stage2_keys: set[RouteKey] = set()
+
+        for path in candidate_paths:
+            multi_sims = simulate_multihop_ladder(
+                path,
+                resolved_edges,
+                ladder_usd=thresholds.ladder_sizes_usd,
+                max_single_bridge_seconds=thresholds.max_single_bridge_seconds,
+                max_total_path_duration_s=thresholds.max_total_path_duration_s,
+                leg_slippage_guard_bps=thresholds.leg_slippage_guard_bps,
+            )
+            capacity = compute_capacity_profile(
+                [m.simulation for m in multi_sims],
+                min_marginal_spread_pct=thresholds.marginal_capacity_spread_pct,
+            )
+            latency_reason = next(
+                (
+                    m.simulation.infeasible_reason
+                    for m in multi_sims
+                    if m.simulation.infeasible_reason
+                    in ("bridge_latency_exceeded", "path_latency_exceeded")
+                ),
+                None,
+            )
+
+            optimal_sim = next(
+                (
+                    m
+                    for m in multi_sims
+                    if capacity.optimal_size_usd > 0.0
+                    and abs(m.simulation.capital_usd - capacity.optimal_size_usd) < 1e-6
+                    and m.simulation.feasible
+                ),
+                None,
+            )
+            trial_sim = (
+                simulate_multihop_path(
+                    min(thresholds.trial_capital_usd, capacity.optimal_size_usd),
+                    path,
+                    resolved_edges,
+                    max_single_bridge_seconds=thresholds.max_single_bridge_seconds,
+                    max_total_path_duration_s=thresholds.max_total_path_duration_s,
+                    leg_slippage_guard_bps=thresholds.leg_slippage_guard_bps,
+                )
+                if capacity.optimal_size_usd > 0.0
+                else None
+            )
+
+            sim_500 = next(
+                (
+                    s
+                    for s in capacity.simulations
+                    if abs(s.capital_usd - 500.0) < 1e-6 and s.feasible
+                ),
+                None,
+            )
+            if sim_500 is not None:
+                trigger_spread_pct = sim_500.net_spread_pct
+            elif optimal_sim is not None:
+                trigger_spread_pct = optimal_sim.simulation.net_spread_pct
+            else:
+                trigger_spread_pct = -1.0
+
+            buy_q, sell_q, buy_vkey, sell_vkey = self._resolve_target_quotes_for_path(
+                path, coarse_quotes
+            )
+            stability = self.repo.query_route_stability(
+                canonical_id=path.target_canonical_id,
+                buy_venue=buy_vkey,
+                sell_venue=sell_vkey,
+                now_ts=ts,
+                optimal_size_usd=capacity.optimal_size_usd,
+                coarse_threshold_pct=thresholds.coarse_spread_pct,
+                max_cycle_gap_s=thresholds.max_cycle_gap_s,
+            )
+
+            buy_vol_15m = stability.bilateral_turnover_15m_usd[0]
+            sell_vol_15m = stability.bilateral_turnover_15m_usd[1]
+            for leg in path.legs:
+                if leg.kind == "CEX_SPOT_BUY" and leg.out_asset_id == path.target_canonical_id:
+                    buy_vol_15m = edge_cache.cex_vol_15m.get(
+                        (leg.venue, leg.pair_or_route), buy_vol_15m
+                    )
+                if leg.kind == "CEX_SPOT_SELL" and leg.in_asset_id == path.target_canonical_id:
+                    sell_vol_15m = edge_cache.cex_vol_15m.get(
+                        (leg.venue, leg.pair_or_route), sell_vol_15m
+                    )
+            low_sell_warn = bool(
+                capacity.optimal_size_usd > 0.0 and sell_vol_15m < capacity.optimal_size_usd
+            )
+            stability = stability.model_copy(
+                update={
+                    "bilateral_turnover_15m_usd": (buy_vol_15m, sell_vol_15m),
+                    "low_sell_turnover_warning": low_sell_warn,
+                }
+            )
+
+            # Collect SecurityReport on target token contracts along the path
+            target_secs: list[SecurityReport] = []
+            for leg in path.legs:
+                if not leg.chain_id:
+                    continue
+                if leg.out_asset_id == path.target_canonical_id and leg.out_contract:
+                    rep = edge_cache.security_by_contract.get(
+                        (leg.chain_id, normalize_contract_address(leg.chain_id, leg.out_contract))
+                    )
+                    if rep is not None:
+                        target_secs.append(rep)
+                if leg.in_asset_id == path.target_canonical_id and leg.in_contract:
+                    rep = edge_cache.security_by_contract.get(
+                        (leg.chain_id, normalize_contract_address(leg.chain_id, leg.in_contract))
+                    )
+                    if rep is not None:
+                        target_secs.append(rep)
+            security: SecurityReport | None = None
+            for rep in target_secs:
+                security = rep if security is None else _merge_security_reports(security, rep)
+
+            # Check wallet verification status across all CEX transfer legs and target mappings
+            transfer_legs_verified = all(
+                leg.wallet_status_verified
+                for leg in path.legs
+                if leg.kind in ("ONCHAIN_WITHDRAW", "ONCHAIN_DEPOSIT")
+            )
+            cex_target_maps = [
+                self._find_cex_mapping(path.target_canonical_id, leg.venue, leg.chain_id)
+                for leg in path.legs
+                if leg.kind in ("CEX_SPOT_BUY", "CEX_SPOT_SELL", "ONCHAIN_WITHDRAW", "ONCHAIN_DEPOSIT")
+                and (
+                    leg.in_asset_id == path.target_canonical_id
+                    or leg.out_asset_id == path.target_canonical_id
+                )
+            ]
+            cex_maps_clean = [m for m in cex_target_maps if m is not None]
+            wallet_verified = transfer_legs_verified and (
+                all(m.wallet_status_verified for m in cex_maps_clean) if cex_maps_clean else True
+            )
+
+            buy_px = (
+                (buy_q.ask_usd or buy_q.price_usd)
+                if buy_q is not None
+                else 1.0
+            )
+            sell_px = (
+                (sell_q.bid_usd or sell_q.price_usd)
+                if sell_q is not None
+                else 1.0
+            )
+            dislocation_flags = (
+                detect_price_dislocation_suspect(
+                    buy_px,
+                    sell_px,
+                    canonical_id=path.target_canonical_id,
+                    wallet_status_verified=wallet_verified,
+                    sell_vol_15m_usd=sell_vol_15m,
+                )
+                if (buy_q is not None and sell_q is not None)
+                else []
+            )
+
+            dex_liqs = [leg.pool_liquidity_usd for leg in path.legs if leg.pool_liquidity_usd is not None]
+            min_dex_liq = min(dex_liqs) if dex_liqs else None
+            chain_public_mempool = any(
+                (self.chain_registry.get_chain(leg.chain_id).mev_public_mempool)
+                for leg in path.legs
+                if leg.kind == "DEX_SWAP"
+                and leg.chain_id
+                and self.chain_registry.get_chain(leg.chain_id) is not None
+            )
+            est_dur = (
+                optimal_sim.estimated_total_duration_s
+                if optimal_sim is not None and optimal_sim.estimated_total_duration_s > 0
+                else path.estimated_total_duration_s
+            )
+            max_impact = optimal_sim.max_leg_price_impact_pct if optimal_sim is not None else 0.0
+
+            score, breakdown, tier, risk_profile, proj_arrival = score_and_classify_candidate(
+                path=path,
+                capacity=capacity,
+                stability=stability,
+                security=security,
+                trigger_net_spread_pct=trigger_spread_pct,
+                wallet_status_verified=wallet_verified,
+                estimated_total_duration_s=est_dur,
+                max_leg_price_impact_pct=max_impact,
+                dex_pool_liquidity_usd=min_dex_liq,
+                chain_public_mempool=chain_public_mempool,
+                dislocation_flags=dislocation_flags,
+                thresholds=thresholds,
+                latency_rejected_reason=latency_reason if capacity.optimal_size_usd <= 0.0 else None,
+            )
+
+            evaluated_items.append(
+                {
+                    "path": path,
+                    "capacity": capacity,
+                    "optimal_sim": optimal_sim,
+                    "trial_sim": trial_sim,
+                    "stability": stability,
+                    "security": security,
+                    "score": score,
+                    "breakdown": breakdown,
+                    "tier": tier,
+                    "risk_profile": risk_profile,
+                    "trigger_spread_pct": trigger_spread_pct,
+                    "proj_arrival": proj_arrival,
+                    "wallet_verified": wallet_verified,
+                    "buy_q": buy_q,
+                    "sell_q": sell_q,
+                    "buy_vkey": buy_vkey,
+                    "sell_vkey": sell_vkey,
+                    "sell_vol_15m": sell_vol_15m,
+                }
+            )
+
+        evaluated_items.sort(
+            key=lambda item: (
+                -item["score"],
+                -item["capacity"].max_single_profit_usd,
+            )
+        )
+
         verified_count = 0
         ai_calls_count = 0
         alerts_dispatched = 0
         rendered_cards: list[str] = []
+        all_packets: list[ExecutionCandidatePacket] = []
 
-        for candidate in candidates:
-            ai_called, dispatched, card = await self._evaluate_candidate(
-                candidate=candidate,
-                coarse_quotes=coarse_quotes,
-                now_ts=ts,
-                seen_stage2_keys=seen_stage2_keys,
+        for idx, item in enumerate(evaluated_items, start=1):
+            path: CandidatePath = item["path"]
+            capacity = item["capacity"]
+            stability = item["stability"]
+            security = item["security"]
+            tier = item["tier"]
+            risk_profile = item["risk_profile"]
+            trigger_spread_pct = item["trigger_spread_pct"]
+            buy_q = item["buy_q"]
+            sell_q = item["sell_q"]
+            buy_vkey = item["buy_vkey"]
+            sell_vkey = item["sell_vkey"]
+
+            ai_verdict = "SKIPPED"
+            ai_diligence = None
+            ai_report_json = json.dumps({"source": "scored_handoff", "tier": tier})
+
+            packet = build_execution_candidate_packet(
+                ts=ts,
+                rank=idx,
+                path=path,
+                capacity=capacity,
+                optimal_sim=item["optimal_sim"],
+                trial_sim=item["trial_sim"],
+                stability=stability,
+                score=item["score"],
+                score_breakdown=item["breakdown"],
+                handoff_tier=tier,
+                risk_profile=risk_profile,
+                trigger_net_spread_pct=trigger_spread_pct,
+                projected_arrival_spread_pct=item["proj_arrival"],
+                wallet_status_verified=item["wallet_verified"],
+                ai_verdict="SKIPPED",
+                ai_diligence=None,
+                thresholds=thresholds,
             )
-            verified_count += 1
-            if ai_called:
-                ai_calls_count += 1
-            if dispatched:
-                alerts_dispatched += 1
-            if card is not None:
-                rendered_cards.append(card)
+
+            if not risk_profile.hard_reject_passed and any(
+                f in ("HONEYPOT", "TRANSFER_PAUSABLE", "HIGH_COMBINED_TAX")
+                for f in risk_profile.hard_reject_reasons
+            ):
+                ai_verdict = "TRAP"
+                ai_report_json = json.dumps(
+                    {
+                        "source": "goplus_hard_reject",
+                        "flags": risk_profile.hard_reject_reasons,
+                    }
+                )
+                packet = packet.model_copy(update={"ai_verdict": "TRAP"})
+
+            elif (
+                tier in ("TIER_A_TRIAL_EXEC", "TIER_B_AI_AUDIT_FIRST")
+                and ai_calls_count < thresholds.max_ai_candidates_per_cycle
+                and buy_q is not None
+                and sell_q is not None
+            ):
+                route_key: RouteKey = (
+                    path.target_canonical_id,
+                    path.entry_venue,
+                    path.exit_venue,
+                )
+                seen_stage2_keys.add(route_key)
+                decision = self.fsm.evaluate_candidate(route_key, trigger_spread_pct, ts)
+                if decision.should_invoke_ai:
+                    price_trajectory = self.repo.query_recent_price_trajectory(
+                        canonical_id=path.target_canonical_id,
+                        buy_venue=buy_vkey,
+                        sell_venue=sell_vkey,
+                        now_ts=ts,
+                        window_minutes=15,
+                    )
+                    raw_for_ai = RawSpreadCandidate(
+                        ts=ts,
+                        canonical_id=path.target_canonical_id,
+                        symbol=path.target_symbol,
+                        buy_quote=buy_q,
+                        sell_quote=sell_q,
+                        route_type=path.route_type,
+                        transfer_chain_id=path.legs[0].chain_id,
+                        dest_chain_id=path.legs[-1].chain_id,
+                        raw_spread_pct=path.raw_spread_pct,
+                    )
+                    anomaly_cand = AnomalyCandidate(
+                        raw_candidate=raw_for_ai,
+                        capacity=capacity,
+                        stability=stability,
+                        security=security,
+                        trigger_net_spread_pct=trigger_spread_pct,
+                        wallet_status_verified=item["wallet_verified"],
+                        price_trajectory=price_trajectory,
+                        path_summary=path.path_summary,
+                        multihop_legs=packet.legs,
+                        risk_profile=risk_profile,
+                    )
+                    ai_verdict, ai_diligence, ai_report_json = await self.ai_analyst.analyze(
+                        anomaly_cand
+                    )
+                    ai_calls_count += 1
+                    fsm_verdict = (
+                        ai_verdict
+                        if ai_verdict in ("OPPORTUNITY", "TRAP", "UNCERTAIN")
+                        else "UNCERTAIN"
+                    )
+                    self.fsm.record_ai_outcome(route_key, fsm_verdict, trigger_spread_pct, ts)  # type: ignore[arg-type]
+                    new_tier = "REJECTED" if ai_verdict == "TRAP" else tier
+                    packet = packet.model_copy(
+                        update={
+                            "ai_verdict": ai_verdict,
+                            "ai_diligence": ai_diligence,
+                            "handoff_tier": new_tier,
+                        }
+                    )
+                    if self.webhook_notifier.should_notify(ai_verdict):
+                        rendered_card = format_telegram_markdown(
+                            anomaly_cand, ai_verdict, ai_diligence
+                        )
+                        rendered_cards.append(rendered_card)
+                        outcomes = await self.webhook_notifier.dispatch(
+                            anomaly_cand, ai_verdict, ai_diligence
+                        )
+                        if any(outcomes):
+                            alerts_dispatched += 1
+                else:
+                    ai_report_json = json.dumps(
+                        {"source": "fsm_cooldown", "reason": decision.reason}
+                    )
+
+            all_packets.append(packet)
+
+            risk_flags = (
+                security.risk_flags if security is not None else ["GOPLUS_UNAVAILABLE"]
+            )
+            if buy_q is not None and sell_q is not None:
+                raw_rec = RawSpreadCandidate(
+                    ts=ts,
+                    canonical_id=path.target_canonical_id,
+                    symbol=path.target_symbol,
+                    buy_quote=buy_q,
+                    sell_quote=sell_q,
+                    route_type=path.route_type,
+                    raw_spread_pct=path.raw_spread_pct,
+                )
+                record = self._build_verified_record(
+                    ts=ts,
+                    candidate=raw_rec,
+                    net_spread_500_pct=packet.net_spread_500_pct,
+                    optimal_size_usd=capacity.optimal_size_usd,
+                    max_single_profit_usd=capacity.max_single_profit_usd,
+                    consecutive_duration_min=stability.consecutive_duration_min,
+                    decay_slope_10m=stability.decay_slope_10m,
+                    sell_venue_vol_15m_usd=item["sell_vol_15m"],
+                    goplus_risk_flags=risk_flags,
+                    ai_verdict=ai_verdict,
+                    ai_report_json=ai_report_json,
+                )
+                await self.sink.enqueue_verified_anomaly(record)
+                verified_count += 1
 
         self.fsm.mark_missing_resolved(seen_stage2_keys, ts)
+
+        await self.sink.enqueue_candidate_packets(all_packets)
+
+        tier_counts: dict[str, int] = {}
+        for pkt in all_packets:
+            tier_counts[pkt.handoff_tier] = tier_counts.get(pkt.handoff_tier, 0) + 1
+
+        top_packets = [
+            pkt
+            for pkt in all_packets
+            if pkt.handoff_tier in ("TIER_A_TRIAL_EXEC", "TIER_B_AI_AUDIT_FIRST", "WATCHLIST")
+        ][:10]
+
+        snapshot = HandoffCycleSnapshot(
+            cycle_ts=ts,
+            cycle_duration_s=round(time.monotonic() - cycle_t0, 4),
+            active_hub_count=len(active_hub_ids),
+            total_candidates=len(all_packets),
+            tier_counts=tier_counts,
+            top_candidates=top_packets,
+            all_candidates=all_packets,
+        )
+        snapshot_path = write_handoff_snapshot(self.sink.base_dir, snapshot)
 
         return CycleSummary(
             ts=ts,
             coarse_quotes_count=len(coarse_quotes),
-            raw_candidates_count=len(candidates),
+            raw_candidates_count=len(candidate_paths),
             verified_records_count=verified_count,
             ai_calls_count=ai_calls_count,
             alerts_dispatched=alerts_dispatched,
             rendered_cards=rendered_cards,
+            top_candidates_count=len(top_packets),
+            quarantined_count=tier_counts.get("QUARANTINED", 0),
+            handoff_snapshot_path=str(snapshot_path),
+            top_packets=top_packets,
         )
 
     async def run_loop(self, max_cycles: int | None = None) -> list[CycleSummary]:
@@ -1420,6 +2606,17 @@ class _ReplayExchangeClient:
 
     async def fetch_currencies(self) -> dict[str, Any]:
         return dict(self.bundle.get("stage0", {}).get("cex_currencies", {}).get(self.venue_id, {}))
+
+    async def load_markets(self) -> dict[str, Any]:
+        markets: dict[str, Any] = {}
+        venue_syms = self.bundle.get("stage0", {}).get("cex_venue_symbols", {}).get(self.venue_id, {})
+        for base, pair_or_list in venue_syms.items():
+            pair_list = [pair_or_list] if isinstance(pair_or_list, str) else list(pair_or_list)
+            for sym in pair_list:
+                if "/" in sym:
+                    b, q = sym.split("/", 1)
+                    markets[sym] = {"symbol": sym, "base": b, "quote": q, "active": True, "spot": True}
+        return markets
 
     async def fetch_tickers(self) -> dict[str, Any]:
         frames = self.bundle.get("frames", [])
@@ -1573,8 +2770,16 @@ class FixturePipelineFactory:
         # DexQuote & LI.FI MockTransport
         sell_rates = bundle.get("stage2", {}).get("dex_sell_rates", {})
         sell_rates_ci = {k.lower(): (k, v) for k, v in sell_rates.items()}
+        pair_rates = bundle.get("stage2", {}).get("dex_pair_rates", {})
+        pair_rates_ci = {k.lower(): v for k, v in pair_rates.items()}
+        bridge_quotes = bundle.get("stage2", {}).get("bridge_quotes", {})
+        bridge_quotes_ci = {k.lower(): v for k, v in bridge_quotes.items()}
         lifi_to_chain = {str(info.lifi_chain_id): info for info in chain_registry.chains.values()}
         token_decimals_map: dict[str, int] = {}
+        for info in chain_registry.chains.values():
+            token_decimals_map[info.quote_token.address.lower()] = info.quote_token.decimals
+            for htok in info.hub_tokens.values():
+                token_decimals_map[htok.address.lower()] = htok.decimals
         for tok_list in bundle.get("stage0", {}).get("lifi_tokens", {}).values():
             for tok in tok_list:
                 token_decimals_map[str(tok["address"]).lower()] = int(tok.get("decimals", 18))
@@ -1583,7 +2788,22 @@ class FixturePipelineFactory:
             params = request.url.params
             if request.url.host == "quote-api.jup.ag":
                 in_mint = params.get("inputMint", "")
+                out_mint = params.get("outputMint", "")
                 amount_raw = int(params.get("amount", "0"))
+                pair_entry = pair_rates_ci.get(f"solana:mainnet:{in_mint}->{out_mint}".lower())
+                if pair_entry is not None:
+                    in_dec = token_decimals_map.get(in_mint.lower(), 9)
+                    out_dec = token_decimals_map.get(out_mint.lower(), 9)
+                    tokens_in = amount_raw / (10**in_dec)
+                    tokens_out = tokens_in * float(pair_entry["effective_rate"])
+                    out_raw = int(round(tokens_out * (10**out_dec)))
+                    return httpx.Response(
+                        200,
+                        json={
+                            "outAmount": str(out_raw),
+                            "prioritizationFeeUsd": float(pair_entry.get("gas_cost_usd", 0.05)),
+                        },
+                    )
                 rate_entry = sell_rates.get(in_mint)
                 if not rate_entry:
                     return httpx.Response(404, json={"error": "no_route"})
@@ -1603,9 +2823,27 @@ class FixturePipelineFactory:
             # LI.FI same-chain EVM quote
             from_chain = params.get("fromChain", "")
             from_tok = params.get("fromToken", "").lower()
+            to_tok = params.get("toToken", "").lower()
             amount_raw = int(params.get("fromAmount", "0"))
-            matched = sell_rates_ci.get(from_tok)
             chain_info = lifi_to_chain.get(str(from_chain))
+            if chain_info is not None:
+                pair_entry = pair_rates_ci.get(f"{chain_info.chain_id}:{from_tok}->{to_tok}".lower())
+                if pair_entry is not None:
+                    in_dec = token_decimals_map.get(from_tok, 18)
+                    out_dec = token_decimals_map.get(to_tok, 18)
+                    tokens_in = amount_raw / (10**in_dec)
+                    tokens_out = tokens_in * float(pair_entry["effective_rate"])
+                    out_raw = int(round(tokens_out * (10**out_dec)))
+                    return httpx.Response(
+                        200,
+                        json={
+                            "estimate": {
+                                "toAmount": str(out_raw),
+                                "gasCosts": [{"amountUSD": float(pair_entry.get("gas_cost_usd", 0.25))}],
+                            }
+                        },
+                    )
+            matched = sell_rates_ci.get(from_tok)
             if matched is None or chain_info is None:
                 return httpx.Response(404, json={"error": "no_quote"})
             _, rate_entry = matched
@@ -1624,8 +2862,33 @@ class FixturePipelineFactory:
                 },
             )
 
-        def _bridge_handler(_request: httpx.Request) -> httpx.Response:
-            return httpx.Response(404, json={"error": "no_bridge_in_fixture"})
+        def _bridge_handler(request: httpx.Request) -> httpx.Response:
+            params = request.url.params
+            from_chain = params.get("fromChain", "")
+            to_chain = params.get("toChain", "")
+            from_tok = params.get("fromToken", "").lower()
+            to_tok = params.get("toToken", "").lower()
+            amount_raw = int(params.get("fromAmount", "0"))
+            entry = bridge_quotes_ci.get(
+                f"{from_chain}->{to_chain}:{from_tok}->{to_tok}".lower()
+            ) or bridge_quotes_ci.get(f"{from_chain}->{to_chain}".lower())
+            if entry is None:
+                return httpx.Response(404, json={"error": "no_bridge_in_fixture"})
+            in_dec = token_decimals_map.get(from_tok, 18)
+            out_dec = token_decimals_map.get(to_tok, 18)
+            tokens_in = amount_raw / (10**in_dec)
+            out_raw = int(round(tokens_in * float(entry.get("rate", 1.0)) * (10**out_dec)))
+            return httpx.Response(
+                200,
+                json={
+                    "estimate": {
+                        "toAmount": str(out_raw),
+                        "executionDuration": int(entry.get("estimated_seconds", 120)),
+                        "feeCosts": [{"amountUSD": float(entry.get("bridge_fee_usd", 0.0))}],
+                        "gasCosts": [{"amountUSD": float(entry.get("gas_cost_usd", 0.0))}],
+                    }
+                },
+            )
 
         goplus_data = bundle.get("stage2", {}).get("goplus", {})
         goplus_chain_lookup = {
@@ -1668,11 +2931,13 @@ class FixturePipelineFactory:
             client=httpx.AsyncClient(transport=httpx.MockTransport(_dex_quote_handler)),
             owns_client=True,
             max_retries=0,
+            failure_threshold=1000,
         )
         bridge_collector = LifiBridgeCollector(
             client=httpx.AsyncClient(transport=httpx.MockTransport(_bridge_handler)),
             owns_client=True,
             max_retries=0,
+            failure_threshold=1000,
         )
         goplus_collector = GoPlusSecurityCollector(
             client=httpx.AsyncClient(transport=httpx.MockTransport(_goplus_handler)),

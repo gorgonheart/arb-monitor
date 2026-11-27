@@ -1,0 +1,382 @@
+{
+  "metadata": {
+    "description": "Recorded Phase 2 offline multi-hop bundle with 95s discovery gap, 4-step SOL hub bypass (TIER_A), slow 30m bridge (REJECTED), and 10x NFLXON split mismatch (QUARANTINED).",
+    "base_ts": "2026-11-27T19:20:30+00:00"
+  },
+  "stage0": {
+    "cex_currencies": {
+      "binance": {
+        "SOL": {
+          "code": "SOL",
+          "networks": {
+            "SOL": {
+              "network": "SOL",
+              "contractAddress": "So11111111111111111111111111111111111111112",
+              "decimals": 9,
+              "deposit": true,
+              "withdraw": true,
+              "fee": 0.005,
+              "limits": {"withdraw": {"min": 0.05}}
+            }
+          }
+        }
+      },
+      "gate": {
+        "POPCAT": {
+          "code": "POPCAT",
+          "networks": {
+            "SOL": {
+              "network": "SOL",
+              "contractAddress": "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr",
+              "decimals": 9,
+              "deposit": true,
+              "withdraw": true,
+              "fee": 1.0,
+              "limits": {"withdraw": {"min": 5.0}}
+            }
+          }
+        }
+      },
+      "okx": {
+        "SLOWB": {
+          "code": "SLOWB",
+          "networks": {
+            "ARBITRUM": {
+              "network": "ARBITRUM",
+              "contractAddress": "0x2222222222222222222222222222222222222222",
+              "decimals": 18,
+              "deposit": true,
+              "withdraw": true,
+              "fee": 0.5,
+              "limits": {"withdraw": {"min": 1.0}}
+            }
+          }
+        }
+      },
+      "mexc": {
+        "NFLXON": {
+          "code": "NFLXON",
+          "networks": {
+            "BSC": {
+              "network": "BEP20",
+              "contractAddress": "0x3333333333333333333333333333333333333333",
+              "decimals": 18,
+              "deposit": true,
+              "withdraw": true,
+              "fee": 0.1,
+              "limits": {"withdraw": {"min": 0.5}}
+            }
+          }
+        }
+      }
+    },
+    "cex_venue_symbols": {
+      "binance": {
+        "SOL": "SOL/USDT"
+      },
+      "gate": {
+        "POPCAT": "POPCAT/USDT",
+        "NFLXON": "NFLXON/USDT"
+      },
+      "okx": {
+        "SLOWB": "SLOWB/USDT"
+      },
+      "mexc": {
+        "NFLXON": "NFLXON/USDT"
+      }
+    },
+    "cg_coins": [
+      {
+        "id": "solana",
+        "symbol": "sol",
+        "name": "Solana",
+        "platforms": {
+          "solana": "So11111111111111111111111111111111111111112"
+        }
+      },
+      {
+        "id": "popcat",
+        "symbol": "popcat",
+        "name": "Popcat",
+        "platforms": {
+          "solana": "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr"
+        }
+      },
+      {
+        "id": "slowbridge-tok",
+        "symbol": "slowb",
+        "name": "SlowBridge",
+        "platforms": {
+          "base": "0x2222222222222222222222222222222222222221",
+          "arbitrum-one": "0x2222222222222222222222222222222222222222"
+        }
+      },
+      {
+        "id": "netflix-ondo-tokenized-stock",
+        "symbol": "nflxon",
+        "name": "Netflix Ondo Tokenized",
+        "platforms": {
+          "binance-smart-chain": "0x3333333333333333333333333333333333333333"
+        }
+      }
+    ],
+    "cg_exchange_tickers": [
+      {"venue_name": "gate", "base": "NFLXON", "target": "USDT", "coin_id": "netflix-ondo-tokenized-stock"}
+    ],
+    "lifi_tokens": {
+      "1151111081099710": [
+        {
+          "address": "So11111111111111111111111111111111111111112",
+          "symbol": "SOL",
+          "decimals": 9,
+          "name": "Wrapped SOL"
+        },
+        {
+          "address": "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr",
+          "symbol": "POPCAT",
+          "decimals": 9,
+          "name": "Popcat"
+        }
+      ],
+      "8453": [
+        {
+          "address": "0x2222222222222222222222222222222222222221",
+          "symbol": "SLOWB",
+          "decimals": 18,
+          "name": "SlowBridge"
+        }
+      ],
+      "42161": [
+        {
+          "address": "0x2222222222222222222222222222222222222222",
+          "symbol": "SLOWB",
+          "decimals": 18,
+          "name": "SlowBridge"
+        }
+      ],
+      "56": [
+        {
+          "address": "0x3333333333333333333333333333333333333333",
+          "symbol": "NFLXON",
+          "decimals": 18,
+          "name": "Netflix Ondo"
+        }
+      ]
+    }
+  },
+  "frames": [
+    {
+      "ts": "2026-11-27T19:20:30+00:00",
+      "cex_tickers": {
+        "binance": {
+          "SOL/USDT": {"last": 150.0, "bid": 149.95, "ask": 150.0, "quoteVolume": 80000000.0}
+        },
+        "gate": {
+          "POPCAT/USDT": {"last": 0.65, "bid": 0.65, "ask": 0.652, "quoteVolume": 1500000.0},
+          "NFLXON/USDT": {"last": 60.25, "bid": 60.20, "ask": 60.25, "quoteVolume": 200000.0}
+        },
+        "okx": {
+          "SLOWB/USDT": {"last": 1.32, "bid": 1.32, "ask": 1.325, "quoteVolume": 500000.0}
+        },
+        "mexc": {
+          "NFLXON/USDT": {"last": 587.06, "bid": 587.06, "ask": 588.0, "quoteVolume": 300000.0}
+        }
+      },
+      "dexscreener_pairs": {
+        "solana": [
+          {
+            "chainId": "solana",
+            "dexId": "raydium",
+            "pairAddress": "RAYSOLUSDC01",
+            "baseToken": {"address": "So11111111111111111111111111111111111111112", "symbol": "SOL"},
+            "priceUsd": "150.0",
+            "liquidity": {"usd": 10000000.0},
+            "volume": {"h24": 50000000.0, "h1": 2000000.0}
+          },
+          {
+            "chainId": "solana",
+            "dexId": "raydium",
+            "pairAddress": "RAYPOPCATSOL01",
+            "baseToken": {"address": "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr", "symbol": "POPCAT"},
+            "priceUsd": "0.50",
+            "liquidity": {"usd": 350000.0},
+            "volume": {"h24": 800000.0, "h1": 50000.0}
+          }
+        ],
+        "base": [
+          {
+            "chainId": "base",
+            "dexId": "aerodrome",
+            "pairAddress": "0xslowbbase01",
+            "baseToken": {"address": "0x2222222222222222222222222222222222222221", "symbol": "SLOWB"},
+            "priceUsd": "1.00",
+            "liquidity": {"usd": 200000.0},
+            "volume": {"h24": 500000.0, "h1": 20000.0}
+          }
+        ],
+        "arbitrum": [],
+        "bsc": []
+      }
+    },
+    {
+      "ts": "2026-11-27T19:22:05+00:00",
+      "cex_tickers": {
+        "binance": {
+          "SOL/USDT": {"last": 150.0, "bid": 149.95, "ask": 150.0, "quoteVolume": 81000000.0}
+        },
+        "gate": {
+          "POPCAT/USDT": {"last": 0.65, "bid": 0.65, "ask": 0.652, "quoteVolume": 1520000.0},
+          "NFLXON/USDT": {"last": 60.25, "bid": 60.20, "ask": 60.25, "quoteVolume": 205000.0}
+        },
+        "okx": {
+          "SLOWB/USDT": {"last": 1.32, "bid": 1.32, "ask": 1.325, "quoteVolume": 505000.0}
+        },
+        "mexc": {
+          "NFLXON/USDT": {"last": 587.06, "bid": 587.06, "ask": 588.0, "quoteVolume": 305000.0}
+        }
+      },
+      "dexscreener_pairs": {
+        "solana": [
+          {
+            "chainId": "solana",
+            "dexId": "raydium",
+            "pairAddress": "RAYSOLUSDC01",
+            "baseToken": {"address": "So11111111111111111111111111111111111111112", "symbol": "SOL"},
+            "priceUsd": "150.0",
+            "liquidity": {"usd": 10000000.0},
+            "volume": {"h24": 50000000.0, "h1": 2000000.0}
+          },
+          {
+            "chainId": "solana",
+            "dexId": "raydium",
+            "pairAddress": "RAYPOPCATSOL01",
+            "baseToken": {"address": "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr", "symbol": "POPCAT"},
+            "priceUsd": "0.50",
+            "liquidity": {"usd": 350000.0},
+            "volume": {"h24": 820000.0, "h1": 50000.0}
+          }
+        ],
+        "base": [
+          {
+            "chainId": "base",
+            "dexId": "aerodrome",
+            "pairAddress": "0xslowbbase01",
+            "baseToken": {"address": "0x2222222222222222222222222222222222222221", "symbol": "SLOWB"},
+            "priceUsd": "1.00",
+            "liquidity": {"usd": 200000.0},
+            "volume": {"h24": 500000.0, "h1": 20000.0}
+          }
+        ],
+        "arbitrum": [],
+        "bsc": []
+      }
+    }
+  ],
+  "stage2": {
+    "cex_orderbooks": {
+      "binance": {
+        "SOL/USDT": {
+          "bids": [[149.95, 500.0]],
+          "asks": [[150.0, 500.0]]
+        }
+      },
+      "gate": {
+        "POPCAT/USDT": {
+          "bids": [[0.65, 50000.0]],
+          "asks": [[0.652, 50000.0]]
+        },
+        "NFLXON/USDT": {
+          "bids": [[60.20, 500.0]],
+          "asks": [[60.25, 500.0]]
+        }
+      },
+      "okx": {
+        "SLOWB/USDT": {
+          "bids": [[1.32, 20000.0]],
+          "asks": [[1.325, 20000.0]]
+        }
+      },
+      "mexc": {
+        "NFLXON/USDT": {
+          "bids": [[587.06, 200.0]],
+          "asks": [[588.0, 200.0]]
+        }
+      }
+    },
+    "cex_vol_15m_usd": {
+      "binance": {"SOL/USDT": 500000.0},
+      "gate": {"POPCAT/USDT": 45000.0, "NFLXON/USDT": 12000.0},
+      "okx": {"SLOWB/USDT": 25000.0},
+      "mexc": {"NFLXON/USDT": 15000.0}
+    },
+    "dex_pair_rates": {
+      "solana:mainnet:So11111111111111111111111111111111111111112->7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr": {
+        "effective_rate": 300.0,
+        "gas_cost_usd": 0.05
+      },
+      "solana:mainnet:EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v->7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr": {
+        "effective_rate": 1.99,
+        "gas_cost_usd": 0.05
+      },
+      "solana:mainnet:EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v->So11111111111111111111111111111111111111112": {
+        "effective_rate": 0.00665,
+        "gas_cost_usd": 0.05
+      },
+      "eip155:8453:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913->0x2222222222222222222222222222222222222221": {
+        "effective_rate": 0.995,
+        "gas_cost_usd": 0.25
+      }
+    },
+    "bridge_quotes": {
+      "8453->42161:0x2222222222222222222222222222222222222221->0x2222222222222222222222222222222222222222": {
+        "rate": 0.996,
+        "bridge_fee_usd": 1.5,
+        "gas_cost_usd": 0.5,
+        "estimated_seconds": 1800
+      }
+    },
+    "goplus": {
+      "solana:mainnet": {
+        "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr": {
+          "is_honeypot": "0",
+          "transfer_pausable": "0",
+          "non_transferable": "0",
+          "buy_tax": "0",
+          "sell_tax": "0",
+          "transfer_tax": "0",
+          "transfer_fee": {"current_fee_rate": "0"},
+          "is_mintable": "0",
+          "can_take_back_ownership": "0",
+          "is_blacklisted": "0"
+        }
+      },
+      "eip155:8453": {
+        "0x2222222222222222222222222222222222222221": {
+          "is_honeypot": "0",
+          "transfer_pausable": "0",
+          "buy_tax": "0",
+          "sell_tax": "0",
+          "transfer_tax": "0",
+          "is_mintable": "0",
+          "can_take_back_ownership": "0",
+          "is_blacklisted": "0"
+        }
+      }
+    }
+  },
+  "stage3": {
+    "default_diligence": {
+      "verdict": "HIGH_CONFIDENCE_OPPORTUNITY",
+      "risk_score": 2,
+      "root_cause_category": "BRIDGE_LIQUIDITY_IMBALANCE",
+      "recommended_max_capital_usd": 2500.0,
+      "stability_assessment": "Sustained multi-hop spread across 95s discovery gap with verified SOL & POPCAT SPL transfers.",
+      "red_flags": [],
+      "evidence_summary": "Verified Binance SOL withdrawal and Gate POPCAT deposit with clean GoPlus report.",
+      "verification_checklist_for_human": [
+        "Confirm Binance SOL SPL withdrawal active",
+        "Confirm Gate POPCAT SPL deposit active"
+      ]
+    }
+  }
+}

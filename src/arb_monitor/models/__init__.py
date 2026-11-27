@@ -43,6 +43,8 @@ from arb_monitor.models.path import (
     SimulatedLegResult,
 )
 
+AnomalyCandidate.model_rebuild()
+
 __all__ = [
     "AIDiligenceResult",
     "AIVerdictLabel",

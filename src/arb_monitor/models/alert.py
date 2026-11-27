@@ -1,10 +1,15 @@
 """Security audit, AI due diligence, and alert payload models."""
 
-from typing import Literal
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, Field
 
 from arb_monitor.models.analysis import CapacityProfile, RawSpreadCandidate, StabilityMetrics
+
+if TYPE_CHECKING:
+    from arb_monitor.models.handoff import ExecutionLegSpec, RiskProfile
 
 
 class SecurityReport(BaseModel):
@@ -94,3 +99,6 @@ class AnomalyCandidate(BaseModel):
     trigger_net_spread_pct: float
     wallet_status_verified: bool = True
     price_trajectory: list[dict] = Field(default_factory=list)
+    path_summary: str | None = None
+    multihop_legs: list[ExecutionLegSpec] | None = None
+    risk_profile: RiskProfile | None = None
