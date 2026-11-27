@@ -1,16 +1,31 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import ccxt
+import httpx
 import pytest
 
-from arb_monitor.collectors.cex_ccxt import CEXCollector
-from arb_monitor.config import CEXVenueConfig
+from arb_monitor.ai import AIAnalyst
+from arb_monitor.collectors import (
+    CEXCollector,
+    DexQuoteCollector,
+    DexScreenerCollector,
+    GoPlusSecurityCollector,
+    LifiBridgeCollector,
+)
+from arb_monitor.config import AppSettings, CEXVenueConfig, WebhookConfig
+from arb_monitor.engine.path_graph import discover_multihop_paths
 from arb_monitor.mapping.chain_normalizer import ChainRegistry
 from arb_monitor.models.asset import VenueAssetMapping
+from arb_monitor.models.market import CoarseQuote, DexQuoteLadder, DexQuoteTier
+from arb_monitor.notifier import WebhookNotifier
+from arb_monitor.pipeline import MonitorPipeline
+from arb_monitor.state import AnomalyFSM
+from arb_monitor.storage import BufferedParquetSink, DuckDBRepository
 
 NOW = datetime(2026, 11, 27, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -185,3 +200,585 @@ async def test_hybrid_dex_wallet_status_refresh_enriches_hyperliquid_networks() 
     assert arb_usdc.withdraw_fee_tokens == pytest.approx(1.0)
     assert arb_usdc.min_withdraw_tokens == pytest.approx(5.0)
     assert arb_usdc.verified is True
+
+
+def test_crosschain_passthrough_enabled_and_samechain_roundtrip_pruned() -> None:
+    reg = ChainRegistry.from_yaml(Path("config/chain_registry.yaml"))
+    sol_tok = "TokenSolana111111111111111111111111111111111"
+    bsc_tok = "0x1111111111111111111111111111111111111111"
+    sol_usdc = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+    bsc_usdt = "0x55d398326f99059ff775485246999027b3197955"
+
+    mappings = [
+        VenueAssetMapping(
+            canonical_id="usd-coin",
+            venue_type="DEX",
+            venue_name="onchain",
+            venue_symbol="USDC",
+            base_symbol="USDC",
+            chain_id="solana:mainnet",
+            contract_address=sol_usdc,
+            decimals=6,
+        ),
+        VenueAssetMapping(
+            canonical_id="tether",
+            venue_type="DEX",
+            venue_name="onchain",
+            venue_symbol="USDT",
+            base_symbol="USDT",
+            chain_id="eip155:56",
+            contract_address=bsc_usdt,
+            decimals=18,
+        ),
+        VenueAssetMapping(
+            canonical_id="tok-x",
+            venue_type="DEX",
+            venue_name="onchain",
+            venue_symbol="TOKX",
+            base_symbol="TOKX",
+            chain_id="solana:mainnet",
+            contract_address=sol_tok,
+            decimals=9,
+        ),
+        VenueAssetMapping(
+            canonical_id="tok-x",
+            venue_type="DEX",
+            venue_name="onchain",
+            venue_symbol="TOKX",
+            base_symbol="TOKX",
+            chain_id="eip155:56",
+            contract_address=bsc_tok,
+            decimals=18,
+        ),
+        # Verified deposit & withdraw on both chains for backpack (HYBRID_DEX) and binance (CEX), NO CEX spot quote
+        VenueAssetMapping(
+            canonical_id="tok-x",
+            venue_type="CEX",
+            venue_name="backpack",
+            venue_symbol="TOKX",
+            base_symbol="TOKX",
+            chain_id="solana:mainnet",
+            contract_address=sol_tok,
+            decimals=9,
+            deposit_enabled=True,
+            withdraw_enabled=True,
+            wallet_status_verified=True,
+        ),
+        VenueAssetMapping(
+            canonical_id="tok-x",
+            venue_type="CEX",
+            venue_name="backpack",
+            venue_symbol="TOKX",
+            base_symbol="TOKX",
+            chain_id="eip155:56",
+            contract_address=bsc_tok,
+            decimals=18,
+            deposit_enabled=True,
+            withdraw_enabled=True,
+            wallet_status_verified=True,
+        ),
+        VenueAssetMapping(
+            canonical_id="tok-x",
+            venue_type="CEX",
+            venue_name="binance",
+            venue_symbol="TOKX",
+            base_symbol="TOKX",
+            chain_id="solana:mainnet",
+            contract_address=sol_tok,
+            decimals=9,
+            deposit_enabled=True,
+            withdraw_enabled=True,
+            wallet_status_verified=True,
+        ),
+        VenueAssetMapping(
+            canonical_id="tok-x",
+            venue_type="CEX",
+            venue_name="binance",
+            venue_symbol="TOKX",
+            base_symbol="TOKX",
+            chain_id="eip155:56",
+            contract_address=bsc_tok,
+            decimals=18,
+            deposit_enabled=True,
+            withdraw_enabled=True,
+            wallet_status_verified=True,
+        ),
+    ]
+
+    quotes = [
+        CoarseQuote(
+            ts=NOW,
+            canonical_id="tok-x",
+            symbol="TOKX",
+            venue_type="DEX",
+            venue_name="raydium",
+            venue_key="raydium:solana:mainnet",
+            chain_id="solana:mainnet",
+            pool_or_pair="pool_sol",
+            price_usd=1.00,
+            bid_usd=1.00,
+            ask_usd=1.00,
+            volume_24h_usd=100_000.0,
+            liquidity_usd=100_000.0,
+        ),
+        CoarseQuote(
+            ts=NOW,
+            canonical_id="tok-x",
+            symbol="TOKX",
+            venue_type="DEX",
+            venue_name="pancakeswap",
+            venue_key="pancakeswap:eip155:56",
+            chain_id="eip155:56",
+            pool_or_pair="pool_bsc",
+            price_usd=1.30,
+            bid_usd=1.30,
+            ask_usd=1.30,
+            volume_24h_usd=100_000.0,
+            liquidity_usd=100_000.0,
+        ),
+        # Same-chain higher-price DEX pool on Solana to verify same-chain DEPOSIT->WITHDRAW is still pruned
+        CoarseQuote(
+            ts=NOW,
+            canonical_id="tok-x",
+            symbol="TOKX",
+            venue_type="DEX",
+            venue_name="orca",
+            venue_key="orca:solana:mainnet",
+            chain_id="solana:mainnet",
+            pool_or_pair="pool_sol_orca",
+            price_usd=1.35,
+            bid_usd=1.35,
+            ask_usd=1.35,
+            volume_24h_usd=100_000.0,
+            liquidity_usd=100_000.0,
+        ),
+    ]
+
+    paths = discover_multihop_paths(
+        quotes,
+        mappings,
+        reg,
+        cex_taker_fees={"backpack": 0.001, "binance": 0.001},
+        core_hub_symbols=["USDC", "USDT"],
+        max_transform_hops=4,
+        max_total_legs=6,
+        min_coarse_net_spread_pct=0.05,
+    )
+
+    passthrough_venues = set()
+    for p in paths:
+        kinds = [leg.kind for leg in p.legs]
+        if kinds == ["DEX_SWAP", "ONCHAIN_DEPOSIT", "ONCHAIN_WITHDRAW", "DEX_SWAP"]:
+            dep_leg, wd_leg = p.legs[1], p.legs[2]
+            assert dep_leg.chain_id != wd_leg.chain_id
+            assert dep_leg.venue == wd_leg.venue
+            passthrough_venues.add(dep_leg.venue)
+
+        for idx in range(len(p.legs) - 1):
+            a, b = p.legs[idx], p.legs[idx + 1]
+            if a.kind == "ONCHAIN_DEPOSIT" and b.kind == "ONCHAIN_WITHDRAW":
+                assert a.chain_id != b.chain_id
+
+    assert {"backpack", "binance"}.issubset(passthrough_venues)
+
+
+def test_discover_multihop_paths_applies_venue_transfer_timings() -> None:
+    reg = ChainRegistry.from_yaml(Path("config/chain_registry.yaml"))
+    hype_addr = "0x5555555555555555555555555555555555555555"
+    usdc_hyperevm = "0xb88339cb7199b77e23db6e890353e22632ba630f"
+    usdc_arb = "0xaf88d065e77c8cc2239327c5edb3a432268e5831"
+    arb_tok = "0x912ce59144191c1204e64559fe8253a0e49e6548"
+
+    mappings = [
+        VenueAssetMapping(
+            canonical_id="usd-coin",
+            venue_type="DEX",
+            venue_name="onchain",
+            venue_symbol="USDC",
+            base_symbol="USDC",
+            chain_id="eip155:999",
+            contract_address=usdc_hyperevm,
+            decimals=6,
+        ),
+        VenueAssetMapping(
+            canonical_id="usd-coin",
+            venue_type="DEX",
+            venue_name="onchain",
+            venue_symbol="USDC",
+            base_symbol="USDC",
+            chain_id="eip155:42161",
+            contract_address=usdc_arb,
+            decimals=6,
+        ),
+        VenueAssetMapping(
+            canonical_id="hype-tok",
+            venue_type="DEX",
+            venue_name="onchain",
+            venue_symbol="HYPE",
+            base_symbol="HYPE",
+            chain_id="eip155:999",
+            contract_address=hype_addr,
+            decimals=18,
+        ),
+        VenueAssetMapping(
+            canonical_id="hype-tok",
+            venue_type="CEX",
+            venue_name="hyperliquid",
+            venue_symbol="HYPE",
+            base_symbol="HYPE",
+            chain_id="eip155:999",
+            contract_address=hype_addr,
+            decimals=18,
+        ),
+        VenueAssetMapping(
+            canonical_id="arb-tok",
+            venue_type="DEX",
+            venue_name="onchain",
+            venue_symbol="ARB",
+            base_symbol="ARB",
+            chain_id="eip155:42161",
+            contract_address=arb_tok,
+            decimals=18,
+        ),
+        VenueAssetMapping(
+            canonical_id="arb-tok",
+            venue_type="CEX",
+            venue_name="hyperliquid",
+            venue_symbol="ARB",
+            base_symbol="ARB",
+            chain_id="eip155:42161",
+            contract_address=arb_tok,
+            decimals=18,
+        ),
+    ]
+    quotes = [
+        CoarseQuote(
+            ts=NOW,
+            canonical_id="hype-tok",
+            symbol="HYPE",
+            venue_type="CEX",
+            venue_name="hyperliquid",
+            venue_key="hyperliquid",
+            pool_or_pair="HYPE/USDC",
+            price_usd=10.0,
+            bid_usd=10.0,
+            ask_usd=10.0,
+            volume_24h_usd=500_000.0,
+        ),
+        CoarseQuote(
+            ts=NOW,
+            canonical_id="hype-tok",
+            symbol="HYPE",
+            venue_type="DEX",
+            venue_name="hyperswap",
+            venue_key="hyperswap:eip155:999",
+            chain_id="eip155:999",
+            pool_or_pair="pool_hype",
+            price_usd=12.0,
+            bid_usd=12.0,
+            ask_usd=12.0,
+            volume_24h_usd=500_000.0,
+            liquidity_usd=200_000.0,
+        ),
+        CoarseQuote(
+            ts=NOW,
+            canonical_id="arb-tok",
+            symbol="ARB",
+            venue_type="CEX",
+            venue_name="hyperliquid",
+            venue_key="hyperliquid",
+            pool_or_pair="ARB/USDC",
+            price_usd=1.0,
+            bid_usd=1.0,
+            ask_usd=1.0,
+            volume_24h_usd=500_000.0,
+        ),
+        CoarseQuote(
+            ts=NOW,
+            canonical_id="arb-tok",
+            symbol="ARB",
+            venue_type="DEX",
+            venue_name="uniswap",
+            venue_key="uniswap:eip155:42161",
+            chain_id="eip155:42161",
+            pool_or_pair="pool_arb",
+            price_usd=1.2,
+            bid_usd=1.2,
+            ask_usd=1.2,
+            volume_24h_usd=500_000.0,
+            liquidity_usd=200_000.0,
+        ),
+    ]
+
+    paths = discover_multihop_paths(
+        quotes,
+        mappings,
+        reg,
+        cex_taker_fees={"hyperliquid": 0.0007},
+        core_hub_symbols=["USDC"],
+        min_coarse_net_spread_pct=0.05,
+        venue_transfer_timings={
+            ("hyperliquid", "eip155:999"): (5, 5),
+            ("hyperliquid", None): (90, 60),
+        },
+    )
+
+    hype_wd = [
+        leg
+        for p in paths
+        for leg in p.legs
+        if leg.kind == "ONCHAIN_WITHDRAW" and leg.venue == "hyperliquid" and leg.chain_id == "eip155:999"
+    ]
+    arb_wd = [
+        leg
+        for p in paths
+        for leg in p.legs
+        if leg.kind == "ONCHAIN_WITHDRAW" and leg.venue == "hyperliquid" and leg.chain_id == "eip155:42161"
+    ]
+    assert hype_wd and all(leg.estimated_seconds == 5 for leg in hype_wd)
+    assert arb_wd and all(leg.estimated_seconds == 90 for leg in arb_wd)
+
+
+@pytest.mark.asyncio
+async def test_pipeline_aster_unverified_tier_b_withdraw_cap_vol_preservation_and_telemetry(
+    tmp_path: Path,
+) -> None:
+    reg = ChainRegistry.from_yaml(Path("config/chain_registry.yaml"))
+    bsc_tok = "0x2222222222222222222222222222222222222222"
+    bsc_usdt = "0x55d398326f99059ff775485246999027b3197955"
+
+    settings = AppSettings(
+        cexs=[
+            CEXVenueConfig(
+                id="aster",
+                ccxt_id="aster",
+                venue_class="HYBRID_DEX",
+                requires_auth=False,
+                enabled=True,
+                taker_fee=0.001,
+                default_deposit_s=60,
+                default_withdraw_s=120,
+                hourly_withdraw_cap_usd=1000.0,
+            ),
+            CEXVenueConfig(
+                id="binance",
+                ccxt_id="binance",
+                venue_class="CEX",
+                requires_auth=True,
+                enabled=True,
+                taker_fee=0.001,
+            ),
+        ],
+        enabled_chains=["eip155:56"],
+    )
+    settings.storage.data_dir = str(tmp_path)
+    settings.thresholds.ladder_sizes_usd = [100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0]
+    settings.thresholds.min_net_profit_usd = 5.0
+
+    mappings = [
+        VenueAssetMapping(
+            canonical_id="tether",
+            venue_type="DEX",
+            venue_name="onchain",
+            venue_symbol="USDT",
+            base_symbol="USDT",
+            chain_id="eip155:56",
+            contract_address=bsc_usdt,
+            decimals=18,
+        ),
+        VenueAssetMapping(
+            canonical_id="cap-tok",
+            venue_type="DEX",
+            venue_name="onchain",
+            venue_symbol="CAP",
+            base_symbol="CAP",
+            chain_id="eip155:56",
+            contract_address=bsc_tok,
+            decimals=18,
+        ),
+        VenueAssetMapping(
+            canonical_id="cap-tok",
+            venue_type="CEX",
+            venue_name="aster",
+            venue_symbol="CAP",
+            base_symbol="CAP",
+            chain_id="eip155:56",
+            contract_address=bsc_tok,
+            decimals=18,
+            deposit_enabled=True,
+            withdraw_enabled=True,
+            wallet_status_verified=False,
+        ),
+        VenueAssetMapping(
+            canonical_id="bin-tok",
+            venue_type="CEX",
+            venue_name="binance",
+            venue_symbol="BIN",
+            base_symbol="BIN",
+            chain_id="eip155:56",
+            contract_address="0x3333333333333333333333333333333333333333",
+            decimals=18,
+            wallet_status_verified=True,
+        ),
+    ]
+
+    class _AsterStub:
+        async def fetch_currencies(self) -> dict[str, Any]:
+            return {}
+
+        async def load_markets(self) -> dict[str, Any]:
+            return {}
+
+        async def fetch_tickers(self, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            return {
+                "CAP/USDT": {
+                    "last": 1.00,
+                    "bid": 1.00,
+                    "ask": 1.00,
+                    "quoteVolume": 1_000_000.0,
+                }
+            }
+
+        async def fetch_order_book(self, symbol: str, limit: int = 50) -> dict[str, Any]:
+            return {
+                "bids": [[1.00, 100_000.0]],
+                "asks": [[1.00, 100_000.0]],
+            }
+
+        async def fetch_trades(self, symbol: str) -> list[dict[str, Any]]:
+            raise ccxt.ArgumentsRequired("private")
+
+        async def fetch_ohlcv(self, symbol: str, timeframe: str = "15m", limit: int = 2) -> list[list[Any]]:
+            raise ccxt.NotSupported("no ohlcv")
+
+        async def close(self) -> None:
+            return None
+
+    class _BinanceStub:
+        async def fetch_currencies(self) -> dict[str, Any]:
+            return {}
+
+        async def load_markets(self) -> dict[str, Any]:
+            return {}
+
+        async def fetch_tickers(self) -> dict[str, Any]:
+            return {}
+
+        async def fetch_order_book(self, symbol: str, limit: int = 50) -> dict[str, Any]:
+            return {"bids": [], "asks": []}
+
+        async def fetch_trades(self, symbol: str) -> list[dict[str, Any]]:
+            return []
+
+        async def close(self) -> None:
+            return None
+
+    def _dex_handler(request: httpx.Request) -> httpx.Response:
+        if "dexscreener.com" in str(request.url):
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "chainId": "bsc",
+                        "dexId": "pancakeswap",
+                        "pairAddress": "0xpool_cap",
+                        "baseToken": {"address": bsc_tok, "symbol": "CAP"},
+                        "quoteToken": {"address": bsc_usdt, "symbol": "USDT"},
+                        "priceUsd": "1.20",
+                        "liquidity": {"usd": 500_000.0},
+                        "volume": {"h24": 500_000.0, "h1": 20_000.0},
+                    }
+                ],
+            )
+        return httpx.Response(200, json={})
+
+    class _StubDexQuote(DexQuoteCollector):
+        async def fetch_pair_ladder(
+            self,
+            chain_info: Any,
+            *,
+            from_token: str,
+            from_decimals: int,
+            to_token: str,
+            to_decimals: int,
+            anchor_inputs: list[float],
+            side: str,
+        ) -> DexQuoteLadder:
+            tiers = [
+                DexQuoteTier(
+                    amount_in=float(amt),
+                    amount_out=float(amt) * 1.20,
+                    price_impact_pct=0.001,
+                    gas_cost_usd=0.2,
+                )
+                for amt in anchor_inputs
+            ]
+            return DexQuoteLadder(
+                chain_id=chain_info.chain_id,
+                token_address=from_token,
+                side=side,  # type: ignore[arg-type]
+                tiers=tiers,
+            )
+
+    transport = httpx.MockTransport(_dex_handler)
+    dex_client = httpx.AsyncClient(transport=transport)
+    goplus_client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json={"result": {}})))
+    lifi_client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json={})))
+
+    sink = BufferedParquetSink(tmp_path)
+    repo = DuckDBRepository(tmp_path, sink=sink)
+    aster_col = CEXCollector(
+        settings.cexs[0], exchange_client=_AsterStub(), chain_registry=reg, retry_wait_min_s=0.0, retry_wait_max_s=0.0
+    )
+    binance_col = CEXCollector(
+        settings.cexs[1], exchange_client=_BinanceStub(), chain_registry=reg, retry_wait_min_s=0.0, retry_wait_max_s=0.0
+    )
+
+    async def _mappings() -> list[VenueAssetMapping]:
+        return mappings
+
+    pipeline = MonitorPipeline(
+        settings=settings,
+        chain_registry=reg,
+        cex_collectors=[aster_col, binance_col],
+        dex_screener=DexScreenerCollector(client=dex_client),
+        dex_quote=_StubDexQuote(client=dex_client),
+        bridge_collector=LifiBridgeCollector(client=lifi_client),
+        goplus_collector=GoPlusSecurityCollector(client=goplus_client),
+        sink=sink,
+        repo=repo,
+        fsm=AnomalyFSM(settings.fsm),
+        ai_analyst=AIAnalyst(settings.llm.model_copy(update={"enabled": False})),
+        webhook_notifier=WebhookNotifier(WebhookConfig()),
+        mapping_fetcher=_mappings,
+        clock=lambda: NOW,
+    )
+
+    await pipeline.run_cycle(now_ts=NOW)
+    summary = await pipeline.run_cycle(now_ts=NOW + timedelta(minutes=1))
+    await pipeline.close()
+
+    assert summary.handoff_snapshot_path is not None
+    snapshot_path = Path(summary.handoff_snapshot_path)
+    assert snapshot_path.exists()
+    snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    pkts = snapshot["all_candidates"]
+    assert len(pkts) >= 1
+    pkt = pkts[0]
+
+    assert pkt["handoff_tier"] == "TIER_B_AI_AUDIT_FIRST"
+    assert "UNVERIFIED_WALLET_STATUS" in pkt["risk_profile"]["execution_risk_flags"]
+    assert pkt["optimal_capital_usd"] <= 1000.0
+    assert pkt["max_viable_capital_usd"] <= 1000.0
+    assert "VENUE_HOURLY_WITHDRAW_CAP" in pkt["risk_profile"]["execution_risk_flags"]
+    assert "LOW_SELL_TURNOVER" not in pkt["risk_profile"]["execution_risk_flags"]
+    assert aster_col.last_vol15m_verified["CAP/USDT"] is False
+
+    wd_legs = [leg for leg in pkt["legs"] if leg["kind"] == "ONCHAIN_WITHDRAW"]
+    assert wd_legs and "hourly_withdraw_cap_usd=1000" in wd_legs[0]["guard_note"]
+
+    telemetry_rows = repo.query_cycle_telemetry(hours=24.0).to_dicts()
+    assert len(telemetry_rows) >= 1
+    wallet_json = json.loads(telemetry_rows[-1]["wallet_verified_json"])
+    assert wallet_json["aster"]["venue_class"] == "HYBRID_DEX"
+    assert wallet_json["binance"]["venue_class"] == "CEX"

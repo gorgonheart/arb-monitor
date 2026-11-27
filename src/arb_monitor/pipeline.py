@@ -47,6 +47,7 @@ from arb_monitor.mapping import (
     RawCoinGeckoCoin,
     RawCoinGeckoExchangeTicker,
     RawLifiToken,
+    enrich_hybrid_dex_networks,
     fetch_coingecko_coins_list,
     fetch_coingecko_exchange_tickers,
     fetch_lifi_tokens,
@@ -446,7 +447,10 @@ class MonitorPipeline:
                     self._logger.warning("stage0_coingecko_coins_failed", error=str(exc))
 
                 for idx, collector in enumerate(self.cex_collectors):
-                    if not collector.cfg.coingecko_exchange_id:
+                    if (
+                        not collector.cfg.coingecko_exchange_id
+                        or collector.cfg.venue_class == "HYBRID_DEX"
+                    ):
                         continue
                     venue_id = collector.cfg.id
                     if idx > 0:
@@ -489,6 +493,8 @@ class MonitorPipeline:
                     )
                 except Exception as exc:
                     self._logger.warning("stage0_lifi_tokens_failed", error=str(exc))
+
+            hybrid_raw_payloads: list[tuple[str, str, dict[str, Any] | None, dict[str, Any] | None]] = []
 
             async def _fetch_cex_task(collector: CEXCollector) -> None:
                 venue_id = collector.cfg.id
@@ -537,11 +543,34 @@ class MonitorPipeline:
                             else len(_DEFAULT_QUOTE_PRIORITY)
                         )
 
+                if collector.cfg.venue_class == "HYBRID_DEX":
+                    hybrid_raw_payloads.append(
+                        (
+                            venue_id,
+                            collector.cfg.ccxt_id,
+                            cur_res if isinstance(cur_res, dict) else None,
+                            mkts_res if isinstance(mkts_res, dict) else None,
+                        )
+                    )
+
             await asyncio.gather(
                 _fetch_cg_task(),
                 _fetch_lifi_task(),
                 *(_fetch_cex_task(c) for c in self.cex_collectors),
             )
+
+            for venue_id, ccxt_id, cur_payload, mkts_payload in hybrid_raw_payloads:
+                cex_networks.extend(
+                    enrich_hybrid_dex_networks(
+                        venue_id,
+                        ccxt_id,
+                        cur_payload,
+                        mkts_payload,
+                        self.chain_registry,
+                        cg_coins=cg_coins,
+                        lifi_tokens=lifi_tokens,
+                    )
+                )
 
         builder = AssetMappingBuilder(
             chain_registry=self.chain_registry,
@@ -1948,7 +1977,14 @@ class MonitorPipeline:
                         cache.cex_books_usd[key] = usd_book
                     if raw_book is not None:
                         cache.cex_books_raw[key] = raw_book
-                    cache.cex_vol_15m[key] = vol_15m
+                    collector = self._cex_by_id.get(key[0])
+                    vol_verified = (
+                        collector.last_vol15m_verified.get(key[1], True)
+                        if collector is not None
+                        else True
+                    )
+                    if vol_verified:
+                        cache.cex_vol_15m[key] = vol_15m
                 elif kind == "dex":
                     cache.dex_ladders[key] = res
                 elif kind == "goplus":
@@ -2134,6 +2170,15 @@ class MonitorPipeline:
             max_dynamic_hubs=thresholds.max_dynamic_hubs,
         )
 
+        venue_transfer_timings: dict[tuple[str, str | None], tuple[int, int]] = {}
+        for cex_cfg in self.settings.cexs:
+            if cex_cfg.default_withdraw_s is not None or cex_cfg.default_deposit_s is not None:
+                wd_s = cex_cfg.default_withdraw_s if cex_cfg.default_withdraw_s is not None else 60
+                dp_s = cex_cfg.default_deposit_s if cex_cfg.default_deposit_s is not None else 90
+                venue_transfer_timings[(cex_cfg.id, None)] = (wd_s, dp_s)
+            if cex_cfg.ccxt_id == "hyperliquid" or cex_cfg.id == "hyperliquid":
+                venue_transfer_timings[(cex_cfg.id, "eip155:999")] = (5, 5)
+
         candidate_paths = discover_multihop_paths(
             coarse_quotes,
             self.mappings,
@@ -2151,6 +2196,7 @@ class MonitorPipeline:
             min_volume_24h_usd=thresholds.min_volume_24h_usd,
             max_total_path_duration_s=thresholds.max_total_path_duration_s,
             max_paths=thresholds.max_stage2_candidates_per_cycle,
+            venue_transfer_timings=venue_transfer_timings,
         )
 
         raw_candidates = scan_coarse_candidates(
@@ -2177,16 +2223,49 @@ class MonitorPipeline:
 
         evaluated_items: list[dict[str, Any]] = []
         seen_stage2_keys: set[RouteKey] = set()
+        venue_withdraw_caps = {
+            c.id: c.hourly_withdraw_cap_usd
+            for c in self.settings.cexs
+            if c.hourly_withdraw_cap_usd is not None and c.hourly_withdraw_cap_usd > 0.0
+        }
 
         for path in candidate_paths:
-            multi_sims = simulate_multihop_ladder(
+            withdraw_caps_on_path = [
+                venue_withdraw_caps[leg.venue]
+                for leg in path.legs
+                if leg.kind == "ONCHAIN_WITHDRAW" and leg.venue in venue_withdraw_caps
+            ]
+            path_withdraw_cap = min(withdraw_caps_on_path) if withdraw_caps_on_path else None
+            raw_ladder = sorted({float(u) for u in thresholds.ladder_sizes_usd if float(u) > 0.0})
+            eval_ladder = (
+                sorted(set(raw_ladder) | {path_withdraw_cap})
+                if path_withdraw_cap is not None
+                else raw_ladder
+            )
+            all_sims = simulate_multihop_ladder(
                 path,
                 resolved_edges,
-                ladder_usd=thresholds.ladder_sizes_usd,
+                ladder_usd=eval_ladder,
                 max_single_bridge_seconds=thresholds.max_single_bridge_seconds,
                 max_total_path_duration_s=thresholds.max_total_path_duration_s,
                 leg_slippage_guard_bps=thresholds.leg_slippage_guard_bps,
             )
+            cap_restricted = False
+            if path_withdraw_cap is not None:
+                unconstrained_cap = compute_capacity_profile(
+                    [m.simulation for m in all_sims],
+                    min_marginal_spread_pct=thresholds.marginal_capacity_spread_pct,
+                )
+                multi_sims = [
+                    m for m in all_sims if m.simulation.capital_usd <= path_withdraw_cap + 1e-9
+                ]
+                cap_restricted = (
+                    unconstrained_cap.optimal_size_usd > path_withdraw_cap + 1e-9
+                    or unconstrained_cap.max_viable_capital_usd > path_withdraw_cap + 1e-9
+                )
+            else:
+                multi_sims = all_sims
+
             capacity = compute_capacity_profile(
                 [m.simulation for m in multi_sims],
                 min_marginal_spread_pct=thresholds.marginal_capacity_spread_pct,
@@ -2223,6 +2302,21 @@ class MonitorPipeline:
                 if capacity.optimal_size_usd > 0.0
                 else None
             )
+
+            if path_withdraw_cap is not None:
+                for sim_obj in (optimal_sim, trial_sim):
+                    if sim_obj is None:
+                        continue
+                    for leg_res in sim_obj.leg_results:
+                        if leg_res.kind == "ONCHAIN_WITHDRAW" and leg_res.venue in venue_withdraw_caps:
+                            leg_cap = venue_withdraw_caps[leg_res.venue]
+                            cap_note = f"hourly_withdraw_cap_usd={leg_cap:.0f}"
+                            if cap_note not in leg_res.guard_note:
+                                leg_res.guard_note = (
+                                    cap_note
+                                    if leg_res.guard_note in ("", "ok")
+                                    else f"{leg_res.guard_note}; {cap_note}"
+                                )
 
             sim_500 = next(
                 (
@@ -2367,6 +2461,15 @@ class MonitorPipeline:
                 thresholds=thresholds,
                 latency_rejected_reason=latency_reason if capacity.optimal_size_usd <= 0.0 else None,
             )
+            if cap_restricted and "VENUE_HOURLY_WITHDRAW_CAP" not in risk_profile.execution_risk_flags:
+                risk_profile = risk_profile.model_copy(
+                    update={
+                        "execution_risk_flags": [
+                            *risk_profile.execution_risk_flags,
+                            "VENUE_HOURLY_WITHDRAW_CAP",
+                        ]
+                    }
+                )
 
             evaluated_items.append(
                 {
@@ -2579,12 +2682,15 @@ class MonitorPipeline:
         cycle_duration_s = round(time.monotonic() - cycle_t0, 4)
         edge_hit_rate = round(edge_cache.hit_rate, 4)
 
-        wallet_stats: dict[str, dict[str, float | int]] = {}
+        wallet_stats: dict[str, dict[str, Any]] = {}
         for m in self.mappings:
             if m.venue_type != "CEX":
                 continue
+            venue_cfg = self._cex_cfg_by_id.get(m.venue_name)
+            venue_class = venue_cfg.venue_class if venue_cfg is not None else "CEX"
             entry = wallet_stats.setdefault(
-                m.venue_name, {"verified": 0, "total": 0, "ratio": 0.0}
+                m.venue_name,
+                {"verified": 0, "total": 0, "ratio": 0.0, "venue_class": venue_class},
             )
             entry["total"] = int(entry["total"]) + 1
             if m.wallet_status_verified:

@@ -220,6 +220,7 @@ def discover_multihop_paths(
     min_volume_24h_usd: float = 10000.0,
     max_total_path_duration_s: int = 900,
     max_paths: int = 25,
+    venue_transfer_timings: dict[tuple[str, str | None], tuple[int, int]] | None = None,
 ) -> list[CandidatePath]:
     """Discover bounded USD-anchored multi-hop arbitrage cycles across CEX, DEX, and bridges."""
     clean_quotes = _dedup_quotes(
@@ -580,8 +581,17 @@ def discover_multihop_paths(
             continue
 
         chain_info = chain_registry.get_chain(m.chain_id)
-        wd_s = chain_info.estimated_withdraw_s if chain_info else 60
-        dp_s = chain_info.estimated_deposit_s if chain_info else 90
+        timing = (
+            venue_transfer_timings.get((m.venue_name, m.chain_id))
+            or venue_transfer_timings.get((m.venue_name, None))
+            if venue_transfer_timings
+            else None
+        )
+        if timing is not None:
+            wd_s, dp_s = timing
+        else:
+            wd_s = chain_info.estimated_withdraw_s if chain_info else 60
+            dp_s = chain_info.estimated_deposit_s if chain_info else 90
         dep_q, wd_q = cex_wallet_flags.get((m.venue_name, m.canonical_id), (None, None))
 
         cex_node = (f"cex:{m.venue_name}", m.canonical_id)
@@ -740,7 +750,8 @@ def discover_multihop_paths(
                 ):
                     continue
                 if prev.kind == "ONCHAIN_DEPOSIT" and edge.kind == "ONCHAIN_WITHDRAW":
-                    continue
+                    if prev.chain_id == edge.chain_id:
+                        continue
 
             if edge.dst == _ANCHOR_NODE:
                 if new_hop_count < 2 or not edges_so_far:
