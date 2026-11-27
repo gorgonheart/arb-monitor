@@ -49,7 +49,7 @@ class ShadowRunReport(BaseModel):
     avg_edge_cache_hit_rate: float
     total_noise_pools_filtered: int
     total_collector_errors: int
-    wallet_verified_by_venue: dict[str, dict[str, float | int]] = Field(default_factory=dict)
+    wallet_verified_by_venue: dict[str, dict[str, float | int | str]] = Field(default_factory=dict)
     tier_counts: dict[str, int] = Field(default_factory=dict)
     top_hard_reject_reasons: dict[str, int] = Field(default_factory=dict)
     top_dislocation_flags: dict[str, int] = Field(default_factory=dict)
@@ -97,15 +97,45 @@ def _compute_quantiles(values: list[float]) -> dict[str, float]:
 def _compute_wallet_coverage(
     base_dir: Path,
     telemetry_rows: list[dict[str, Any]],
-) -> dict[str, dict[str, float | int]]:
+) -> dict[str, dict[str, float | int | str]]:
+    telemetry_stats: dict[str, dict[str, float | int | str]] = {}
+    telemetry_classes: dict[str, str] = {}
+    if telemetry_rows:
+        latest = max(telemetry_rows, key=lambda r: _ensure_utc(r["ts"]))
+        raw_json = latest.get("wallet_verified_json") or "{}"
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict):
+                for k, v in parsed.items():
+                    if not isinstance(v, dict):
+                        continue
+                    venue_class = str(v.get("venue_class") or "CEX")
+                    telemetry_classes[str(k)] = venue_class
+                    telemetry_stats[str(k)] = {
+                        "verified": int(v.get("verified", 0)),
+                        "total": int(v.get("total", 0)),
+                        "ratio": round(float(v.get("ratio", 0.0)), 4),
+                        "venue_class": venue_class,
+                    }
+        except Exception:
+            pass
+
     mapping_path = base_dir / "mapping" / "asset_mapping.parquet"
     if mapping_path.exists():
         mappings = load_mapping_parquet(mapping_path)
-        stats: dict[str, dict[str, float | int]] = {}
+        stats: dict[str, dict[str, float | int | str]] = {}
         for m in mappings:
             if m.venue_type != "CEX":
                 continue
-            entry = stats.setdefault(m.venue_name, {"verified": 0, "total": 0, "ratio": 0.0})
+            entry = stats.setdefault(
+                m.venue_name,
+                {
+                    "verified": 0,
+                    "total": 0,
+                    "ratio": 0.0,
+                    "venue_class": telemetry_classes.get(m.venue_name, "CEX"),
+                },
+            )
             entry["total"] = int(entry["total"]) + 1
             if m.wallet_status_verified:
                 entry["verified"] = int(entry["verified"]) + 1
@@ -115,25 +145,7 @@ def _compute_wallet_coverage(
         if stats:
             return stats
 
-    if telemetry_rows:
-        latest = max(telemetry_rows, key=lambda r: _ensure_utc(r["ts"]))
-        raw_json = latest.get("wallet_verified_json") or "{}"
-        try:
-            parsed = json.loads(raw_json)
-            if isinstance(parsed, dict):
-                return {
-                    str(k): {
-                        "verified": int(v.get("verified", 0)),
-                        "total": int(v.get("total", 0)),
-                        "ratio": round(float(v.get("ratio", 0.0)), 4),
-                    }
-                    for k, v in parsed.items()
-                    if isinstance(v, dict)
-                }
-        except Exception:
-            pass
-
-    return {}
+    return telemetry_stats
 
 
 def generate_shadow_run_report(data_dir: Path, *, hours: float = 72.0) -> ShadowRunReport:
@@ -268,7 +280,8 @@ def generate_shadow_run_report(data_dir: Path, *, hours: float = 72.0) -> Shadow
     verified_cexs = sum(
         1
         for stats in wallet_verified_by_venue.values()
-        if float(stats.get("ratio", 0.0)) >= MIN_CEX_VERIFIED_RATIO
+        if str(stats.get("venue_class", "CEX")) == "CEX"
+        and float(stats.get("ratio", 0.0)) >= MIN_CEX_VERIFIED_RATIO
     )
     wallet_coverage_ok = verified_cexs >= MIN_VERIFIED_CEXS
     zero_fatal_errors_ok = total_cycles > 0 and total_collector_errors == 0
@@ -401,13 +414,14 @@ def render_shadow_report_markdown(report: ShadowRunReport) -> str:
     if report.wallet_verified_by_venue:
         lines.extend(
             [
-                "| CEX Venue | Verified | Total | Coverage |",
-                "| :--- | ---: | ---: | ---: |",
+                "| Venue | Class | Verified | Total | Coverage |",
+                "| :--- | :--- | ---: | ---: | ---: |",
             ]
         )
         for venue, stats in sorted(report.wallet_verified_by_venue.items()):
+            venue_class = str(stats.get("venue_class", "CEX"))
             lines.append(
-                f"| {venue} | {int(stats.get('verified', 0))} | "
+                f"| {venue} | {venue_class} | {int(stats.get('verified', 0))} | "
                 f"{int(stats.get('total', 0))} | {float(stats.get('ratio', 0.0)) * 100:.2f}% |"
             )
     else:

@@ -7,6 +7,7 @@ import asyncio
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, Field
 from rich.console import Console
@@ -15,13 +16,16 @@ from rich.table import Table
 from arb_monitor.collectors.cex_ccxt import CEXCollector
 from arb_monitor.config import AppSettings
 from arb_monitor.mapping.chain_normalizer import ChainRegistry
+from arb_monitor.mapping.hybrid_dex_networks import enrich_hybrid_dex_networks
 from arb_monitor.mapping.sources import parse_ccxt_currencies
 
 
 class VenuePreflightStatus(BaseModel):
-    """Sanitized per-CEX preflight readiness and optional live currency check."""
+    """Sanitized per-CEX or Hybrid DEX preflight readiness and optional live currency check."""
 
     venue_id: str
+    venue_class: Literal["CEX", "HYBRID_DEX"] = "CEX"
+    requires_auth: bool = True
     enabled: bool
     has_api_key: bool
     has_api_secret: bool
@@ -79,7 +83,7 @@ async def run_preflight(
         eff_proxy = cex.proxy if cex.proxy is not None else (settings.proxies.get(cex.id) or default_proxy)
         proxy_configured = bool(eff_proxy and eff_proxy.strip())
 
-        if cex.enabled and (not has_key or not has_secret):
+        if cex.enabled and cex.requires_auth and (not has_key or not has_secret):
             warnings.append(
                 f"CEX '{cex.id}' is enabled without read-only API key/secret; "
                 "wallet verification coverage may rely on public fallbacks."
@@ -95,16 +99,41 @@ async def run_preflight(
             )
             try:
                 cur_res = await collector.fetch_currencies_guarded()
-                if cur_res is None:
-                    live_verified = 0
+                mkts_res = await collector.load_markets_guarded()
+                parsed_count = 0
+                if isinstance(cur_res, dict) and chain_registry is not None:
+                    parsed_count += len(parse_ccxt_currencies(cex.id, cur_res, chain_registry))
+                elif isinstance(cur_res, dict):
+                    parsed_count += len(cur_res)
+
+                if cex.venue_class == "HYBRID_DEX" and chain_registry is not None:
+                    enriched = enrich_hybrid_dex_networks(
+                        cex.id,
+                        cex.ccxt_id,
+                        cur_res if isinstance(cur_res, dict) else None,
+                        mkts_res if isinstance(mkts_res, dict) else None,
+                        chain_registry,
+                    )
+                    parsed_count += len(enriched)
+
+                if parsed_count == 0 and isinstance(cur_res, dict):
+                    parsed_count = len(cur_res)
+
+                if parsed_count == 0 and not cex.requires_auth and isinstance(mkts_res, dict):
+                    parsed_count = sum(
+                        1
+                        for sym, market in mkts_res.items()
+                        if isinstance(market, dict)
+                        and market.get("spot") is not False
+                        and ":" not in str(sym)
+                        and market.get("active") is not False
+                    )
+
+                live_verified = parsed_count
+                if live_verified == 0:
                     warnings.append(
                         f"CEX '{cex.id}' fetch_currencies returned empty/unsupported response."
                     )
-                elif chain_registry is not None:
-                    parsed = parse_ccxt_currencies(cex.id, cur_res, chain_registry)
-                    live_verified = len(parsed) if parsed else len(cur_res)
-                else:
-                    live_verified = len(cur_res)
             except Exception as exc:
                 err_msg = type(exc).__name__
                 warnings.append(f"CEX '{cex.id}' live preflight failed ({err_msg}).")
@@ -114,6 +143,8 @@ async def run_preflight(
         venues.append(
             VenuePreflightStatus(
                 venue_id=cex.id,
+                venue_class=cex.venue_class,
+                requires_auth=cex.requires_auth,
                 enabled=cex.enabled,
                 has_api_key=has_key,
                 has_api_secret=has_secret,
@@ -161,7 +192,7 @@ def _strict_passed(report: PreflightReport, *, offline: bool) -> bool:
             continue
         if v.error is not None:
             return False
-        if not v.has_api_key or not v.has_api_secret:
+        if v.requires_auth and (not v.has_api_key or not v.has_api_secret):
             return False
         if not offline and (v.live_currencies_verified or 0) <= 0:
             return False
@@ -172,6 +203,7 @@ def _render_rich(report: PreflightReport) -> None:
     console = Console()
     table = Table(title=f"arb-monitor Read-Only Preflight ({report.config_path})")
     table.add_column("Venue")
+    table.add_column("Class", justify="center")
     table.add_column("Enabled", justify="center")
     table.add_column("API Key", justify="center")
     table.add_column("Secret", justify="center")
@@ -183,10 +215,11 @@ def _render_rich(report: PreflightReport) -> None:
     for v in report.venues:
         table.add_row(
             v.venue_id,
+            v.venue_class,
             "yes" if v.enabled else "no",
-            "set" if v.has_api_key else "-",
-            "set" if v.has_api_secret else "-",
-            "set" if v.has_password else "-",
+            "set" if v.has_api_key else ("n/a" if not v.requires_auth else "-"),
+            "set" if v.has_api_secret else ("n/a" if not v.requires_auth else "-"),
+            "set" if v.has_password else ("n/a" if not v.requires_auth else "-"),
             "yes" if v.proxy_configured else "no",
             str(v.live_currencies_verified) if v.live_currencies_verified is not None else "-",
             v.error or "ok",
