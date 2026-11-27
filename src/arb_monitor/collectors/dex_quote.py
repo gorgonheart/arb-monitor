@@ -223,6 +223,30 @@ class DexQuoteCollector(AbstractBaseCollector):
             quote_includes_dex_fee=True,
         )
 
+    async def fetch_pair_ladder(
+        self,
+        chain_info: ChainInfo,
+        *,
+        from_token: str,
+        from_decimals: int,
+        to_token: str,
+        to_decimals: int,
+        anchor_inputs: Sequence[float],
+        side: Literal["BUY", "SELL"] = "BUY",
+    ) -> DexQuoteLadder | None:
+        """Fetch DEX aggregator quote ladder for any arbitrary from_token -> to_token pair."""
+        token_address = to_token if side == "BUY" else from_token
+        return await self._fetch_ladder(
+            chain_info=chain_info,
+            token_address=token_address,
+            side=side,
+            from_token=from_token,
+            to_token=to_token,
+            from_decimals=from_decimals,
+            to_decimals=to_decimals,
+            anchor_inputs=anchor_inputs,
+        )
+
     async def fetch_buy_ladder(
         self,
         chain_info: ChainInfo,
@@ -231,15 +255,14 @@ class DexQuoteCollector(AbstractBaseCollector):
         anchor_sizes_usd: Sequence[float] = (100.0, 500.0, 5000.0),
     ) -> DexQuoteLadder | None:
         """Fetch DEX aggregator buy ladder (USD quote token -> target token)."""
-        return await self._fetch_ladder(
-            chain_info=chain_info,
-            token_address=token_address,
-            side="BUY",
+        return await self.fetch_pair_ladder(
+            chain_info,
             from_token=chain_info.quote_token.address,
-            to_token=token_address,
             from_decimals=chain_info.quote_token.decimals,
+            to_token=token_address,
             to_decimals=token_decimals,
             anchor_inputs=anchor_sizes_usd,
+            side="BUY",
         )
 
     async def fetch_sell_ladder(
@@ -250,13 +273,12 @@ class DexQuoteCollector(AbstractBaseCollector):
         anchor_token_amounts: Sequence[float],
     ) -> DexQuoteLadder | None:
         """Fetch DEX aggregator sell ladder (target token -> USD quote token)."""
-        return await self._fetch_ladder(
-            chain_info=chain_info,
-            token_address=token_address,
-            side="SELL",
+        return await self.fetch_pair_ladder(
+            chain_info,
             from_token=token_address,
-            to_token=chain_info.quote_token.address,
             from_decimals=token_decimals,
+            to_token=chain_info.quote_token.address,
             to_decimals=chain_info.quote_token.decimals,
             anchor_inputs=anchor_token_amounts,
+            side="SELL",
         )
