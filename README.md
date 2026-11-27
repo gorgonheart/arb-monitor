@@ -1,22 +1,22 @@
 # arb-monitor
 
-Read-only cross-venue Web3 arbitrage monitor, net execution simulator, and Stage 3 AI anomaly auditor.
+Read-only cross-venue multi-hop Web3 arbitrage intelligence, latency-gated flow simulator, actionability scorer, and standardized `ExecutionCandidatePacket` handoff console (Phase 2).
 
-## Architecture (4-Stage Pipeline)
+## Architecture (Phase 2 Multi-Hop Pipeline)
 
-1. **Stage 0 — Anti-Scam Asset & Chain Normalization (`src/arb_monitor/mapping/`)**
-   - Normalizes vendor network aliases to CAIP-2 chain IDs (`config/chain_registry.yaml`).
-   - Joins CEX wallet networks, CoinGecko platforms/tickers, and LI.FI tokens strictly by `(chain_id, contract_address)` — never by ticker symbol alone — and persists `data/mapping/asset_mapping.parquet`.
-2. **Stage 1 — Concurrent Coarse Scanner (`src/arb_monitor/collectors/`, `src/arb_monitor/engine/coarse_scanner.py`)**
-   - Concurrently polls enabled CEX venues via async CCXT and DEX pools via batched DexScreener `/tokens/v1` requests.
-   - Enqueues `coarse_quotes` into Hive-partitioned Parquet and pre-filters routes by minimum liquidity, 24h volume, wallet deposit/withdraw availability, and raw spread threshold.
-3. **Stage 2 — Flow-Based Net Simulation, Security & Stability (`src/arb_monitor/engine/`, `src/arb_monitor/storage/`)**
-   - Fetches live L2 CEX orderbooks + 15m trade turnover, DEX aggregator multi-tier ladders (Jupiter / 0x / 1inch / LI.FI), cross-chain bridge ladders (LI.FI), and GoPlus token security reports.
-   - Runs ladder capital simulation (`$100` to `$5,000`), capacity profiling, and DuckDB rolling-window stability metrics (60m consecutive duration, 10m OLS decay slope, 15m bilateral turnover).
-   - Audits **every** Stage 2 evaluation to Hive-partitioned `verified_anomalies` (`TRAP`, `SKIPPED`, `OPPORTUNITY`, `UNCERTAIN`).
-4. **Stage 3 — Anomaly FSM, AI Due Diligence & Alerts (`src/arb_monitor/state/`, `src/arb_monitor/ai/`, `src/arb_monitor/notifier/`)**
-   - Enforces per-route lifecycle cooldowns (`AnomalyFSM`) with spread-jump override.
-   - Invokes structured LLM risk auditing (`AIAnalyst`) with optional Tavily web search and dispatches Markdown/interactive cards to Telegram and Feishu webhooks.
+1. **Stage 0 — L1–L3 Dynamic Asset & Per-Chain Wallet Alignment (`src/arb_monitor/mapping/`)**
+   - Normalizes vendor network aliases to CAIP-2 chain IDs (`config/chain_registry.yaml`), with expanded Core Hubs (`USDT`, `USDC`, `FDUSD`, `DAI`, `ETH`, `WETH`, `WBTC`, `cbBTC`, `SOL`, `WSOL`, `BNB`, `WBNB`, `ARB`, `CAKE`, `AERO`, `JitoSOL`) and per-chain settlement latency & public-mempool metadata.
+   - Joins CEX wallet networks, CoinGecko platforms/tickers (`max_pages=10`), and LI.FI tokens strictly by `(chain_id, contract_address)`, backfills contract-less CEX network fees/flags onto verified contracts, and runs 5-minute incremental wallet-status overlays + new-listing diffs.
+   - Quarantines corporate-action / stock-split anomalies (`CORP_ACTION_SPLIT_SUSPECT`) and flags static MEV exposure (`engine/sanity_guard.py`).
+2. **Stage 1 — Hub-Constrained Multi-Hop Path Graph (`src/arb_monitor/engine/path_graph.py`)**
+   - Concurrently polls enabled CEX venues via async CCXT and DEX pools via two-tier adaptive whitelisting on DexScreener.
+   - Builds a USD-anchored directed execution graph across Core Hubs + dynamically promoted high-liquidity hubs (`hub_min_volume_24h_usd = $5M`, `hub_min_dex_liquidity_usd = $500k`), supporting **2–4 transform hops** (up to 6 atomic legs including `ONCHAIN_WITHDRAW`, `ONCHAIN_DEPOSIT`, and `CROSSCHAIN_BRIDGE`).
+3. **Stage 2 — Edge-Cached Flow Simulation, Hard Latency Gates & 0–100 Actionability Scoring (`src/arb_monitor/engine/multihop_sim.py`, `scoring.py`)**
+   - Shares L2 USD & raw cross-pair orderbooks, generalized DEX pair ladders, LI.FI bridge quotes, and GoPlus reports via a per-cycle `Stage2EdgeCache`.
+   - Hard-rejects slow bridges (`> 600s`) and slow total paths (`> 900s`), enforces decay-vs-latency arrival checks (`min_projected_arrival_spread_pct = 5%`), computes cycle-aware stability (`max_cycle_gap_s = 180s`), separates deterministic hard-rejects (`HONEYPOT`, `TRANSFER_PAUSABLE`, `HIGH_COMBINED_TAX`) from soft audit flags (`MINTABLE`, `BLACKLIST_ENABLED`, `OWNERSHIP_RECLAIMABLE`), and ranks candidates into `TIER_A_TRIAL_EXEC`, `TIER_B_AI_AUDIT_FIRST`, `WATCHLIST`, `QUARANTINED`, and `REJECTED`.
+4. **Stage 3 & Dual-Channel Handoff (`src/arb_monitor/storage/`, `src/arb_monitor/ui/`)**
+   - Runs `AnomalyFSM` + `AIAnalyst` on Top-K `TIER_A`/`TIER_B` candidates with full multi-hop `legs` and `risk_profile`.
+   - Atomically writes `data/handoff/latest_candidates.json` and Hive-partitioned `data/timeseries/candidate_packets/`, preserving `coarse_quotes` and `verified_anomalies`, and serves a zero-CDN read-only `FastAPI` Web Console + REST API.
 
 ## Environment Setup
 
@@ -32,22 +32,29 @@ Copy or customize [`config/settings.example.yaml`](config/settings.example.yaml)
 
 ## Running the Monitor
 
-### Offline Dry-Run (Recorded Stage 0–3 Bundle)
+### Offline Multi-Hop Dry-Run with Rich Table Output
 
-Replays the multi-minute fixture bundle in `tests/fixtures/recorded_market_bundle.json` with zero live network calls, flushes Parquet artifacts, and prints rendered alert cards:
+Replays `tests/fixtures/recorded_multihop_bundle.json` with zero live network calls, writes `handoff/latest_candidates.json` + Hive Parquet datasets, and prints a Rich ranked table:
 
 ```powershell
 $env:PYTHONPATH="E:/arbitrage/src"
-& "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.main --once --dry-run --config config/settings.example.yaml --data-dir .tmp-pytest/dryrun
+& "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.main --once --dry-run --fixture-bundle tests/fixtures/recorded_multihop_bundle.json --print-table --data-dir .tmp-pytest/phase2_dryrun
 ```
 
-### Live Read-Only Mode
+### Live Read-Only Mode & Web Console
 
-Single cycle or continuous polling (strictly read-only, no order placement or private keys):
+Run monitor + read-only FastAPI console together (`http://127.0.0.1:8787`):
 
 ```powershell
 $env:PYTHONPATH="E:/arbitrage/src"
-& "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.main --once --config config/settings.example.yaml
+& "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.main --config config/settings.example.yaml --serve --print-table
+```
+
+Or serve only the read-only Web Console over existing artifacts:
+
+```powershell
+$env:PYTHONPATH="E:/arbitrage/src"
+& "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.main --ui-only --data-dir data --host 127.0.0.1 --port 8787
 ```
 
 CLI options:
@@ -57,22 +64,19 @@ CLI options:
 - `--fixture-bundle`: custom recorded market bundle JSON path
 - `--max-cycles`: cap polling iterations before graceful flush & exit
 - `--data-dir`: override `storage.data_dir`
+- `--serve`: serve the read-only FastAPI Web Console alongside the monitor pipeline
+- `--ui-only`: serve only the read-only Web Console over `data_dir`
+- `--host` / `--port`: bind address for the Web Console (default `127.0.0.1:8787`)
+- `--print-table`: render a Rich summary table of ranked candidates each cycle
 
-## Inspecting Parquet Artifacts with DuckDB
+## Read-Only Console & Downstream REST API Endpoints
 
-```python
-import duckdb
-
-conn = duckdb.connect(":memory:")
-print(
-    conn.sql(
-        "SELECT ts, canonical_id, buy_venue, sell_venue, raw_spread_pct, "
-        "net_spread_500_pct, ai_verdict, goplus_risk_flags "
-        "FROM read_parquet('.tmp-pytest/dryrun/timeseries/verified_anomalies/**/*.parquet', hive_partitioning=true) "
-        "ORDER BY ts DESC"
-    ).df()
-)
-```
+- `GET /` — 4-tab self-contained Web Console (Top-K Ranked Board + Quarantined Drawer, Multi-Hop Step Visualizer with `$100` Trial / Optimal toggle, JSON Handoff Inspector, L1–L3 Mapping & Wallet Matrix)
+- `GET /api/v1/status` — latest cycle timestamp, duration, active hubs, and tier counts
+- `GET /api/v1/candidates/top?tiers=TIER_A_TRIAL_EXEC,TIER_B_AI_AUDIT_FIRST&min_score=0&limit=10` — ranked `ExecutionCandidatePacket` handoff list
+- `GET /api/v1/candidates/all` — full cycle candidate list (including `QUARANTINED` and `REJECTED`)
+- `GET /api/v1/anomalies/recent?limit=100` — DuckDB query over recent `verified_anomalies`
+- `GET /api/v1/mappings/summary` — L1–L3 asset mapping and per-venue/chain wallet verification stats
 
 ## Running Tests
 

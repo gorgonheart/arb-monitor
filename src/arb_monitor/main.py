@@ -9,8 +9,12 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from rich.console import Console
+from rich.table import Table
+
 from arb_monitor.config import AppSettings
-from arb_monitor.pipeline import FixturePipelineFactory, MonitorPipeline
+from arb_monitor.pipeline import CycleSummary, FixturePipelineFactory, MonitorPipeline
+from arb_monitor.ui.server import create_console_app
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -50,11 +54,75 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional override for storage.data_dir.",
     )
+    parser.add_argument(
+        "--serve",
+        action="store_true",
+        help="Serve the read-only FastAPI Web Console alongside the monitor pipeline.",
+    )
+    parser.add_argument(
+        "--ui-only",
+        action="store_true",
+        help="Serve only the read-only FastAPI Web Console over existing data_dir.",
+    )
+    parser.add_argument(
+        "--host",
+        default=None,
+        help="Console HTTP bind host (default: 127.0.0.1).",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Console HTTP bind port (default: 8787).",
+    )
+    parser.add_argument(
+        "--print-table",
+        action="store_true",
+        help="Render a Rich ranked multi-hop summary table after each cycle.",
+    )
     return parser
 
 
 def _resolve_repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
+
+
+def render_rich_summary(summary: CycleSummary) -> None:
+    """Render a Rich summary table for ranked Phase 2 candidate packets."""
+    console = Console()
+    table = Table(title=f"arb-monitor Cycle {summary.ts.isoformat()}")
+    table.add_column("Rank", justify="right")
+    table.add_column("Symbol")
+    table.add_column("Tier")
+    table.add_column("Score", justify="right")
+    table.add_column("Route")
+    table.add_column("Hops/Legs", justify="center")
+    table.add_column("Dur(s)", justify="right")
+    table.add_column("Net Spread", justify="right")
+    table.add_column("Opt Profit", justify="right")
+
+    for pkt in summary.top_packets:
+        table.add_row(
+            f"#{pkt.rank}",
+            pkt.target_symbol,
+            pkt.handoff_tier,
+            f"{pkt.actionability_score:.1f}",
+            pkt.route_type,
+            f"{pkt.hop_count}/{pkt.leg_count}",
+            str(pkt.estimated_total_duration_s),
+            f"{pkt.expected_net_spread_pct * 100:.2f}%",
+            f"${pkt.expected_net_profit_usd:.2f}",
+        )
+    console.print(table)
+
+
+async def _serve_console(data_dir: Path, host: str, port: int, repo=None) -> None:
+    import uvicorn
+
+    app = create_console_app(data_dir=data_dir, repo=repo)
+    config = uvicorn.Config(app=app, host=host, port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    await server.serve()
 
 
 async def async_main(argv: Sequence[str] | None = None) -> int:
@@ -75,6 +143,17 @@ async def async_main(argv: Sequence[str] | None = None) -> int:
     if args.data_dir is not None:
         settings.storage.data_dir = args.data_dir
 
+    data_dir = Path(settings.storage.data_dir)
+    if not data_dir.is_absolute() and not args.data_dir:
+        data_dir = repo_root / data_dir
+
+    host = args.host or settings.console.host
+    port = args.port or settings.console.port
+
+    if args.ui_only:
+        await _serve_console(data_dir=data_dir, host=host, port=port)
+        return 0
+
     if args.dry_run:
         bundle_path = (
             Path(args.fixture_bundle)
@@ -86,30 +165,44 @@ async def async_main(argv: Sequence[str] | None = None) -> int:
             bundle_path=bundle_path,
             repo_root=repo_root,
         )
-        if args.once and args.max_cycles is None:
+    else:
+        pipeline = MonitorPipeline.from_settings(settings, repo_root=repo_root)
+
+    server_task: asyncio.Task[None] | None = None
+    if args.serve or settings.console.enabled:
+        import uvicorn
+
+        app = create_console_app(data_dir=Path(pipeline.sink.base_dir), repo=pipeline.repo)
+        uvi_cfg = uvicorn.Config(app=app, host=host, port=port, log_level="warning")
+        uvi_server = uvicorn.Server(uvi_cfg)
+        server_task = asyncio.create_task(uvi_server.serve())
+    else:
+        uvi_server = None
+
+    try:
+        if args.dry_run and args.once and args.max_cycles is None:
+            bundle_path = (
+                Path(args.fixture_bundle)
+                if args.fixture_bundle
+                else (repo_root / "tests" / "fixtures" / "recorded_market_bundle.json")
+            )
             bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
             frame_count = max(1, len(bundle.get("frames", [])))
             summaries = []
-            try:
-                for _ in range(frame_count):
-                    summaries.append(await pipeline.run_cycle())
-            finally:
-                await pipeline.close()
+            for _ in range(frame_count):
+                summaries.append(await pipeline.run_cycle())
         else:
-            max_cycles = args.max_cycles if args.max_cycles is not None else 1
-            try:
-                summaries = await pipeline.run_loop(max_cycles=max_cycles)
-            finally:
-                await pipeline.close()
-    else:
-        pipeline = MonitorPipeline.from_settings(settings, repo_root=repo_root)
-        max_cycles = 1 if (args.once and args.max_cycles is None) else args.max_cycles
-        try:
+            max_cycles = 1 if (args.once and args.max_cycles is None) else args.max_cycles
             summaries = await pipeline.run_loop(max_cycles=max_cycles)
-        finally:
-            await pipeline.close()
+    finally:
+        if server_task is not None and uvi_server is not None:
+            uvi_server.should_exit = True
+            await asyncio.gather(server_task, return_exceptions=True)
+        await pipeline.close()
 
     for summary in summaries:
+        if args.print_table:
+            render_rich_summary(summary)
         for card in summary.rendered_cards:
             print(card)
             print()
