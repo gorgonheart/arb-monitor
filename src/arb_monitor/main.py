@@ -14,7 +14,10 @@ from rich.table import Table
 
 from arb_monitor.config import AppSettings
 from arb_monitor.pipeline import CycleSummary, FixturePipelineFactory, MonitorPipeline
+from arb_monitor.runtime import configure_event_loop_policy
 from arb_monitor.ui.server import create_console_app
+
+__all__ = ["async_main", "build_arg_parser", "configure_event_loop_policy", "render_rich_summary"]
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -208,14 +211,6 @@ async def async_main(argv: Sequence[str] | None = None) -> int:
             print()
 
     return 0
-
-
-def configure_event_loop_policy() -> None:
-    """Use SelectorEventLoop on Windows so aiohttp/aiodns works in CCXT."""
-    if sys.platform == "win32" and hasattr(asyncio, "WindowsSelectorEventLoopPolicy"):
-        policy = asyncio.get_event_loop_policy()
-        if not isinstance(policy, asyncio.WindowsSelectorEventLoopPolicy):
-            asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
 
 if __name__ == "__main__":

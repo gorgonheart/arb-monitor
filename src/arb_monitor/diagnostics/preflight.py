@@ -18,6 +18,7 @@ from arb_monitor.config import AppSettings
 from arb_monitor.mapping.chain_normalizer import ChainRegistry
 from arb_monitor.mapping.hybrid_dex_networks import enrich_hybrid_dex_networks
 from arb_monitor.mapping.sources import parse_ccxt_currencies
+from arb_monitor.runtime import configure_event_loop_policy, route_structlog_to_stderr
 
 
 class VenuePreflightStatus(BaseModel):
@@ -253,6 +254,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 async def async_main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.as_json:
+        route_structlog_to_stderr()
     config_path = Path(args.config)
     settings = AppSettings.from_yaml(config_path)
     report = await run_preflight(settings, config_path=config_path, offline=args.offline)
@@ -268,6 +271,7 @@ async def async_main(argv: Sequence[str] | None = None) -> int:
 
 
 def main() -> None:
+    configure_event_loop_policy()
     raise SystemExit(asyncio.run(async_main(sys.argv[1:])))
 
 
