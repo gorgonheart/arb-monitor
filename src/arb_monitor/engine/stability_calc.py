@@ -24,6 +24,8 @@ def compute_stability_metrics(
     sell_vol_15m_usd: float,
     optimal_size_usd: float,
     coarse_threshold_pct: float = 0.15,
+    observed_buckets: Sequence[datetime] | None = None,
+    max_cycle_gap_s: float = 180.0,
 ) -> StabilityMetrics:
     """Compute consecutive spread duration, 10m OLS decay slope, and sell-turnover warning."""
     normalized_series = [(_ensure_utc(ts), spread_pct) for ts, spread_pct in spread_series]
@@ -34,10 +36,29 @@ def compute_stability_metrics(
     now_bucket = _utc_minute_bucket(now_ts)
 
     consecutive_duration_min = 0
-    cursor = now_bucket
-    while cursor in bucket_map and bucket_map[cursor] >= coarse_threshold_pct:
-        consecutive_duration_min += 1
-        cursor -= timedelta(minutes=1)
+    if observed_buckets is None:
+        cursor = now_bucket
+        while cursor in bucket_map and bucket_map[cursor] >= coarse_threshold_pct:
+            consecutive_duration_min += 1
+            cursor -= timedelta(minutes=1)
+    else:
+        obs_set = {
+            _utc_minute_bucket(ts)
+            for ts in observed_buckets
+            if _utc_minute_bucket(ts) <= now_bucket
+        }
+        if now_bucket in bucket_map:
+            obs_set.add(now_bucket)
+        obs_sorted = sorted(obs_set)
+        prev_bucket = now_bucket
+        for bucket in reversed(obs_sorted):
+            if (prev_bucket - bucket).total_seconds() > max_cycle_gap_s:
+                break
+            val = bucket_map.get(bucket)
+            if val is None or val < coarse_threshold_pct:
+                break
+            consecutive_duration_min += 1
+            prev_bucket = bucket
 
     window_start = now_bucket - timedelta(minutes=10)
     window_points = [

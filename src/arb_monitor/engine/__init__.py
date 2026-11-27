@@ -16,6 +16,10 @@ from arb_monitor.engine.sanity_guard import (
     detect_price_dislocation_suspect,
     estimate_mev_exposure,
 )
+from arb_monitor.engine.scoring import (
+    build_execution_candidate_packet,
+    score_and_classify_candidate,
+)
 from arb_monitor.engine.spread_calc import (
     ExecutionContext,
     simulate_ladder,
@@ -26,6 +30,7 @@ from arb_monitor.engine.stability_calc import compute_stability_metrics
 __all__ = [
     "ExecutionContext",
     "ResolvedEdgeData",
+    "build_execution_candidate_packet",
     "compute_capacity_profile",
     "compute_stability_metrics",
     "detect_price_dislocation_suspect",
@@ -34,6 +39,7 @@ __all__ = [
     "normalize_cex_ticker_to_coarse_quote",
     "normalize_orderbook_snapshot",
     "scan_coarse_candidates",
+    "score_and_classify_candidate",
     "select_active_hub_ids",
     "simulate_ladder",
     "simulate_multihop_ladder",

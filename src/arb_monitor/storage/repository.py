@@ -73,6 +73,7 @@ class DuckDBRepository:
         now_ts: datetime,
         optimal_size_usd: float,
         coarse_threshold_pct: float = 0.15,
+        max_cycle_gap_s: float = 180.0,
     ) -> StabilityMetrics:
         """Compute rolling 60m duration, 10m decay slope, and 15m bilateral turnover."""
         now_utc = _normalize_utc(now_ts)
@@ -86,6 +87,7 @@ class DuckDBRepository:
                 sell_vol_15m_usd=0.0,
                 optimal_size_usd=optimal_size_usd,
                 coarse_threshold_pct=coarse_threshold_pct,
+                max_cycle_gap_s=max_cycle_gap_s,
             )
 
         try:
@@ -136,11 +138,23 @@ class DuckDBRepository:
                 """,
                 [canonical_id, buy_venue, sell_venue, window_15m, now_utc],
             ).fetchall()
+
+            observed_rows = conn.execute(
+                """
+                SELECT DISTINCT date_trunc('minute', ts) AS bucket_ts
+                FROM coarse_quotes
+                WHERE ts >= ?
+                  AND ts <= ?
+                ORDER BY bucket_ts ASC
+                """,
+                [window_60m, now_utc],
+            ).fetchall()
         finally:
             conn.close()
 
         vol_map = {str(venue): float(vol or 0.0) for venue, vol in vol_rows}
         spread_series = [(_normalize_utc(ts_val), float(spread)) for ts_val, spread in spread_rows]
+        observed_buckets = [_normalize_utc(row[0]) for row in observed_rows if row[0] is not None]
 
         return compute_stability_metrics(
             spread_series=spread_series,
@@ -149,6 +163,8 @@ class DuckDBRepository:
             sell_vol_15m_usd=vol_map.get(sell_venue, 0.0),
             optimal_size_usd=optimal_size_usd,
             coarse_threshold_pct=coarse_threshold_pct,
+            observed_buckets=observed_buckets,
+            max_cycle_gap_s=max_cycle_gap_s,
         )
 
     def query_recent_price_trajectory(
