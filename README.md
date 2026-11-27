@@ -28,7 +28,15 @@ C:\Users\Administrator\miniconda3\envs\alpha311\python.exe --version
 
 ## Configuration
 
-Copy or customize [`config/settings.example.yaml`](config/settings.example.yaml). Any setting can be overridden via environment variables prefixed with `ARB_MONITOR__` and nested with `__` (for example `ARB_MONITOR__LLM__API_KEY`, `ARB_MONITOR__WEBHOOK__TELEGRAM_BOT_TOKEN`).
+Copy or customize [`config/settings.example.yaml`](config/settings.example.yaml) (or git-ignored `config/settings.local.yaml`). Any setting can be overridden via environment variables prefixed with `ARB_MONITOR__` and nested with `__` (for example `ARB_MONITOR__LLM__API_KEY`, `ARB_MONITOR__WEBHOOK__TELEGRAM_BOT_TOKEN`).
+
+For per-CEX read-only metadata credentials (`fetch_currencies` wallet verification without modifying YAML), set:
+
+- `ARB_MONITOR_CEX_{VENUE}_API_KEY` (e.g. `ARB_MONITOR_CEX_BINANCE_API_KEY`)
+- `ARB_MONITOR_CEX_{VENUE}_API_SECRET`
+- `ARB_MONITOR_CEX_{VENUE}_PASSWORD` (for passphrased venues such as `OKX`)
+
+See the Phase 3 M1–M4 roadmap and Milestone 1 design in [Phase 3 Roadmap & M1 Design](docs/superpowers/specs/2026-11-27-arb-monitor-phase3-roadmap-and-m1-design.md).
 
 ## Running the Monitor
 
@@ -72,11 +80,31 @@ CLI options:
 ## Read-Only Console & Downstream REST API Endpoints
 
 - `GET /` — 4-tab self-contained Web Console (Top-K Ranked Board + Quarantined Drawer, Multi-Hop Step Visualizer with `$100` Trial / Optimal toggle, JSON Handoff Inspector, L1–L3 Mapping & Wallet Matrix)
-- `GET /api/v1/status` — latest cycle timestamp, duration, active hubs, and tier counts
+- `GET /api/v1/status` — latest cycle timestamp, duration, active hubs, tier counts, `is_discovery_cycle`, `stage1_noise_pools_filtered`, `edge_cache_hit_rate`, `collector_error_count`, and `wallet_verified_by_venue`
 - `GET /api/v1/candidates/top?tiers=TIER_A_TRIAL_EXEC,TIER_B_AI_AUDIT_FIRST&min_score=0&limit=10` — ranked `ExecutionCandidatePacket` handoff list
 - `GET /api/v1/candidates/all` — full cycle candidate list (including `QUARANTINED` and `REJECTED`)
 - `GET /api/v1/anomalies/recent?limit=100` — DuckDB query over recent `verified_anomalies`
 - `GET /api/v1/mappings/summary` — L1–L3 asset mapping and per-venue/chain wallet verification stats
+
+## Phase 3 M1 Diagnostics & Calibration CLIs
+
+### Read-Only Preflight Checker
+
+Validate read-only CEX credential presence, proxy routing, LLM/search/webhook readiness, and (when online) `fetch_currencies_guarded()` without printing any secrets:
+
+```powershell
+$env:PYTHONPATH="E:/arbitrage/src"
+& "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.diagnostics.preflight --config config/settings.example.yaml --offline --json
+```
+
+### Automated 24–72h Shadow-Run Calibration Report
+
+Analyze `cycle_telemetry`, `candidate_packets`, `verified_anomalies`, and `asset_mapping.parquet` via DuckDB + Polars and evaluate M1 Exit Criteria:
+
+```powershell
+$env:PYTHONPATH="E:/arbitrage/src"
+& "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.diagnostics.report --data-dir data --hours 72 --output reports/m1_shadow_report.md
+```
 
 ## Running Tests
 
