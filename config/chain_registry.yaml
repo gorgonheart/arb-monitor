@@ -12,10 +12,47 @@ chains:
     geckoterminal_id: "eth"
     goplus_chain_id: "1"
     lifi_chain_id: 1
+    estimated_withdraw_s: 180
+    estimated_deposit_s: 300
+    estimated_swap_s: 15
+    mev_public_mempool: true
     quote_token:
       symbol: "USDC"
       address: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
       decimals: 6
+    hub_tokens:
+      USDC:
+        symbol: "USDC"
+        address: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+        decimals: 6
+      USDT:
+        symbol: "USDT"
+        address: "0xdac17f958d2ee523a2206206994597c13d831ec7"
+        decimals: 6
+      DAI:
+        symbol: "DAI"
+        address: "0x6b175474e89094c44da98b954eedeac495271d0f"
+        decimals: 18
+      USDe:
+        symbol: "USDe"
+        address: "0x4c9edd5852cd905f086c759e8383e09bff1e68b3"
+        decimals: 18
+      FDUSD:
+        symbol: "FDUSD"
+        address: "0xc5f0f7b66764f6ec8c8dff7ba683102295e16409"
+        decimals: 18
+      ETH:
+        symbol: "ETH"
+        address: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
+        decimals: 18
+      WETH:
+        symbol: "WETH"
+        address: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
+        decimals: 18
+      WBTC:
+        symbol: "WBTC"
+        address: "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599"
+        decimals: 8
 
   "eip155:56":
     name: "BNB Smart Chain"
@@ -31,10 +68,43 @@ chains:
     geckoterminal_id: "bsc"
     goplus_chain_id: "56"
     lifi_chain_id: 56
+    estimated_withdraw_s: 60
+    estimated_deposit_s: 90
+    estimated_swap_s: 6
+    mev_public_mempool: true
     quote_token:
       symbol: "USDT"
       address: "0x55d398326f99059ff775485246999027b3197955"
       decimals: 18
+    hub_tokens:
+      USDT:
+        symbol: "USDT"
+        address: "0x55d398326f99059ff775485246999027b3197955"
+        decimals: 18
+      USDC:
+        symbol: "USDC"
+        address: "0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d"
+        decimals: 18
+      FDUSD:
+        symbol: "FDUSD"
+        address: "0xc5f0f7b66764f6ec8c8dff7ba683102295e16409"
+        decimals: 18
+      BNB:
+        symbol: "BNB"
+        address: "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c"
+        decimals: 18
+      WBNB:
+        symbol: "WBNB"
+        address: "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c"
+        decimals: 18
+      ETH:
+        symbol: "ETH"
+        address: "0x2170ed0880ac9a755fd29b2688956bd959f933f8"
+        decimals: 18
+      CAKE:
+        symbol: "CAKE"
+        address: "0x0e09fabb73bd3ade0a17ecc321fd13a19e81ce82"
+        decimals: 18
 
   "eip155:42161":
     name: "Arbitrum One"
@@ -50,10 +120,43 @@ chains:
     geckoterminal_id: "arbitrum"
     goplus_chain_id: "42161"
     lifi_chain_id: 42161
+    estimated_withdraw_s: 45
+    estimated_deposit_s: 60
+    estimated_swap_s: 5
+    mev_public_mempool: false
     quote_token:
       symbol: "USDC"
       address: "0xaf88d065e77c8cc2239327c5edb3a432268e5831"
       decimals: 6
+    hub_tokens:
+      USDC:
+        symbol: "USDC"
+        address: "0xaf88d065e77c8cc2239327c5edb3a432268e5831"
+        decimals: 6
+      USDT:
+        symbol: "USDT"
+        address: "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9"
+        decimals: 6
+      DAI:
+        symbol: "DAI"
+        address: "0xda10009cbd5d07dd0cecc66161fc93d7c9000da1"
+        decimals: 18
+      ETH:
+        symbol: "ETH"
+        address: "0x82af49447d8a07e3bd95bd0d56f35241523fbab1"
+        decimals: 18
+      WETH:
+        symbol: "WETH"
+        address: "0x82af49447d8a07e3bd95bd0d56f35241523fbab1"
+        decimals: 18
+      WBTC:
+        symbol: "WBTC"
+        address: "0x2f2a2543b76a4166549f7aab2e75bef0aefc5b0f"
+        decimals: 8
+      ARB:
+        symbol: "ARB"
+        address: "0x912ce59144191c1204e64559fe8253a0e49e6548"
+        decimals: 18
 
   "eip155:8453":
     name: "Base"
@@ -66,10 +169,39 @@ chains:
     geckoterminal_id: "base"
     goplus_chain_id: "8453"
     lifi_chain_id: 8453
+    estimated_withdraw_s: 45
+    estimated_deposit_s: 60
+    estimated_swap_s: 5
+    mev_public_mempool: false
     quote_token:
       symbol: "USDC"
       address: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
       decimals: 6
+    hub_tokens:
+      USDC:
+        symbol: "USDC"
+        address: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+        decimals: 6
+      DAI:
+        symbol: "DAI"
+        address: "0x50c5725949a6f0c72e6c4a641f24049a917db0cb"
+        decimals: 18
+      ETH:
+        symbol: "ETH"
+        address: "0x4200000000000000000000000000000000000006"
+        decimals: 18
+      WETH:
+        symbol: "WETH"
+        address: "0x4200000000000000000000000000000000000006"
+        decimals: 18
+      cbBTC:
+        symbol: "cbBTC"
+        address: "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"
+        decimals: 8
+      AERO:
+        symbol: "AERO"
+        address: "0x940181a94a35a4569e4529a3cdfb74e38fd98631"
+        decimals: 18
 
   "solana:mainnet":
     name: "Solana"
@@ -83,7 +215,32 @@ chains:
     geckoterminal_id: "solana"
     goplus_chain_id: "solana"
     lifi_chain_id: 1151111081099710
+    estimated_withdraw_s: 30
+    estimated_deposit_s: 30
+    estimated_swap_s: 5
+    mev_public_mempool: false
     quote_token:
       symbol: "USDC"
       address: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
       decimals: 6
+    hub_tokens:
+      USDC:
+        symbol: "USDC"
+        address: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+        decimals: 6
+      USDT:
+        symbol: "USDT"
+        address: "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"
+        decimals: 6
+      SOL:
+        symbol: "SOL"
+        address: "So11111111111111111111111111111111111111112"
+        decimals: 9
+      WSOL:
+        symbol: "WSOL"
+        address: "So11111111111111111111111111111111111111112"
+        decimals: 9
+      JitoSOL:
+        symbol: "JitoSOL"
+        address: "J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn"
+        decimals: 9

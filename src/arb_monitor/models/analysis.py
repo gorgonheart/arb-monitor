@@ -7,7 +7,7 @@ from pydantic import BaseModel
 
 from arb_monitor.models.market import CoarseQuote
 
-RouteType = Literal["CEX_CEX", "CEX_DEX", "DEX_CEX", "DEX_DEX_CROSSCHAIN"]
+RouteType = Literal["CEX_CEX", "CEX_DEX", "DEX_CEX", "DEX_DEX_CROSSCHAIN", "MULTI_HOP"]
 SweetSpotLabel = Literal["MICRO", "SMALL", "MEDIUM", "NONE"]
 AIVerdictLabel = Literal["OPPORTUNITY", "TRAP", "UNCERTAIN", "SKIPPED"]
 

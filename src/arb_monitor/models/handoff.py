@@ -1,0 +1,114 @@
+"""Downstream AI trial-execution handoff packet and risk profile models."""
+
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from arb_monitor.models.alert import AIDiligenceResult
+from arb_monitor.models.analysis import AIVerdictLabel, RouteType
+from arb_monitor.models.path import LegKind
+
+HandoffTier = Literal[
+    "TIER_A_TRIAL_EXEC",
+    "TIER_B_AI_AUDIT_FIRST",
+    "WATCHLIST",
+    "QUARANTINED",
+    "REJECTED",
+]
+MEVExposureLevel = Literal["NONE", "LOW", "MEDIUM", "HIGH"]
+
+
+class RiskProfile(BaseModel):
+    """Two-layer risk boundary: deterministic hard rejects plus soft/MEV audit tags."""
+
+    hard_reject_passed: bool
+    hard_reject_reasons: list[str] = Field(default_factory=list)
+    soft_security_flags: list[str] = Field(default_factory=list)
+    dislocation_flags: list[str] = Field(default_factory=list)
+    execution_risk_flags: list[str] = Field(default_factory=list)
+    mev_exposure_level: MEVExposureLevel = "NONE"
+    requires_mev_protection: bool = False
+    downstream_checks: list[str] = Field(default_factory=list)
+
+
+class ScoreBreakdown(BaseModel):
+    """Decomposed 0-100 actionability score components."""
+
+    profit_score: float
+    liquidity_score: float
+    stability_score: float
+    trust_score: float
+    timeliness_simplicity_score: float
+
+
+class ExecutionLegSpec(BaseModel):
+    """Exact leg-by-leg execution contract for trial and optimal capital tiers."""
+
+    step: int
+    kind: LegKind
+    venue: str
+    chain_id: str | None = None
+    pair_or_route: str
+    in_asset: str
+    out_asset: str
+    in_contract: str | None = None
+    out_contract: str | None = None
+    in_amount: float
+    expected_out_amount: float
+    min_out_amount: float
+    fee_usd: float = 0.0
+    estimated_seconds: int = 0
+    price_impact_pct: float = 0.0
+    guard_note: str = ""
+
+
+class ExecutionCandidatePacket(BaseModel):
+    """Standardized Phase 2 handoff packet consumed by AI diligence and trial-execution."""
+
+    packet_version: str = "2.0"
+    candidate_id: str
+    ts: datetime
+    rank: int
+    handoff_tier: HandoffTier
+    actionability_score: float
+    score_breakdown: ScoreBreakdown
+    target_canonical_id: str
+    target_symbol: str
+    route_type: RouteType
+    path_signature: str
+    path_summary: str
+    hop_count: int
+    leg_count: int
+    estimated_total_duration_s: int
+    recommended_trial_capital_usd: float
+    optimal_capital_usd: float
+    max_viable_capital_usd: float
+    raw_spread_pct: float
+    net_spread_500_pct: float | None = None
+    expected_net_spread_pct: float
+    expected_net_profit_usd: float
+    projected_arrival_spread_pct: float
+    consecutive_duration_min: int = 0
+    decay_slope_10m: float = 0.0
+    wallet_status_verified: bool = True
+    risk_profile: RiskProfile
+    ai_verdict: AIVerdictLabel = "SKIPPED"
+    ai_diligence: AIDiligenceResult | None = None
+    legs: list[ExecutionLegSpec] = Field(default_factory=list)
+    trial_legs: list[ExecutionLegSpec] = Field(default_factory=list)
+    preconditions: list[str] = Field(default_factory=list)
+    abort_guards: list[str] = Field(default_factory=list)
+
+
+class HandoffCycleSnapshot(BaseModel):
+    """Atomic per-cycle handoff snapshot written to latest_candidates.json."""
+
+    packet_version: str = "2.0"
+    cycle_ts: datetime
+    cycle_duration_s: float = 0.0
+    active_hub_count: int = 0
+    total_candidates: int = 0
+    tier_counts: dict[str, int] = Field(default_factory=dict)
+    top_candidates: list[ExecutionCandidatePacket] = Field(default_factory=list)
+    all_candidates: list[ExecutionCandidatePacket] = Field(default_factory=list)

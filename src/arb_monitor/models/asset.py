@@ -25,6 +25,11 @@ class ChainInfo(BaseModel):
     goplus_chain_id: str
     lifi_chain_id: int | str
     quote_token: QuoteTokenInfo
+    hub_tokens: dict[str, QuoteTokenInfo] = Field(default_factory=dict)
+    estimated_withdraw_s: int = 60
+    estimated_deposit_s: int = 90
+    estimated_swap_s: int = 10
+    mev_public_mempool: bool = False
 
 
 class VenueAssetMapping(BaseModel):

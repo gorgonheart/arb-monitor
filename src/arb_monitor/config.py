@@ -41,6 +41,46 @@ class ThresholdsConfig(BaseModel):
         default_factory=lambda: [100.0, 500.0, 5000.0]
     )
     max_combined_tax: float = 0.15
+    max_transform_hops: int = 4
+    max_total_legs: int = 6
+    multihop_coarse_spread_pct: float = 0.12
+    max_stage2_candidates_per_cycle: int = 25
+    max_single_bridge_seconds: int = 600
+    max_total_path_duration_s: int = 900
+    min_projected_arrival_spread_pct: float = 0.05
+    min_handoff_net_spread_pct: float = 0.15
+    min_net_profit_usd: float = 25.0
+    tier_a_min_profit_usd: float = 35.0
+    tier_a_min_score: float = 75.0
+    tier_b_min_score: float = 60.0
+    trial_capital_usd: float = 100.0
+    leg_slippage_guard_bps: int = 100
+    max_ai_candidates_per_cycle: int = 5
+    max_cycle_gap_s: float = 180.0
+    core_hub_symbols: list[str] = Field(
+        default_factory=lambda: [
+            "USDT",
+            "USDC",
+            "FDUSD",
+            "DAI",
+            "ETH",
+            "WETH",
+            "BTC",
+            "WBTC",
+            "CBBTC",
+            "SOL",
+            "WSOL",
+            "BNB",
+            "WBNB",
+            "ARB",
+            "AVAX",
+            "POL",
+        ]
+    )
+    enable_dynamic_hubs: bool = True
+    hub_min_volume_24h_usd: float = 5_000_000.0
+    hub_min_dex_liquidity_usd: float = 500_000.0
+    max_dynamic_hubs: int = 20
 
 
 class StorageConfig(BaseModel):
@@ -93,6 +133,16 @@ class SchedulerConfig(BaseModel):
     dex_whitelist_mode: Literal["all", "reachable", "active"] = "active"
     dex_whitelist_refresh_minutes: float = 30.0
     dex_whitelist_hysteresis_ratio: float = 0.5
+    incremental_mapping_refresh_s: float = 300.0
+    coingecko_max_ticker_pages: int = 10
+
+
+class ConsoleConfig(BaseModel):
+    """Read-only FastAPI console and downstream REST API server settings."""
+
+    enabled: bool = False
+    host: str = "127.0.0.1"
+    port: int = 8787
 
 
 class AggregatorsConfig(BaseModel):
@@ -122,6 +172,7 @@ class AppSettings(BaseSettings):
     webhook: WebhookConfig = Field(default_factory=WebhookConfig)
     scheduler: SchedulerConfig = Field(default_factory=SchedulerConfig)
     aggregators: AggregatorsConfig = Field(default_factory=AggregatorsConfig)
+    console: ConsoleConfig = Field(default_factory=ConsoleConfig)
 
     @classmethod
     def settings_customise_sources(

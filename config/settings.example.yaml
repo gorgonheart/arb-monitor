@@ -66,6 +66,43 @@ thresholds:
     - 500.0
     - 5000.0
   max_combined_tax: 0.15
+  max_transform_hops: 4
+  max_total_legs: 6
+  multihop_coarse_spread_pct: 0.12
+  max_stage2_candidates_per_cycle: 25
+  max_single_bridge_seconds: 600
+  max_total_path_duration_s: 900
+  min_projected_arrival_spread_pct: 0.05
+  min_handoff_net_spread_pct: 0.15
+  min_net_profit_usd: 25.0
+  tier_a_min_profit_usd: 35.0
+  tier_a_min_score: 75.0
+  tier_b_min_score: 60.0
+  trial_capital_usd: 100.0
+  leg_slippage_guard_bps: 100
+  max_ai_candidates_per_cycle: 5
+  max_cycle_gap_s: 180.0
+  core_hub_symbols:
+    - "USDT"
+    - "USDC"
+    - "FDUSD"
+    - "DAI"
+    - "ETH"
+    - "WETH"
+    - "BTC"
+    - "WBTC"
+    - "CBBTC"
+    - "SOL"
+    - "WSOL"
+    - "BNB"
+    - "WBNB"
+    - "ARB"
+    - "AVAX"
+    - "POL"
+  enable_dynamic_hubs: true
+  hub_min_volume_24h_usd: 5000000.0
+  hub_min_dex_liquidity_usd: 500000.0
+  max_dynamic_hubs: 20
 
 storage:
   data_dir: "data"
@@ -103,3 +140,10 @@ scheduler:
   dex_whitelist_mode: "active"
   dex_whitelist_refresh_minutes: 30.0
   dex_whitelist_hysteresis_ratio: 0.5
+  incremental_mapping_refresh_s: 300.0
+  coingecko_max_ticker_pages: 10
+
+console:
+  enabled: false
+  host: "127.0.0.1"
+  port: 8787
