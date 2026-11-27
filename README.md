@@ -10,7 +10,7 @@ Read-only cross-venue multi-hop Web3 arbitrage intelligence, latency-gated flow 
    - Quarantines corporate-action / stock-split anomalies (`CORP_ACTION_SPLIT_SUSPECT`) and flags static MEV exposure (`engine/sanity_guard.py`).
 2. **Stage 1 — Hub-Constrained Multi-Hop Path Graph (`src/arb_monitor/engine/path_graph.py`)**
    - Concurrently polls enabled CEX venues via async CCXT and DEX pools via two-tier adaptive whitelisting on DexScreener.
-   - Builds a USD-anchored directed execution graph across Core Hubs + dynamically promoted high-liquidity hubs (`hub_min_volume_24h_usd = $5M`, `hub_min_dex_liquidity_usd = $500k`), supporting **2–4 transform hops** (up to 6 atomic legs including `ONCHAIN_WITHDRAW`, `ONCHAIN_DEPOSIT`, and `CROSSCHAIN_BRIDGE`).
+   - Builds a USD-anchored directed execution graph across Core Hubs + dynamically promoted high-liquidity hubs (`hub_min_volume_24h_usd = $5M`, `hub_min_dex_liquidity_usd = $500k`), supporting **2–4 transform hops** (up to 6 atomic legs including `ONCHAIN_WITHDRAW`, `ONCHAIN_DEPOSIT`, `CROSSCHAIN_BRIDGE`, and cross-chain `ONCHAIN_DEPOSIT(chain_a) -> ONCHAIN_WITHDRAW(chain_b)` pass-through across both traditional CEXs and Hybrid CLOB DEXs when `chain_a != chain_b`).
 3. **Stage 2 — Edge-Cached Flow Simulation, Hard Latency Gates & 0–100 Actionability Scoring (`src/arb_monitor/engine/multihop_sim.py`, `scoring.py`)**
    - Shares L2 USD & raw cross-pair orderbooks, generalized DEX pair ladders, LI.FI bridge quotes, and GoPlus reports via a per-cycle `Stage2EdgeCache`.
    - Hard-rejects slow bridges (`> 600s`) and slow total paths (`> 900s`), enforces decay-vs-latency arrival checks (`min_projected_arrival_spread_pct = 5%`), computes cycle-aware stability (`max_cycle_gap_s = 180s`), separates deterministic hard-rejects (`HONEYPOT`, `TRANSFER_PAUSABLE`, `HIGH_COMBINED_TAX`) from soft audit flags (`MINTABLE`, `BLACKLIST_ENABLED`, `OWNERSHIP_RECLAIMABLE`), and ranks candidates into `TIER_A_TRIAL_EXEC`, `TIER_B_AI_AUDIT_FIRST`, `WATCHLIST`, `QUARANTINED`, and `REJECTED`.
@@ -36,7 +36,17 @@ For per-CEX read-only metadata credentials (`fetch_currencies` wallet verificati
 - `ARB_MONITOR_CEX_{VENUE}_API_SECRET`
 - `ARB_MONITOR_CEX_{VENUE}_PASSWORD` (for passphrased venues such as `OKX`)
 
-See the Phase 3 M1–M4 roadmap and Milestone 1 design in [Phase 3 Roadmap & M1 Design](docs/superpowers/specs/2026-11-27-arb-monitor-phase3-roadmap-and-m1-design.md).
+See the Phase 3 M1–M4 roadmap and Milestone 1 design in [Phase 3 Roadmap & M1 Design](docs/superpowers/specs/2026-11-27-arb-monitor-phase3-roadmap-and-m1-design.md) and the Hybrid DEX integration design in [Hybrid Orderbook DEX Design](docs/superpowers/specs/2026-11-27-arb-monitor-hybrid-dex-crosschain-design.md).
+
+### Hybrid Orderbook DEXs (`HYBRID_DEX`) & Cross-Chain Hubs
+
+`config/settings.example.yaml` ships three built-in **keyless, read-only** `venue_class: "HYBRID_DEX"` venues (`requires_auth: false`, `coingecko_exchange_id: null`) alongside the four traditional `CEX` venues:
+
+- **Hyperliquid** (`hyperliquid`): Public CCXT spot markets + `fetch_ohlcv("15m")` Stage 2 turnover fallback; enriches `spotMeta` into `eip155:999` (**HyperEVM**, ~5s L1↔EVM transfer), `eip155:42161` (**Arbitrum** `USDC` bridge), and contract-verified Unit Protocol bridge assets (`USOL`, `UETH`, `UFART`, `UPUMP`). Optional DEX polling on `eip155:999` (`HyperEVM`) is registered in `config/chain_registry.yaml` and can be enabled by adding `"eip155:999"` to `enabled_chains`.
+- **Aster** (`aster`): Public CCXT Spot V3 (`params={"type": "spot"}`) with contract-verified `baseAssetAddress` and multi-chain hub enrichment across BSC (`eip155:56`), Arbitrum (`eip155:42161`), Ethereum (`eip155:1`), and Solana (`solana:mainnet`). Because Aster's public CCXT endpoints do not expose live deposit/withdraw switches, its synthesized records conservatively carry `wallet_status_verified=False` (preventing auto-promotion to `TIER_A_TRIAL_EXEC`) and enforce `hourly_withdraw_cap_usd: 100000.0` as a hard cap on optimal/max-viable capital.
+- **Backpack** (`backpack`): Public CCXT spot markets and native `/api/v1/assets` per-chain `networks` with `wallet_status_verified=True`.
+
+Cross-chain pass-through (`ONCHAIN_DEPOSIT(chain_a) -> ONCHAIN_WITHDRAW(chain_b)` for `chain_a != chain_b`) is enabled across both `HYBRID_DEX` and `CEX` venues, while M1 Exit Gate wallet coverage (`>= 3` venues at `>= 80%`) continues to be evaluated strictly over traditional `CEX` venues.
 
 ## Running the Monitor
 
