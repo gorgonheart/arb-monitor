@@ -31,6 +31,7 @@ from arb_monitor.engine import (
     compute_capacity_profile,
     detect_price_dislocation_suspect,
     discover_multihop_paths,
+    filter_noisy_stage1_quotes,
     scan_coarse_candidates,
     score_and_classify_candidate,
     select_active_hub_ids,
@@ -60,6 +61,7 @@ from arb_monitor.models import (
     CandidatePath,
     ChainInfo,
     CoarseQuote,
+    CycleTelemetryRecord,
     DexQuoteLadder,
     ExecutionCandidatePacket,
     HandoffCycleSnapshot,
@@ -249,6 +251,14 @@ class Stage2EdgeCache:
         self.bridge_ladders: dict[tuple[str, str, str, str], BridgeQuoteLadder | None] = {}
         self.security_by_contract: dict[tuple[str, str], SecurityReport | None] = {}
         self._cex_fetched: set[tuple[str, str]] = set()
+        self.hits: int = 0
+        self.misses: int = 0
+
+    @property
+    def hit_rate(self) -> float:
+        """Return cache hit ratio in [0.0, 1.0], or 0.0 when no edges were requested."""
+        total = self.hits + self.misses
+        return (self.hits / total) if total > 0 else 0.0
 
     def to_resolved_edge_data(self) -> ResolvedEdgeData:
         return ResolvedEdgeData(
@@ -310,6 +320,8 @@ class MonitorPipeline:
         self._dex_whitelist_refreshed_at: datetime | None = None
         self._dex_whitelist_mappings_sig: tuple[int, str | None, str | None] | None = None
         self._cycle_count = 0
+        self._last_cycle_was_discovery = False
+        self._current_cycle_error_count = 0
         self._logger = structlog.get_logger().bind(component="monitor_pipeline")
 
     @classmethod
@@ -613,6 +625,7 @@ class MonitorPipeline:
 
         for collector, res in zip(self.cex_collectors, results):
             if isinstance(res, BaseException):
+                self._current_cycle_error_count += 1
                 self._logger.warning(
                     "incremental_sync_collector_failed",
                     venue=collector.cfg.id,
@@ -877,6 +890,7 @@ class MonitorPipeline:
             )
 
         selected_dex, is_discovery = self._select_stage1_dex_mappings(now_ts)
+        self._last_cycle_was_discovery = is_discovery
         for raw_chain in self.settings.enabled_chains:
             chain_id = self.chain_registry.normalize_chain(raw_chain) or raw_chain
             chain_info = self.chain_registry.get_chain(chain_id)
@@ -899,6 +913,7 @@ class MonitorPipeline:
         quotes: list[CoarseQuote] = []
         for (label, _), res in zip(tasks, results):
             if isinstance(res, BaseException):
+                self._current_cycle_error_count += 1
                 self._logger.warning(
                     "stage1_collector_exception",
                     source=label,
@@ -931,6 +946,7 @@ class MonitorPipeline:
                 now_ts=now_ts,
             )
         except Exception as exc:
+            self._current_cycle_error_count += 1
             self._logger.warning(
                 "stage2_cex_depth_failed",
                 venue=venue_name,
@@ -961,6 +977,7 @@ class MonitorPipeline:
                 side=side,  # type: ignore[arg-type]
             )
         except Exception as exc:
+            self._current_cycle_error_count += 1
             self._logger.warning(
                 "stage2_dex_pair_failed",
                 chain=chain_info.chain_id,
@@ -989,6 +1006,7 @@ class MonitorPipeline:
                 now_ts=now_ts,
             )
         except Exception as exc:
+            self._current_cycle_error_count += 1
             self._logger.warning(
                 "stage2_cex_depth_failed",
                 venue=venue_name,
@@ -1012,6 +1030,7 @@ class MonitorPipeline:
                 anchor_sizes_usd=anchor_sizes_usd or self.settings.thresholds.quote_anchor_sizes_usd,
             )
         except Exception as exc:
+            self._current_cycle_error_count += 1
             self._logger.warning("stage2_dex_buy_failed", chain=chain_info.chain_id, error=str(exc))
             return None
 
@@ -1030,6 +1049,7 @@ class MonitorPipeline:
                 anchor_token_amounts=anchor_token_amounts,
             )
         except Exception as exc:
+            self._current_cycle_error_count += 1
             self._logger.warning("stage2_dex_sell_failed", chain=chain_info.chain_id, error=str(exc))
             return None
 
@@ -1054,6 +1074,7 @@ class MonitorPipeline:
                 anchor_token_amounts=anchor_token_amounts,
             )
         except Exception as exc:
+            self._current_cycle_error_count += 1
             self._logger.warning(
                 "stage2_bridge_failed",
                 from_chain=from_chain.chain_id,
@@ -1074,6 +1095,7 @@ class MonitorPipeline:
                 contract_address=contract_address,
             )
         except Exception as exc:
+            self._current_cycle_error_count += 1
             self._logger.warning(
                 "stage2_goplus_failed",
                 chain=chain_info.chain_id,
@@ -1810,7 +1832,10 @@ class MonitorPipeline:
             for leg in path.legs:
                 if leg.kind in ("CEX_SPOT_BUY", "CEX_SPOT_SELL"):
                     cex_key = (leg.venue, leg.pair_or_route)
-                    if cex_key not in cache._cex_fetched and cex_key not in cex_requests:
+                    if cex_key in cache._cex_fetched or cex_key in cex_requests:
+                        cache.hits += 1
+                    else:
+                        cache.misses += 1
                         col = self._cex_by_id.get(leg.venue)
                         rates = col.last_quote_usd_rates if col is not None else None
                         q_rate = _derive_quote_usd_rate(leg.pair_or_route, rates, coarse_quotes)
@@ -1832,7 +1857,10 @@ class MonitorPipeline:
                     d_key = (leg.chain_id, leg.in_contract, leg.out_contract)
                     in_sym_u = leg.in_symbol.strip().upper()
                     if in_sym_u in _USD_STABLES or in_sym_u == "DAI":
-                        if d_key not in cache.dex_ladders and d_key not in dex_wave1_requests:
+                        if d_key in cache.dex_ladders or d_key in dex_wave1_requests:
+                            cache.hits += 1
+                        else:
+                            cache.misses += 1
                             dex_wave1_requests[d_key] = (
                                 c_info,
                                 leg.in_contract,
@@ -1844,17 +1872,21 @@ class MonitorPipeline:
                             )
                     elif leg.in_asset_id != path.target_canonical_id:
                         in_usd = price_by_cid.get(leg.in_asset_id, 0.0)
-                        if in_usd > 0.0 and d_key not in cache.dex_ladders and d_key not in dex_wave1_requests:
-                            hub_anchors = sorted({u / in_usd for u in usd_anchors_with_headroom if u > 0.0})
-                            dex_wave1_requests[d_key] = (
-                                c_info,
-                                leg.in_contract,
-                                leg.in_decimals,
-                                leg.out_contract,
-                                leg.out_decimals,
-                                hub_anchors,
-                                "BUY",
-                            )
+                        if in_usd > 0.0:
+                            if d_key in cache.dex_ladders or d_key in dex_wave1_requests:
+                                cache.hits += 1
+                            else:
+                                cache.misses += 1
+                                hub_anchors = sorted({u / in_usd for u in usd_anchors_with_headroom if u > 0.0})
+                                dex_wave1_requests[d_key] = (
+                                    c_info,
+                                    leg.in_contract,
+                                    leg.in_decimals,
+                                    leg.out_contract,
+                                    leg.out_decimals,
+                                    hub_anchors,
+                                    "BUY",
+                                )
                     else:
                         dex_wave2_legs.append(leg)
 
@@ -1863,7 +1895,10 @@ class MonitorPipeline:
                     if c_info is not None:
                         norm_c = normalize_contract_address(leg.chain_id, leg.out_contract)
                         g_key = (leg.chain_id, norm_c)
-                        if g_key not in cache.security_by_contract:
+                        if g_key in cache.security_by_contract or g_key in goplus_requests:
+                            cache.hits += 1
+                        else:
+                            cache.misses += 1
                             goplus_requests[g_key] = (c_info, norm_c)
 
                 if leg.chain_id and leg.in_contract and leg.in_symbol.upper() not in _USD_STABLES:
@@ -1871,7 +1906,10 @@ class MonitorPipeline:
                     if c_info is not None:
                         norm_c = normalize_contract_address(leg.chain_id, leg.in_contract)
                         g_key = (leg.chain_id, norm_c)
-                        if g_key not in cache.security_by_contract:
+                        if g_key in cache.security_by_contract or g_key in goplus_requests:
+                            cache.hits += 1
+                        else:
+                            cache.misses += 1
                             goplus_requests[g_key] = (c_info, norm_c)
 
         wave1_tasks: list[tuple[str, Any, Awaitable[Any]]] = []
@@ -1932,11 +1970,16 @@ class MonitorPipeline:
                     and leg.in_contract
                     and leg.out_contract
                     and leg.in_asset_id == path.target_canonical_id
+                    and leg.in_symbol.strip().upper() not in _USD_STABLES
+                    and leg.in_symbol.strip().upper() != "DAI"
                 ):
                     d_key = (leg.chain_id, leg.in_contract, leg.out_contract)
-                    if d_key not in cache.dex_ladders and d_key not in dex_wave2_requests:
+                    if d_key in cache.dex_ladders or d_key in dex_wave2_requests:
+                        cache.hits += 1
+                    else:
                         c_info = self.chain_registry.get_chain(leg.chain_id)
                         if c_info is not None:
+                            cache.misses += 1
                             dex_wave2_requests[d_key] = (
                                 c_info,
                                 leg.in_contract,
@@ -1954,10 +1997,13 @@ class MonitorPipeline:
                     and leg.out_contract
                 ):
                     b_key = (leg.chain_id, leg.dest_chain_id, leg.in_contract, leg.out_contract)
-                    if b_key not in cache.bridge_ladders and b_key not in bridge_requests:
+                    if b_key in cache.bridge_ladders or b_key in bridge_requests:
+                        cache.hits += 1
+                    else:
                         fc = self.chain_registry.get_chain(leg.chain_id)
                         tc = self.chain_registry.get_chain(leg.dest_chain_id)
                         if fc is not None and tc is not None:
+                            cache.misses += 1
                             bridge_requests[b_key] = (
                                 fc,
                                 tc,
@@ -2062,14 +2108,21 @@ class MonitorPipeline:
         if self._before_cycle_hook is not None:
             self._before_cycle_hook(self._cycle_count, ts)
         self._cycle_count += 1
+        self._last_cycle_was_discovery = False
+        self._current_cycle_error_count = 0
 
         await self.refresh_mappings_if_due(now_ts=ts)
         await self.refresh_incremental_if_due(now_ts=ts)
 
-        coarse_quotes = await self._collect_stage1_quotes(ts)
+        thresholds = self.settings.thresholds
+        raw_coarse_quotes = await self._collect_stage1_quotes(ts)
+        coarse_quotes, noise_filtered = filter_noisy_stage1_quotes(
+            raw_coarse_quotes,
+            min_sane_price_usd=thresholds.min_sane_price_usd,
+            max_dex_cex_price_ratio=thresholds.max_stage1_dex_cex_price_ratio,
+        )
         await self.sink.enqueue_coarse_quotes(coarse_quotes)
 
-        thresholds = self.settings.thresholds
         cex_taker_fees = {c.id: c.taker_fee for c in self.settings.cexs if c.enabled}
         active_hub_ids = select_active_hub_ids(
             coarse_quotes,
@@ -2523,12 +2576,59 @@ class MonitorPipeline:
             if pkt.handoff_tier in ("TIER_A_TRIAL_EXEC", "TIER_B_AI_AUDIT_FIRST", "WATCHLIST")
         ][:10]
 
+        cycle_duration_s = round(time.monotonic() - cycle_t0, 4)
+        edge_hit_rate = round(edge_cache.hit_rate, 4)
+
+        wallet_stats: dict[str, dict[str, float | int]] = {}
+        for m in self.mappings:
+            if m.venue_type != "CEX":
+                continue
+            entry = wallet_stats.setdefault(
+                m.venue_name, {"verified": 0, "total": 0, "ratio": 0.0}
+            )
+            entry["total"] = int(entry["total"]) + 1
+            if m.wallet_status_verified:
+                entry["verified"] = int(entry["verified"]) + 1
+        for entry in wallet_stats.values():
+            total_m = int(entry["total"])
+            entry["ratio"] = round(int(entry["verified"]) / total_m, 4) if total_m > 0 else 0.0
+        wallet_verified_by_venue = {v: float(s["ratio"]) for v, s in wallet_stats.items()}
+
+        telemetry = CycleTelemetryRecord(
+            ts=ts,
+            cycle_number=self._cycle_count,
+            cycle_duration_s=cycle_duration_s,
+            is_discovery_cycle=self._last_cycle_was_discovery,
+            coarse_quotes_count=len(coarse_quotes),
+            stage1_noise_pools_filtered=noise_filtered,
+            stage1_paths_count=len(candidate_paths),
+            stage2_evaluated_count=len(evaluated_items),
+            edge_cache_hits=edge_cache.hits,
+            edge_cache_misses=edge_cache.misses,
+            edge_cache_hit_rate=edge_hit_rate,
+            tier_a_count=tier_counts.get("TIER_A_TRIAL_EXEC", 0),
+            tier_b_count=tier_counts.get("TIER_B_AI_AUDIT_FIRST", 0),
+            watchlist_count=tier_counts.get("WATCHLIST", 0),
+            quarantined_count=tier_counts.get("QUARANTINED", 0),
+            rejected_count=tier_counts.get("REJECTED", 0),
+            ai_calls_count=ai_calls_count,
+            alerts_dispatched=alerts_dispatched,
+            collector_error_count=self._current_cycle_error_count,
+            wallet_verified_json=json.dumps(wallet_stats, sort_keys=True),
+        )
+        await self.sink.enqueue_cycle_telemetry(telemetry)
+
         snapshot = HandoffCycleSnapshot(
             cycle_ts=ts,
-            cycle_duration_s=round(time.monotonic() - cycle_t0, 4),
+            cycle_duration_s=cycle_duration_s,
             active_hub_count=len(active_hub_ids),
             total_candidates=len(all_packets),
             tier_counts=tier_counts,
+            is_discovery_cycle=self._last_cycle_was_discovery,
+            stage1_noise_pools_filtered=noise_filtered,
+            edge_cache_hit_rate=edge_hit_rate,
+            collector_error_count=self._current_cycle_error_count,
+            wallet_verified_by_venue=wallet_verified_by_venue,
             top_candidates=top_packets,
             all_candidates=all_packets,
         )

@@ -101,6 +101,31 @@ class ExecutionCandidatePacket(BaseModel):
     abort_guards: list[str] = Field(default_factory=list)
 
 
+class CycleTelemetryRecord(BaseModel):
+    """Per-cycle runtime, cache, noise-filter, and wallet coverage telemetry."""
+
+    ts: datetime
+    cycle_number: int
+    cycle_duration_s: float
+    is_discovery_cycle: bool
+    coarse_quotes_count: int
+    stage1_noise_pools_filtered: int
+    stage1_paths_count: int
+    stage2_evaluated_count: int
+    edge_cache_hits: int
+    edge_cache_misses: int
+    edge_cache_hit_rate: float
+    tier_a_count: int
+    tier_b_count: int
+    watchlist_count: int
+    quarantined_count: int
+    rejected_count: int
+    ai_calls_count: int
+    alerts_dispatched: int
+    collector_error_count: int
+    wallet_verified_json: str
+
+
 class HandoffCycleSnapshot(BaseModel):
     """Atomic per-cycle handoff snapshot written to latest_candidates.json."""
 
@@ -110,5 +135,10 @@ class HandoffCycleSnapshot(BaseModel):
     active_hub_count: int = 0
     total_candidates: int = 0
     tier_counts: dict[str, int] = Field(default_factory=dict)
+    is_discovery_cycle: bool = False
+    stage1_noise_pools_filtered: int = 0
+    edge_cache_hit_rate: float = 0.0
+    collector_error_count: int = 0
+    wallet_verified_by_venue: dict[str, float] = Field(default_factory=dict)
     top_candidates: list[ExecutionCandidatePacket] = Field(default_factory=list)
     all_candidates: list[ExecutionCandidatePacket] = Field(default_factory=list)

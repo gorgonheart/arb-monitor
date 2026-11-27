@@ -56,6 +56,11 @@ def create_console_app(
                 "active_hub_count": 0,
                 "total_candidates": 0,
                 "tier_counts": {},
+                "is_discovery_cycle": False,
+                "stage1_noise_pools_filtered": 0,
+                "edge_cache_hit_rate": 0.0,
+                "collector_error_count": 0,
+                "wallet_verified_by_venue": {},
             }
         return {
             "status": "ready",
@@ -65,6 +70,11 @@ def create_console_app(
             "active_hub_count": snap.active_hub_count,
             "total_candidates": snap.total_candidates,
             "tier_counts": snap.tier_counts,
+            "is_discovery_cycle": snap.is_discovery_cycle,
+            "stage1_noise_pools_filtered": snap.stage1_noise_pools_filtered,
+            "edge_cache_hit_rate": snap.edge_cache_hit_rate,
+            "collector_error_count": snap.collector_error_count,
+            "wallet_verified_by_venue": snap.wallet_verified_by_venue,
         }
 
     @app.get("/api/v1/candidates/top")

@@ -18,6 +18,7 @@ from arb_monitor.models.asset import (
     VenueAssetMapping,
 )
 from arb_monitor.models.handoff import (
+    CycleTelemetryRecord,
     ExecutionCandidatePacket,
     ExecutionLegSpec,
     HandoffCycleSnapshot,
@@ -56,6 +57,7 @@ __all__ = [
     "CapacityProfile",
     "ChainInfo",
     "CoarseQuote",
+    "CycleTelemetryRecord",
     "DexQuoteLadder",
     "DexQuoteTier",
     "ExecutionCandidatePacket",

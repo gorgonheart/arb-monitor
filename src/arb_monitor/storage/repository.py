@@ -15,6 +15,7 @@ from arb_monitor.models.analysis import StabilityMetrics
 from arb_monitor.storage.sink import (
     CANDIDATE_PACKETS_ARROW_SCHEMA,
     COARSE_QUOTES_ARROW_SCHEMA,
+    CYCLE_TELEMETRY_ARROW_SCHEMA,
     VERIFIED_ANOMALIES_ARROW_SCHEMA,
     BufferedParquetSink,
 )
@@ -266,6 +267,35 @@ class DuckDBRepository:
         try:
             return conn.sql(
                 "SELECT * FROM candidate_packets ORDER BY ts DESC, rank ASC LIMIT ?",
+                params=[max(1, limit)],
+            ).pl()
+        finally:
+            conn.close()
+
+    def query_cycle_telemetry(self, hours: float = 72.0, limit: int = 10000) -> pl.DataFrame:
+        """Query recent per-cycle telemetry across Parquet partitions and memory buffer."""
+        buffer_rows = self.sink.peek_cycle_telemetry() if self.sink is not None else []
+        conn = self._open_table_connection(
+            "cycle_telemetry", CYCLE_TELEMETRY_ARROW_SCHEMA, buffer_rows
+        )
+        if conn is None:
+            return pl.from_arrow(pa.Table.from_pylist([], schema=CYCLE_TELEMETRY_ARROW_SCHEMA))
+
+        try:
+            if hours > 0.0:
+                max_rows = conn.execute("SELECT MAX(ts) FROM cycle_telemetry").fetchall()
+                max_ts = max_rows[0][0] if max_rows else None
+                if max_ts is None:
+                    return pl.from_arrow(
+                        pa.Table.from_pylist([], schema=CYCLE_TELEMETRY_ARROW_SCHEMA)
+                    )
+                cutoff = _normalize_utc(max_ts) - timedelta(hours=hours)
+                return conn.sql(
+                    "SELECT * FROM cycle_telemetry WHERE ts >= ? ORDER BY ts DESC LIMIT ?",
+                    params=[cutoff, max(1, limit)],
+                ).pl()
+            return conn.sql(
+                "SELECT * FROM cycle_telemetry ORDER BY ts DESC LIMIT ?",
                 params=[max(1, limit)],
             ).pl()
         finally:

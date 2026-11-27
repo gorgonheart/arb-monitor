@@ -15,7 +15,11 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from arb_monitor.models.analysis import VerifiedSpreadRecord
-from arb_monitor.models.handoff import ExecutionCandidatePacket, HandoffCycleSnapshot
+from arb_monitor.models.handoff import (
+    CycleTelemetryRecord,
+    ExecutionCandidatePacket,
+    HandoffCycleSnapshot,
+)
 from arb_monitor.models.market import CoarseQuote
 
 COARSE_QUOTES_ARROW_SCHEMA = pa.schema(
@@ -82,6 +86,31 @@ CANDIDATE_PACKETS_ARROW_SCHEMA = pa.schema(
     ]
 )
 
+CYCLE_TELEMETRY_ARROW_SCHEMA = pa.schema(
+    [
+        pa.field("ts", pa.timestamp("us", tz="UTC"), nullable=False),
+        pa.field("cycle_number", pa.int32(), nullable=False),
+        pa.field("cycle_duration_s", pa.float64(), nullable=False),
+        pa.field("is_discovery_cycle", pa.bool_(), nullable=False),
+        pa.field("coarse_quotes_count", pa.int32(), nullable=False),
+        pa.field("stage1_noise_pools_filtered", pa.int32(), nullable=False),
+        pa.field("stage1_paths_count", pa.int32(), nullable=False),
+        pa.field("stage2_evaluated_count", pa.int32(), nullable=False),
+        pa.field("edge_cache_hits", pa.int32(), nullable=False),
+        pa.field("edge_cache_misses", pa.int32(), nullable=False),
+        pa.field("edge_cache_hit_rate", pa.float64(), nullable=False),
+        pa.field("tier_a_count", pa.int32(), nullable=False),
+        pa.field("tier_b_count", pa.int32(), nullable=False),
+        pa.field("watchlist_count", pa.int32(), nullable=False),
+        pa.field("quarantined_count", pa.int32(), nullable=False),
+        pa.field("rejected_count", pa.int32(), nullable=False),
+        pa.field("ai_calls_count", pa.int32(), nullable=False),
+        pa.field("alerts_dispatched", pa.int32(), nullable=False),
+        pa.field("collector_error_count", pa.int32(), nullable=False),
+        pa.field("wallet_verified_json", pa.string(), nullable=False),
+    ]
+)
+
 
 def write_handoff_snapshot(base_dir: Path, snapshot: HandoffCycleSnapshot) -> Path:
     """Atomically write latest_candidates.json via temporary file + os.replace."""
@@ -116,6 +145,7 @@ class BufferedParquetSink:
         self._coarse_buffer: list[dict[str, Any]] = []
         self._anomaly_buffer: list[dict[str, Any]] = []
         self._candidate_packet_buffer: list[dict[str, Any]] = []
+        self._cycle_telemetry_buffer: list[dict[str, Any]] = []
         self._last_flush_mono = time.monotonic()
         self._seq = 0
 
@@ -124,6 +154,7 @@ class BufferedParquetSink:
             len(self._coarse_buffer)
             + len(self._anomaly_buffer)
             + len(self._candidate_packet_buffer)
+            + len(self._cycle_telemetry_buffer)
         )
         if total_rows == 0:
             return False
@@ -221,6 +252,35 @@ class BufferedParquetSink:
             if self._should_auto_flush():
                 await self._flush_locked()
 
+    async def enqueue_cycle_telemetry(self, record: CycleTelemetryRecord) -> None:
+        """Buffer a CycleTelemetryRecord row and flush automatically if thresholds hit."""
+        row = {
+            "ts": _normalize_utc(record.ts),
+            "cycle_number": int(record.cycle_number),
+            "cycle_duration_s": float(record.cycle_duration_s),
+            "is_discovery_cycle": bool(record.is_discovery_cycle),
+            "coarse_quotes_count": int(record.coarse_quotes_count),
+            "stage1_noise_pools_filtered": int(record.stage1_noise_pools_filtered),
+            "stage1_paths_count": int(record.stage1_paths_count),
+            "stage2_evaluated_count": int(record.stage2_evaluated_count),
+            "edge_cache_hits": int(record.edge_cache_hits),
+            "edge_cache_misses": int(record.edge_cache_misses),
+            "edge_cache_hit_rate": float(record.edge_cache_hit_rate),
+            "tier_a_count": int(record.tier_a_count),
+            "tier_b_count": int(record.tier_b_count),
+            "watchlist_count": int(record.watchlist_count),
+            "quarantined_count": int(record.quarantined_count),
+            "rejected_count": int(record.rejected_count),
+            "ai_calls_count": int(record.ai_calls_count),
+            "alerts_dispatched": int(record.alerts_dispatched),
+            "collector_error_count": int(record.collector_error_count),
+            "wallet_verified_json": record.wallet_verified_json,
+        }
+        async with self._lock:
+            self._cycle_telemetry_buffer.append(row)
+            if self._should_auto_flush():
+                await self._flush_locked()
+
     def peek_coarse_quotes(self) -> list[dict[str, Any]]:
         """Return a shallow snapshot of unflushed coarse quote rows."""
         return list(self._coarse_buffer)
@@ -232,6 +292,10 @@ class BufferedParquetSink:
     def peek_candidate_packets(self) -> list[dict[str, Any]]:
         """Return a shallow snapshot of unflushed candidate packet rows."""
         return list(self._candidate_packet_buffer)
+
+    def peek_cycle_telemetry(self) -> list[dict[str, Any]]:
+        """Return a shallow snapshot of unflushed cycle telemetry rows."""
+        return list(self._cycle_telemetry_buffer)
 
     def _write_partitioned_table(
         self,
@@ -268,6 +332,7 @@ class BufferedParquetSink:
         coarse_rows = self._coarse_buffer
         anomaly_rows = self._anomaly_buffer
         packet_rows = self._candidate_packet_buffer
+        telemetry_rows = self._cycle_telemetry_buffer
 
         written: list[Path] = []
         if coarse_rows:
@@ -291,6 +356,13 @@ class BufferedParquetSink:
                 )
             )
             self._candidate_packet_buffer = []
+        if telemetry_rows:
+            written.extend(
+                self._write_partitioned_table(
+                    "cycle_telemetry", telemetry_rows, CYCLE_TELEMETRY_ARROW_SCHEMA
+                )
+            )
+            self._cycle_telemetry_buffer = []
 
         self._last_flush_mono = time.monotonic()
         return written
