@@ -82,6 +82,8 @@ thresholds:
   leg_slippage_guard_bps: 100
   max_ai_candidates_per_cycle: 5
   max_cycle_gap_s: 180.0
+  min_sane_price_usd: 1.0e-12
+  max_stage1_dex_cex_price_ratio: 100.0
   core_hub_symbols:
     - "USDT"
     - "USDC"

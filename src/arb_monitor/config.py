@@ -1,7 +1,8 @@
 """Pydantic-settings configuration loader with YAML and ARB_MONITOR__ env overrides."""
 
+import os
+from collections.abc import Mapping
 from pathlib import Path
-
 from typing import Literal
 
 import yaml
@@ -57,6 +58,8 @@ class ThresholdsConfig(BaseModel):
     leg_slippage_guard_bps: int = 100
     max_ai_candidates_per_cycle: int = 5
     max_cycle_gap_s: float = 180.0
+    min_sane_price_usd: float = 1e-12
+    max_stage1_dex_cex_price_ratio: float = 100.0
     core_hub_symbols: list[str] = Field(
         default_factory=lambda: [
             "USDT",
@@ -193,6 +196,31 @@ class AppSettings(BaseSettings):
 
     @classmethod
     def from_yaml(cls, path: Path) -> "AppSettings":
-        """Load settings from a YAML file while preserving ARB_MONITOR__ env overrides."""
+        """Load settings from a YAML file while preserving ARB_MONITOR__ and per-CEX env overrides."""
         raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        return cls(**raw)
+        settings = cls(**raw)
+        return settings.model_copy(
+            update={"cexs": hydrate_cex_credentials_from_env(settings.cexs)}
+        )
+
+
+def hydrate_cex_credentials_from_env(
+    cexs: list[CEXVenueConfig],
+    environ: Mapping[str, str] | None = None,
+) -> list[CEXVenueConfig]:
+    """Override per-CEX read-only credentials from ARB_MONITOR_CEX_{VENUE}_* env vars."""
+    env = os.environ if environ is None else environ
+    hydrated: list[CEXVenueConfig] = []
+    for cex in cexs:
+        prefix = f"ARB_MONITOR_CEX_{cex.id.upper()}_"
+        updates: dict[str, str] = {}
+        for suffix, field_name in (
+            ("API_KEY", "api_key"),
+            ("API_SECRET", "api_secret"),
+            ("PASSWORD", "password"),
+        ):
+            val = env.get(f"{prefix}{suffix}")
+            if val is not None and val.strip():
+                updates[field_name] = val.strip()
+        hydrated.append(cex.model_copy(update=updates) if updates else cex.model_copy())
+    return hydrated

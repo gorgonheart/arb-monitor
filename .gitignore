@@ -1,6 +1,9 @@
 data/
 .tmp-pytest/
 .superpowers/
+reports/
+config/settings.local.yaml
+.env
 __pycache__/
 *.pyc
 *.pyo
