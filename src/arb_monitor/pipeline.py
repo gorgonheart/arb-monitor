@@ -1983,7 +1983,7 @@ class MonitorPipeline:
                         if collector is not None
                         else True
                     )
-                    if vol_verified:
+                    if usd_book is not None and vol_verified:
                         cache.cex_vol_15m[key] = vol_15m
                 elif kind == "dex":
                     cache.dex_ladders[key] = res
@@ -2239,7 +2239,7 @@ class MonitorPipeline:
             raw_ladder = sorted({float(u) for u in thresholds.ladder_sizes_usd if float(u) > 0.0})
             eval_ladder = (
                 sorted(set(raw_ladder) | {path_withdraw_cap})
-                if path_withdraw_cap is not None
+                if path_withdraw_cap is not None and raw_ladder and path_withdraw_cap < max(raw_ladder)
                 else raw_ladder
             )
             all_sims = simulate_multihop_ladder(

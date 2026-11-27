@@ -22,6 +22,7 @@ from arb_monitor.engine.path_graph import discover_multihop_paths
 from arb_monitor.mapping.chain_normalizer import ChainRegistry
 from arb_monitor.models.asset import VenueAssetMapping
 from arb_monitor.models.market import CoarseQuote, DexQuoteLadder, DexQuoteTier
+from arb_monitor.models.path import CandidatePath, PathLegSpec
 from arb_monitor.notifier import WebhookNotifier
 from arb_monitor.pipeline import MonitorPipeline
 from arb_monitor.state import AnomalyFSM
@@ -539,10 +540,11 @@ def test_discover_multihop_paths_applies_venue_transfer_timings() -> None:
     assert arb_wd and all(leg.estimated_seconds == 90 for leg in arb_wd)
 
 
-@pytest.mark.asyncio
-async def test_pipeline_aster_unverified_tier_b_withdraw_cap_vol_preservation_and_telemetry(
+async def _run_aster_pipeline_for_cap(
     tmp_path: Path,
-) -> None:
+    *,
+    hourly_withdraw_cap_usd: float,
+) -> tuple[dict[str, Any], CEXCollector, DuckDBRepository]:
     reg = ChainRegistry.from_yaml(Path("config/chain_registry.yaml"))
     bsc_tok = "0x2222222222222222222222222222222222222222"
     bsc_usdt = "0x55d398326f99059ff775485246999027b3197955"
@@ -558,7 +560,7 @@ async def test_pipeline_aster_unverified_tier_b_withdraw_cap_vol_preservation_an
                 taker_fee=0.001,
                 default_deposit_s=60,
                 default_withdraw_s=120,
-                hourly_withdraw_cap_usd=1000.0,
+                hourly_withdraw_cap_usd=hourly_withdraw_cap_usd,
             ),
             CEXVenueConfig(
                 id="binance",
@@ -764,7 +766,14 @@ async def test_pipeline_aster_unverified_tier_b_withdraw_cap_vol_preservation_an
     snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
     pkts = snapshot["all_candidates"]
     assert len(pkts) >= 1
-    pkt = pkts[0]
+    return pkts[0], aster_col, repo
+
+
+@pytest.mark.asyncio
+async def test_pipeline_aster_unverified_tier_b_withdraw_cap_vol_preservation_and_telemetry(
+    tmp_path: Path,
+) -> None:
+    pkt, aster_col, repo = await _run_aster_pipeline_for_cap(tmp_path, hourly_withdraw_cap_usd=1000.0)
 
     assert pkt["handoff_tier"] == "TIER_B_AI_AUDIT_FIRST"
     assert "UNVERIFIED_WALLET_STATUS" in pkt["risk_profile"]["execution_risk_flags"]
@@ -782,3 +791,243 @@ async def test_pipeline_aster_unverified_tier_b_withdraw_cap_vol_preservation_an
     wallet_json = json.loads(telemetry_rows[-1]["wallet_verified_json"])
     assert wallet_json["aster"]["venue_class"] == "HYBRID_DEX"
     assert wallet_json["binance"]["venue_class"] == "CEX"
+
+
+@pytest.mark.asyncio
+async def test_pipeline_aster_withdraw_cap_above_ladder_does_not_expand_eval_ladder(
+    tmp_path: Path,
+) -> None:
+    reg = ChainRegistry.from_yaml(Path("config/chain_registry.yaml"))
+    bsc_tok = "0x2222222222222222222222222222222222222222"
+
+    settings = AppSettings(
+        cexs=[
+            CEXVenueConfig(
+                id="aster",
+                ccxt_id="aster",
+                venue_class="HYBRID_DEX",
+                requires_auth=False,
+                enabled=True,
+                taker_fee=0.001,
+                default_deposit_s=60,
+                default_withdraw_s=120,
+                hourly_withdraw_cap_usd=100_000.0,
+            ),
+            CEXVenueConfig(
+                id="binance",
+                ccxt_id="binance",
+                venue_class="CEX",
+                requires_auth=True,
+                enabled=True,
+                taker_fee=0.001,
+            ),
+        ],
+        enabled_chains=["eip155:56"],
+    )
+    settings.storage.data_dir = str(tmp_path)
+    settings.thresholds.ladder_sizes_usd = [100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0]
+    settings.thresholds.min_net_profit_usd = 5.0
+
+    mappings = [
+        VenueAssetMapping(
+            canonical_id="cap-tok",
+            venue_type="CEX",
+            venue_name="aster",
+            venue_symbol="CAP",
+            base_symbol="CAP",
+            chain_id="eip155:56",
+            contract_address=bsc_tok,
+            decimals=18,
+            deposit_enabled=True,
+            withdraw_enabled=True,
+            wallet_status_verified=False,
+        ),
+        VenueAssetMapping(
+            canonical_id="cap-tok",
+            venue_type="CEX",
+            venue_name="binance",
+            venue_symbol="CAP",
+            base_symbol="CAP",
+            chain_id="eip155:56",
+            contract_address=bsc_tok,
+            decimals=18,
+            deposit_enabled=True,
+            withdraw_enabled=True,
+            wallet_status_verified=True,
+        ),
+    ]
+
+    class _AsterCexStub:
+        async def fetch_currencies(self) -> dict[str, Any]:
+            return {}
+
+        async def load_markets(self) -> dict[str, Any]:
+            return {}
+
+        async def fetch_tickers(self, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            return {"CAP/USDT": {"last": 1.00, "bid": 1.00, "ask": 1.00, "quoteVolume": 2_000_000.0}}
+
+        async def fetch_order_book(self, symbol: str, limit: int = 50) -> dict[str, Any]:
+            return {"bids": [[1.00, 200_000.0]], "asks": [[1.00, 200_000.0]]}
+
+        async def fetch_trades(self, symbol: str) -> list[dict[str, Any]]:
+            raise ccxt.ArgumentsRequired("private")
+
+        async def fetch_ohlcv(self, symbol: str, timeframe: str = "15m", limit: int = 2) -> list[list[Any]]:
+            raise ccxt.NotSupported("no ohlcv")
+
+        async def close(self) -> None:
+            return None
+
+    class _BinanceCexStub:
+        async def fetch_currencies(self) -> dict[str, Any]:
+            return {}
+
+        async def load_markets(self) -> dict[str, Any]:
+            return {}
+
+        async def fetch_tickers(self) -> dict[str, Any]:
+            return {"CAP/USDT": {"last": 1.20, "bid": 1.20, "ask": 1.20, "quoteVolume": 2_000_000.0}}
+
+        async def fetch_order_book(self, symbol: str, limit: int = 50) -> dict[str, Any]:
+            return {"bids": [[1.20, 200_000.0]], "asks": [[1.20, 200_000.0]]}
+
+        async def fetch_trades(self, symbol: str) -> list[dict[str, Any]]:
+            return [{"timestamp": int((NOW - timedelta(minutes=2)).timestamp() * 1000), "price": 1.20, "amount": 500_000.0}]
+
+        async def close(self) -> None:
+            return None
+
+    empty_client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json={})))
+    sink = BufferedParquetSink(tmp_path)
+    repo = DuckDBRepository(tmp_path, sink=sink)
+    aster_col = CEXCollector(
+        settings.cexs[0], exchange_client=_AsterCexStub(), chain_registry=reg, retry_wait_min_s=0.0, retry_wait_max_s=0.0
+    )
+    binance_col = CEXCollector(
+        settings.cexs[1], exchange_client=_BinanceCexStub(), chain_registry=reg, retry_wait_min_s=0.0, retry_wait_max_s=0.0
+    )
+
+    async def _mappings() -> list[VenueAssetMapping]:
+        return mappings
+
+    pipeline = MonitorPipeline(
+        settings=settings,
+        chain_registry=reg,
+        cex_collectors=[aster_col, binance_col],
+        dex_screener=DexScreenerCollector(client=empty_client),
+        dex_quote=DexQuoteCollector(client=empty_client),
+        bridge_collector=LifiBridgeCollector(client=empty_client),
+        goplus_collector=GoPlusSecurityCollector(client=empty_client),
+        sink=sink,
+        repo=repo,
+        fsm=AnomalyFSM(settings.fsm),
+        ai_analyst=AIAnalyst(settings.llm.model_copy(update={"enabled": False})),
+        webhook_notifier=WebhookNotifier(WebhookConfig()),
+        mapping_fetcher=_mappings,
+        clock=lambda: NOW,
+    )
+
+    await pipeline.run_cycle(now_ts=NOW)
+    summary = await pipeline.run_cycle(now_ts=NOW + timedelta(minutes=1))
+    await pipeline.close()
+
+    assert summary.handoff_snapshot_path is not None
+    snapshot = json.loads(Path(summary.handoff_snapshot_path).read_text(encoding="utf-8"))
+    pkts = [p for p in snapshot["all_candidates"] if p["route_type"] == "CEX_CEX"]
+    assert len(pkts) >= 1
+    pkt = pkts[0]
+
+    assert pkt["optimal_capital_usd"] <= 5000.0
+    assert pkt["max_viable_capital_usd"] <= 5000.0
+    assert "VENUE_HOURLY_WITHDRAW_CAP" not in pkt["risk_profile"]["execution_risk_flags"]
+    wd_legs = [leg for leg in pkt["legs"] if leg["kind"] == "ONCHAIN_WITHDRAW"]
+    assert wd_legs and "hourly_withdraw_cap_usd=100000" in wd_legs[0]["guard_note"]
+
+
+@pytest.mark.asyncio
+async def test_prefetch_edge_cache_skips_vol15m_when_orderbook_fetch_fails(tmp_path: Path) -> None:
+    reg = ChainRegistry.from_yaml(Path("config/chain_registry.yaml"))
+    settings = AppSettings(
+        cexs=[
+            CEXVenueConfig(
+                id="aster",
+                ccxt_id="aster",
+                venue_class="HYBRID_DEX",
+                requires_auth=False,
+                enabled=True,
+                taker_fee=0.001,
+            ),
+        ],
+        enabled_chains=["eip155:56"],
+    )
+    settings.storage.data_dir = str(tmp_path)
+
+    class _NoopExchangeStub:
+        async def close(self) -> None:
+            return None
+
+    sink = BufferedParquetSink(tmp_path)
+    repo = DuckDBRepository(tmp_path, sink=sink)
+    aster_col = CEXCollector(
+        settings.cexs[0],
+        exchange_client=_NoopExchangeStub(),
+        chain_registry=reg,
+        retry_wait_min_s=0.0,
+        retry_wait_max_s=0.0,
+    )
+
+    async def _raise_depth(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("boom during depth fetch")
+
+    aster_col.fetch_raw_orderbook_and_vol15m = _raise_depth  # type: ignore[method-assign]
+    empty_client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json={})))
+    pipeline = MonitorPipeline(
+        settings=settings,
+        chain_registry=reg,
+        cex_collectors=[aster_col],
+        dex_screener=DexScreenerCollector(client=empty_client),
+        dex_quote=DexQuoteCollector(client=empty_client),
+        bridge_collector=LifiBridgeCollector(client=empty_client),
+        goplus_collector=GoPlusSecurityCollector(client=empty_client),
+        sink=sink,
+        repo=repo,
+        fsm=AnomalyFSM(settings.fsm),
+        ai_analyst=AIAnalyst(settings.llm.model_copy(update={"enabled": False})),
+        webhook_notifier=WebhookNotifier(WebhookConfig()),
+        clock=lambda: NOW,
+    )
+
+    path = CandidatePath(
+        ts=NOW,
+        target_canonical_id="fail-tok",
+        target_symbol="FAIL",
+        route_type="CEX_CEX",
+        path_signature="aster:FAIL/USDT->fail",
+        path_summary="aster FAIL/USDT",
+        legs=[
+            PathLegSpec(
+                step=0,
+                kind="CEX_SPOT_SELL",
+                venue="aster",
+                pair_or_route="FAIL/USDT",
+                in_asset_id="fail-tok",
+                out_asset_id="tether",
+                in_symbol="FAIL",
+                out_symbol="USDT",
+            )
+        ],
+        hop_count=1,
+        leg_count=1,
+        estimated_total_duration_s=10,
+        coarse_net_spread_pct=0.5,
+        raw_spread_pct=0.6,
+        entry_venue="aster",
+        exit_venue="aster",
+    )
+
+    edge_cache = await pipeline._prefetch_edge_cache([path], [], NOW)
+    await pipeline.close()
+
+    assert ("aster", "FAIL/USDT") not in edge_cache.cex_books_usd
+    assert ("aster", "FAIL/USDT") not in edge_cache.cex_vol_15m
