@@ -1783,8 +1783,11 @@ class MonitorPipeline:
 
         price_by_cid: dict[str, float] = {}
         for q in coarse_quotes:
-            if q.price_usd > 0.0 and q.canonical_id not in price_by_cid:
-                price_by_cid[q.canonical_id] = q.price_usd
+            eff_px = q.ask_usd if (q.ask_usd is not None and q.ask_usd > 0.0) else q.price_usd
+            if eff_px >= 1e-12:
+                prev = price_by_cid.get(q.canonical_id)
+                if prev is None or eff_px < prev:
+                    price_by_cid[q.canonical_id] = eff_px
 
         anchor_usd = sorted({float(u) for u in thresholds.quote_anchor_sizes_usd if u > 0.0})
         if not anchor_usd:
@@ -1813,8 +1816,11 @@ class MonitorPipeline:
                         q_rate = _derive_quote_usd_rate(leg.pair_or_route, rates, coarse_quotes)
                         if q_rate <= 0.0:
                             q_rate = 1.0
+                        traded_cid = (
+                            leg.out_asset_id if leg.kind == "CEX_SPOT_BUY" else leg.in_asset_id
+                        )
                         cex_map = self._find_cex_mapping(
-                            path.target_canonical_id, leg.venue, leg.chain_id
+                            traded_cid, leg.venue, leg.chain_id
                         )
                         mult = cex_map.unit_multiplier if cex_map is not None else Decimal("1")
                         cex_requests[cex_key] = (leg.venue, leg.pair_or_route, q_rate, mult)

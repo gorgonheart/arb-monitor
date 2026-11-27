@@ -152,3 +152,92 @@ async def test_incremental_wallet_sync_overlay(tmp_path: Path) -> None:
     assert popcat_gate.deposit_enabled is False
     assert popcat_gate.withdraw_fee_tokens == pytest.approx(2.0)
     assert popcat_gate.min_withdraw_tokens == pytest.approx(10.0)
+
+
+@pytest.mark.asyncio
+async def test_prefetch_edge_cache_isolates_hub_multiplier_and_uses_min_buy_price(tmp_path: Path) -> None:
+    from decimal import Decimal
+    from arb_monitor.models.asset import VenueAssetMapping
+    from arb_monitor.models.market import CoarseQuote
+    from arb_monitor.models.path import CandidatePath, PathLegSpec
+
+    settings = AppSettings.from_yaml(CONFIG_PATH)
+    settings.storage.data_dir = str(tmp_path)
+    pipeline = FixturePipelineFactory.build(
+        settings=settings,
+        bundle_path=MULTIHOP_BUNDLE_PATH,
+        repo_root=REPO_ROOT,
+    )
+    now = datetime(2026, 11, 27, 19, 25, 0, tzinfo=timezone.utc)
+    pipeline.mappings = [
+        VenueAssetMapping(
+            canonical_id="solana", venue_type="CEX", venue_name="binance",
+            venue_symbol="SOL/USDT", base_symbol="SOL", unit_multiplier=Decimal("1"),
+            chain_id="solana:mainnet", contract_address="So11111111111111111111111111111111111111112",
+            decimals=9,
+        ),
+        VenueAssetMapping(
+            canonical_id="pepe", venue_type="CEX", venue_name="binance",
+            venue_symbol="1000PEPE/USDT", base_symbol="PEPE", unit_multiplier=Decimal("1000"),
+            chain_id="solana:mainnet", contract_address="PepeMint11111111111111111111111111111111111",
+            decimals=6,
+        ),
+    ]
+
+    captured_mults: dict[str, Decimal] = {}
+    captured_sell_anchors: list[float] = []
+
+    async def fake_cex_depth(venue, pair, q_rate, mult, ts):
+        captured_mults[pair] = mult
+        return None, None, 0.0
+
+    async def fake_dex_pair(c_info, *, from_token, from_decimals, to_token, to_decimals, anchor_inputs, side):
+        if side == "SELL":
+            captured_sell_anchors.extend(anchor_inputs)
+        return None
+
+    pipeline._safe_fetch_cex_raw_depth = fake_cex_depth  # type: ignore[method-assign]
+    pipeline._safe_fetch_dex_pair = fake_dex_pair  # type: ignore[method-assign]
+
+    # Put HIGH sell price ($2.00) BEFORE LOW buy price ($1.00) in coarse_quotes
+    coarse_quotes = [
+        CoarseQuote(
+            ts=now, canonical_id="pepe", symbol="PEPE", venue_type="CEX",
+            venue_name="binance", venue_key="binance", pool_or_pair="1000PEPE/USDT",
+            price_usd=2.0, bid_usd=2.0, ask_usd=2.0, volume_24h_usd=500000.0,
+        ),
+        CoarseQuote(
+            ts=now, canonical_id="pepe", symbol="PEPE", venue_type="DEX",
+            venue_name="raydium", venue_key="raydium:solana:mainnet", chain_id="solana:mainnet",
+            pool_or_pair="pool1", price_usd=1.0, bid_usd=1.0, ask_usd=1.0,
+            volume_24h_usd=500000.0, liquidity_usd=100000.0,
+        ),
+    ]
+    path = CandidatePath(
+        ts=now, target_canonical_id="pepe", target_symbol="PEPE", route_type="MULTI_HOP",
+        path_signature="sig_mult_test", path_summary="USDT->SOL->PEPE->USDC",
+        legs=[
+            PathLegSpec(
+                step=1, kind="CEX_SPOT_BUY", venue="binance", pair_or_route="SOL/USDT",
+                in_asset_id="usdt", out_asset_id="solana", in_symbol="USDT", out_symbol="SOL",
+            ),
+            PathLegSpec(
+                step=2, kind="DEX_SWAP", venue="raydium", chain_id="solana:mainnet",
+                pair_or_route="PEPE->USDC", in_asset_id="pepe", out_asset_id="usdc",
+                in_symbol="PEPE", out_symbol="USDC",
+                in_contract="PepeMint11111111111111111111111111111111111",
+                out_contract="EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+                in_decimals=6, out_decimals=6,
+            ),
+        ],
+        hop_count=2, leg_count=2, estimated_total_duration_s=10,
+        coarse_net_spread_pct=0.95, raw_spread_pct=1.0,
+        entry_venue="binance", exit_venue="raydium:solana:mainnet",
+    )
+
+    await pipeline._prefetch_edge_cache([path], coarse_quotes, now)
+    await pipeline.close()
+
+    assert captured_mults["SOL/USDT"] == Decimal("1")
+    # $5000 bought at min price $1.00 = 5000 tokens; max Wave 2 anchor must exceed 5000
+    assert max(captured_sell_anchors) > 5000.0
