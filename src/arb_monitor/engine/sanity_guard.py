@@ -25,19 +25,24 @@ def detect_price_dislocation_suspect(
 
     ratio = max(buy_price_usd, sell_price_usd) / min(buy_price_usd, sell_price_usd)
     flags: list[str] = []
+    is_tokenized_stock = "tokenized-stock" in canonical_id.lower()
 
     is_split_multiple = any(
         abs(ratio - factor) / factor <= 0.06 for factor in _CANONICAL_SPLIT_FACTORS
     )
     if is_split_multiple and (
-        not wallet_status_verified
-        or "tokenized-stock" in canonical_id.lower()
-        or sell_vol_15m_usd <= 0.0
+        not wallet_status_verified or is_tokenized_stock or sell_vol_15m_usd <= 0.0
     ):
         flags.append("CORP_ACTION_SPLIT_SUSPECT")
 
     if ratio >= 5.0 and not wallet_status_verified:
         flags.append("EXTREME_UNVERIFIED_OUTLIER")
+
+    # Bid/ask snapshots drift the ratio off an exact split multiple (SNDKB measured 7.4x-8.0x
+    # across cycles), so a tokenized stock showing a >=5x CEX/DEX gap is a unit/transfer
+    # mismatch until proven otherwise — never a face-value arbitrage.
+    if is_tokenized_stock and ratio >= 5.0:
+        flags.append("TOKENIZED_STOCK_UNIT_MISMATCH")
 
     return flags
 

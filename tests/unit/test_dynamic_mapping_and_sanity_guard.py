@@ -92,6 +92,19 @@ def test_split_dislocation_and_mev_exposure_guards():
         sell_vol_15m_usd=92072.0,
     )
     assert "CORP_ACTION_SPLIT_SUSPECT" in eight_x_flags
+    assert "TOKENIZED_STOCK_UNIT_MISMATCH" in eight_x_flags
+
+    # Bid/ask drift pulled the live ratio to ~7.4x, outside the +-6% band around 8x; the
+    # tokenized-stock cap must still quarantine it.
+    drifted_flags = detect_price_dislocation_suspect(
+        80.34,
+        596.0,
+        canonical_id="sandisk-bstocks-tokenized-stock",
+        wallet_status_verified=True,
+        sell_vol_15m_usd=92072.0,
+    )
+    assert "TOKENIZED_STOCK_UNIT_MISMATCH" in drifted_flags
+    assert "CORP_ACTION_SPLIT_SUSPECT" not in drifted_flags
 
     mev_lvl, mev_notes = estimate_mev_exposure(
         capital_usd=2500.0,
