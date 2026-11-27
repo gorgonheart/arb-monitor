@@ -5,7 +5,7 @@ cexs:
     enabled: true
     taker_fee: 0.001
     rate_limit_rps: 5.0
-    timeout_s: 10.0
+    timeout_s: 20.0
 
   - id: "okx"
     ccxt_id: "okx"
@@ -13,7 +13,7 @@ cexs:
     enabled: true
     taker_fee: 0.001
     rate_limit_rps: 5.0
-    timeout_s: 10.0
+    timeout_s: 20.0
 
   - id: "gate"
     ccxt_id: "gateio"
@@ -21,7 +21,7 @@ cexs:
     enabled: true
     taker_fee: 0.002
     rate_limit_rps: 5.0
-    timeout_s: 10.0
+    timeout_s: 30.0
 
   - id: "mexc"
     ccxt_id: "mexc"
@@ -29,7 +29,7 @@ cexs:
     enabled: true
     taker_fee: 0.001
     rate_limit_rps: 5.0
-    timeout_s: 10.0
+    timeout_s: 20.0
 
 enabled_chains:
   - "solana:mainnet"
@@ -100,3 +100,6 @@ scheduler:
   poll_interval_s: 60.0
   wallet_refresh_s: 300.0
   chain_registry_path: "config/chain_registry.yaml"
+  dex_whitelist_mode: "active"
+  dex_whitelist_refresh_minutes: 30.0
+  dex_whitelist_hysteresis_ratio: 0.5

@@ -117,5 +117,14 @@ async def async_main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
+def configure_event_loop_policy() -> None:
+    """Use SelectorEventLoop on Windows so aiohttp/aiodns works in CCXT."""
+    if sys.platform == "win32" and hasattr(asyncio, "WindowsSelectorEventLoopPolicy"):
+        policy = asyncio.get_event_loop_policy()
+        if not isinstance(policy, asyncio.WindowsSelectorEventLoopPolicy):
+            asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
+
 if __name__ == "__main__":
+    configure_event_loop_policy()
     raise SystemExit(asyncio.run(async_main()))

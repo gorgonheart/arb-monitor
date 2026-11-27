@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+from typing import Literal
+
 import yaml
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
@@ -83,11 +85,14 @@ class WebhookConfig(BaseModel):
 
 
 class SchedulerConfig(BaseModel):
-    """Main loop intervals and registry file path."""
+    """Main loop intervals, DEX whitelist policy, and registry file path."""
 
     poll_interval_s: float = 60.0
     wallet_refresh_s: float = 300.0
     chain_registry_path: str = "config/chain_registry.yaml"
+    dex_whitelist_mode: Literal["all", "reachable", "active"] = "active"
+    dex_whitelist_refresh_minutes: float = 30.0
+    dex_whitelist_hysteresis_ratio: float = 0.5
 
 
 class AggregatorsConfig(BaseModel):

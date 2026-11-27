@@ -263,6 +263,9 @@ class MonitorPipeline:
         self.mapping_path = Path(self.sink.base_dir) / "mapping" / "asset_mapping.parquet"
         self.mappings: list[VenueAssetMapping] = []
         self._last_mapping_refresh: datetime | None = None
+        self._dex_active_whitelist: set[tuple[str, str]] | None = None
+        self._dex_whitelist_refreshed_at: datetime | None = None
+        self._dex_whitelist_mappings_sig: tuple[int, str | None, str | None] | None = None
         self._cycle_count = 0
         self._logger = structlog.get_logger().bind(component="monitor_pipeline")
 
@@ -286,7 +289,13 @@ class MonitorPipeline:
         cex_collectors = [
             CEXCollector(
                 cfg=cex_cfg.model_copy(
-                    update={"proxy": cex_cfg.proxy if cex_cfg.proxy is not None else default_proxy}
+                    update={
+                        "proxy": (
+                            cex_cfg.proxy
+                            if cex_cfg.proxy is not None
+                            else (proxies.get(cex_cfg.id) or default_proxy)
+                        )
+                    }
                 ),
                 wallet_refresh_s=settings.scheduler.wallet_refresh_s,
                 chain_registry=chain_registry,
@@ -302,7 +311,10 @@ class MonitorPipeline:
             zerox_api_key=settings.aggregators.zerox_api_key,
             oneinch_api_key=settings.aggregators.oneinch_api_key,
             lifi_api_key=settings.aggregators.lifi_api_key,
-            proxy=proxies.get("jupiter") or proxies.get("lifi") or default_proxy,
+            proxy=proxies.get("dex_quote")
+            or proxies.get("jupiter")
+            or proxies.get("lifi")
+            or default_proxy,
         )
         bridge_collector = LifiBridgeCollector(
             api_key=settings.aggregators.lifi_api_key,
@@ -365,77 +377,25 @@ class MonitorPipeline:
         venue_pairs: dict[str, dict[str, list[str]]] = {}
 
         async with (
-            httpx.AsyncClient(proxy=cg_proxy, timeout=20.0) as cg_client,
-            httpx.AsyncClient(proxy=lifi_proxy, timeout=20.0) as lifi_client,
+            httpx.AsyncClient(proxy=cg_proxy, timeout=30.0) as cg_client,
+            httpx.AsyncClient(proxy=lifi_proxy, timeout=30.0) as lifi_client,
         ):
-            try:
-                cg_coins = await asyncio.wait_for(
-                    fetch_coingecko_coins_list(cg_client),
-                    timeout=20.0,
-                )
-            except Exception as exc:
-                self._logger.warning("stage0_coingecko_coins_failed", error=str(exc))
-
-            try:
-                lifi_tokens = await asyncio.wait_for(
-                    fetch_lifi_tokens(
-                        lifi_client,
-                        self.chain_registry,
-                        self.settings.enabled_chains,
-                    ),
-                    timeout=20.0,
-                )
-            except Exception as exc:
-                self._logger.warning("stage0_lifi_tokens_failed", error=str(exc))
-
-            for collector in self.cex_collectors:
-                venue_id = collector.cfg.id
+            async def _fetch_cg_task() -> None:
+                nonlocal cg_coins
                 try:
-                    payload = await collector.fetch_currencies_guarded()
-                    if isinstance(payload, dict):
-                        cex_networks.extend(
-                            parse_ccxt_currencies(venue_id, payload, self.chain_registry)
-                        )
-                except Exception as exc:
-                    self._logger.warning(
-                        "stage0_fetch_currencies_failed", venue=venue_id, error=str(exc)
+                    cg_coins = await asyncio.wait_for(
+                        fetch_coingecko_coins_list(cg_client),
+                        timeout=30.0,
                     )
-
-                try:
-                    markets = await collector.load_markets_guarded()
-                    if isinstance(markets, dict):
-                        vmap: dict[str, list[str]] = {}
-                        for sym, market in markets.items():
-                            if not isinstance(market, dict):
-                                continue
-                            if (
-                                market.get("active") is False
-                                or market.get("spot") is False
-                                or ":" in sym
-                                or market.get("swap")
-                                or market.get("future")
-                            ):
-                                continue
-                            base = str(market.get("base") or "").strip().upper()
-                            quote = str(market.get("quote") or "").strip().upper()
-                            if not base or quote not in _DEFAULT_QUOTE_PRIORITY:
-                                continue
-                            pair_list = vmap.setdefault(base, [])
-                            if sym not in pair_list:
-                                pair_list.append(sym)
-                        for base, pair_list in vmap.items():
-                            pair_list.sort(
-                                key=lambda p: _DEFAULT_QUOTE_PRIORITY.index(p.split("/", 1)[1].upper())
-                                if "/" in p and p.split("/", 1)[1].upper() in _DEFAULT_QUOTE_PRIORITY
-                                else len(_DEFAULT_QUOTE_PRIORITY)
-                            )
-                        venue_pairs[venue_id] = vmap
                 except Exception as exc:
-                    self._logger.warning(
-                        "stage0_load_markets_failed", venue=venue_id, error=str(exc)
-                    )
+                    self._logger.warning("stage0_coingecko_coins_failed", error=str(exc))
 
-                if collector.cfg.coingecko_exchange_id:
+                for idx, collector in enumerate(self.cex_collectors):
+                    if not collector.cfg.coingecko_exchange_id:
+                        continue
+                    venue_id = collector.cfg.id
+                    if idx > 0:
+                        await asyncio.sleep(0.5)
                     try:
                         tickers = await asyncio.wait_for(
                             fetch_coingecko_exchange_tickers(
@@ -443,7 +403,7 @@ class MonitorPipeline:
                                 venue_name=venue_id,
                                 cg_exchange_id=collector.cfg.coingecko_exchange_id,
                             ),
-                            timeout=20.0,
+                            timeout=30.0,
                         )
                         cg_exchange_tickers.extend(tickers)
                         vmap = venue_pairs.setdefault(venue_id, {})
@@ -459,6 +419,73 @@ class MonitorPipeline:
                         self._logger.warning(
                             "stage0_cg_tickers_failed", venue=venue_id, error=str(exc)
                         )
+
+            async def _fetch_lifi_task() -> None:
+                nonlocal lifi_tokens
+                try:
+                    lifi_tokens = await asyncio.wait_for(
+                        fetch_lifi_tokens(
+                            lifi_client,
+                            self.chain_registry,
+                            self.settings.enabled_chains,
+                        ),
+                        timeout=30.0,
+                    )
+                except Exception as exc:
+                    self._logger.warning("stage0_lifi_tokens_failed", error=str(exc))
+
+            async def _fetch_cex_task(collector: CEXCollector) -> None:
+                venue_id = collector.cfg.id
+                cur_res, mkts_res = await asyncio.gather(
+                    collector.fetch_currencies_guarded(),
+                    collector.load_markets_guarded(),
+                    return_exceptions=True,
+                )
+                if isinstance(cur_res, BaseException):
+                    self._logger.warning(
+                        "stage0_fetch_currencies_failed", venue=venue_id, error=str(cur_res)
+                    )
+                elif isinstance(cur_res, dict):
+                    cex_networks.extend(
+                        parse_ccxt_currencies(venue_id, cur_res, self.chain_registry)
+                    )
+
+                if isinstance(mkts_res, BaseException):
+                    self._logger.warning(
+                        "stage0_load_markets_failed", venue=venue_id, error=str(mkts_res)
+                    )
+                elif isinstance(mkts_res, dict):
+                    vmap = venue_pairs.setdefault(venue_id, {})
+                    for sym, market in mkts_res.items():
+                        if not isinstance(market, dict):
+                            continue
+                        if (
+                            market.get("active") is False
+                            or market.get("spot") is False
+                            or ":" in sym
+                            or market.get("swap")
+                            or market.get("future")
+                        ):
+                            continue
+                        base = str(market.get("base") or "").strip().upper()
+                        quote = str(market.get("quote") or "").strip().upper()
+                        if not base or quote not in _DEFAULT_QUOTE_PRIORITY:
+                            continue
+                        pair_list = vmap.setdefault(base, [])
+                        if sym not in pair_list:
+                            pair_list.append(sym)
+                    for base, pair_list in vmap.items():
+                        pair_list.sort(
+                            key=lambda p: _DEFAULT_QUOTE_PRIORITY.index(p.split("/", 1)[1].upper())
+                            if "/" in p and p.split("/", 1)[1].upper() in _DEFAULT_QUOTE_PRIORITY
+                            else len(_DEFAULT_QUOTE_PRIORITY)
+                        )
+
+            await asyncio.gather(
+                _fetch_cg_task(),
+                _fetch_lifi_task(),
+                *(_fetch_cex_task(c) for c in self.cex_collectors),
+            )
 
         builder = AssetMappingBuilder(
             chain_registry=self.chain_registry,
@@ -550,6 +577,148 @@ class MonitorPipeline:
                 return m
         return None
 
+    def _mappings_signature(self) -> tuple[int, str | None, str | None]:
+        if not self.mappings:
+            return (0, None, None)
+        return (
+            len(self.mappings),
+            self.mappings[0].canonical_id,
+            self.mappings[-1].contract_address,
+        )
+
+    def _filter_reachable_dex_mappings(
+        self,
+        dex_mappings: Sequence[VenueAssetMapping],
+    ) -> list[VenueAssetMapping]:
+        """Keep only DEX tokens that can form a CEX<->DEX or cross-chain DEX<->DEX route."""
+        enabled_chains = {
+            self.chain_registry.normalize_chain(c) or c for c in self.settings.enabled_chains
+        }
+        cex_keys: set[tuple[str, str, str]] = set()
+        for m in self.mappings:
+            if m.venue_type != "CEX" or m.venue_name not in self._cex_by_id:
+                continue
+            if not m.contract_address.strip() or not (m.deposit_enabled or m.withdraw_enabled):
+                continue
+            if enabled_chains and m.chain_id not in enabled_chains:
+                continue
+            cex_keys.add(
+                (
+                    m.canonical_id,
+                    m.chain_id,
+                    normalize_contract_address(m.chain_id, m.contract_address),
+                )
+            )
+
+        dex_chains_by_canonical: dict[str, set[str]] = {}
+        for m in dex_mappings:
+            if not m.contract_address.strip():
+                continue
+            if enabled_chains and m.chain_id not in enabled_chains:
+                continue
+            dex_chains_by_canonical.setdefault(m.canonical_id, set()).add(m.chain_id)
+
+        reachable: list[VenueAssetMapping] = []
+        for m in dex_mappings:
+            if not m.contract_address.strip():
+                continue
+            if enabled_chains and m.chain_id not in enabled_chains:
+                continue
+            norm_addr = normalize_contract_address(m.chain_id, m.contract_address)
+            if (m.canonical_id, m.chain_id, norm_addr) in cex_keys or len(
+                dex_chains_by_canonical.get(m.canonical_id, ())
+            ) >= 2:
+                reachable.append(m)
+        return reachable
+
+    def _select_stage1_dex_mappings(self, now_ts: datetime) -> tuple[list[VenueAssetMapping], bool]:
+        """Select Stage 1 DEX mappings according to configured two-tier whitelist policy."""
+        all_dex = [m for m in self.mappings if m.venue_type == "DEX"]
+        if not all_dex:
+            return [], False
+
+        mode = self.settings.scheduler.dex_whitelist_mode
+        if mode == "all":
+            return all_dex, False
+
+        reachable = self._filter_reachable_dex_mappings(all_dex)
+        if mode == "reachable":
+            return reachable, False
+
+        sig = self._mappings_signature()
+        if sig != self._dex_whitelist_mappings_sig:
+            self._dex_active_whitelist = None
+            self._dex_whitelist_refreshed_at = None
+            self._dex_whitelist_mappings_sig = sig
+
+        refresh_minutes = self.settings.scheduler.dex_whitelist_refresh_minutes
+        due = (
+            self._dex_active_whitelist is None
+            or self._dex_whitelist_refreshed_at is None
+            or refresh_minutes <= 0.0
+            or (now_ts - self._dex_whitelist_refreshed_at) >= timedelta(minutes=refresh_minutes)
+        )
+        if due:
+            return reachable, True
+
+        active_set = self._dex_active_whitelist or set()
+        selected = [
+            m
+            for m in reachable
+            if (m.chain_id, normalize_contract_address(m.chain_id, m.contract_address))
+            in active_set
+        ]
+        return selected, False
+
+    def _update_dex_active_whitelist(
+        self,
+        quotes: Sequence[CoarseQuote],
+        reachable_dex: Sequence[VenueAssetMapping],
+        now_ts: datetime,
+    ) -> None:
+        """Update active liquid DEX whitelist from a full reachable discovery pass."""
+        dex_quotes = [q for q in quotes if q.venue_type == "DEX"]
+        if not dex_quotes and reachable_dex:
+            # Do not lock out discovery if DexScreener failed completely on this cycle.
+            return
+
+        hysteresis = max(0.0, min(1.0, self.settings.scheduler.dex_whitelist_hysteresis_ratio))
+        min_liq = self.settings.thresholds.min_dex_liquidity_usd * hysteresis
+        min_vol = self.settings.thresholds.min_volume_24h_usd * hysteresis
+
+        cex_overlap: set[tuple[str, str]] = {
+            (m.canonical_id, m.chain_id)
+            for m in self.mappings
+            if m.venue_type == "CEX"
+            and m.venue_name in self._cex_by_id
+            and (m.deposit_enabled or m.withdraw_enabled)
+        }
+
+        liquid_chains_by_canonical: dict[str, set[str]] = {}
+        for q in dex_quotes:
+            if not q.chain_id:
+                continue
+            if (q.liquidity_usd or 0.0) < min_liq or q.volume_24h_usd < min_vol:
+                continue
+            liquid_chains_by_canonical.setdefault(q.canonical_id, set()).add(q.chain_id)
+
+        active: set[tuple[str, str]] = set()
+        for m in reachable_dex:
+            liq_chains = liquid_chains_by_canonical.get(m.canonical_id)
+            if not liq_chains or m.chain_id not in liq_chains:
+                continue
+            if (m.canonical_id, m.chain_id) in cex_overlap or len(liq_chains) >= 2:
+                active.add((m.chain_id, normalize_contract_address(m.chain_id, m.contract_address)))
+
+        self._dex_active_whitelist = active
+        self._dex_whitelist_refreshed_at = now_ts
+        self._logger.info(
+            "stage1_dex_whitelist_updated",
+            total_dex=sum(1 for m in self.mappings if m.venue_type == "DEX"),
+            reachable_dex=len(reachable_dex),
+            active_dex=len(active),
+        )
+
     async def _collect_stage1_quotes(self, now_ts: datetime) -> list[CoarseQuote]:
         tasks: list[tuple[str, Awaitable[list[CoarseQuote]]]] = []
         for collector in self.cex_collectors:
@@ -560,14 +729,13 @@ class MonitorPipeline:
                 )
             )
 
+        selected_dex, is_discovery = self._select_stage1_dex_mappings(now_ts)
         for raw_chain in self.settings.enabled_chains:
             chain_id = self.chain_registry.normalize_chain(raw_chain) or raw_chain
             chain_info = self.chain_registry.get_chain(chain_id)
             if chain_info is None:
                 continue
-            chain_mappings = [
-                m for m in self.mappings if m.venue_type == "DEX" and m.chain_id == chain_id
-            ]
+            chain_mappings = [m for m in selected_dex if m.chain_id == chain_id]
             if not chain_mappings:
                 continue
             tasks.append(
@@ -592,6 +760,9 @@ class MonitorPipeline:
                 )
                 continue
             quotes.extend(res)
+
+        if is_discovery:
+            self._update_dex_active_whitelist(quotes, selected_dex, now_ts)
         return quotes
 
     async def _safe_fetch_cex_depth(
@@ -1318,10 +1489,10 @@ class FixturePipelineFactory:
             if frames
             else datetime.now(timezone.utc)
         )
-        replay_state = {"frame_idx": 0}
+        replay_state = {"frame_idx": 0, "next_clock_idx": 0}
 
         def _clock() -> datetime:
-            idx = replay_state["frame_idx"]
+            idx = replay_state["next_clock_idx"]
             if idx < len(frames):
                 return _ensure_utc(datetime.fromisoformat(frames[idx]["ts"]))
             last_ts = _ensure_utc(datetime.fromisoformat(frames[-1]["ts"]))
@@ -1329,6 +1500,7 @@ class FixturePipelineFactory:
 
         def _before_cycle(cycle_idx: int, _now_ts: datetime) -> None:
             replay_state["frame_idx"] = cycle_idx
+            replay_state["next_clock_idx"] = cycle_idx + 1
 
         def _get_frame_idx() -> int:
             return replay_state["frame_idx"]

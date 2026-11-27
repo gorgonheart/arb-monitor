@@ -1,6 +1,7 @@
 """Stage 0 raw data source models, CCXT currency parser, and async HTTP fetchers."""
 
 from collections.abc import Sequence
+import asyncio
 from typing import Any
 
 import httpx
@@ -190,14 +191,38 @@ def parse_ccxt_currencies(
     return results
 
 
+async def _get_with_429_retry(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    params: dict[str, Any] | None = None,
+    max_429_retries: int = 2,
+    default_wait_s: float = 1.5,
+) -> httpx.Response:
+    """Perform a GET request with bounded backoff on HTTP 429 rate-limit responses."""
+    for attempt in range(max_429_retries + 1):
+        response = await client.get(url, params=params)
+        if response.status_code != 429 or attempt >= max_429_retries:
+            response.raise_for_status()
+            return response
+        retry_after_raw = response.headers.get("Retry-After")
+        wait_s = default_wait_s * (attempt + 1)
+        if retry_after_raw is not None:
+            try:
+                wait_s = min(5.0, max(0.2, float(retry_after_raw)))
+            except ValueError:
+                pass
+        await asyncio.sleep(wait_s)
+    raise RuntimeError("unreachable")
+
+
 async def fetch_coingecko_coins_list(
     client: httpx.AsyncClient,
     base_url: str = "https://api.coingecko.com/api/v3",
 ) -> list[RawCoinGeckoCoin]:
     """Fetch CoinGecko's full coin list with per-platform contract addresses."""
     url = f"{base_url.rstrip('/')}/coins/list"
-    response = await client.get(url, params={"include_platform": "true"})
-    response.raise_for_status()
+    response = await _get_with_429_retry(client, url, params={"include_platform": "true"})
     payload = response.json()
     if not isinstance(payload, list):
         return []
@@ -210,6 +235,7 @@ async def fetch_coingecko_exchange_tickers(
     cg_exchange_id: str,
     base_url: str = "https://api.coingecko.com/api/v3",
     max_pages: int = 3,
+    page_delay_s: float = 0.25,
 ) -> list[RawCoinGeckoExchangeTicker]:
     """Fetch CoinGecko exchange tickers to resolve unauthenticated CEX coin IDs."""
     url = f"{base_url.rstrip('/')}/exchanges/{cg_exchange_id}/tickers"
@@ -217,8 +243,9 @@ async def fetch_coingecko_exchange_tickers(
     seen: set[tuple[str, str, str, str]] = set()
 
     for page in range(1, max_pages + 1):
-        response = await client.get(url, params={"page": page})
-        response.raise_for_status()
+        if page > 1 and page_delay_s > 0.0:
+            await asyncio.sleep(page_delay_s)
+        response = await _get_with_429_retry(client, url, params={"page": page})
         payload = response.json()
         tickers = payload.get("tickers") if isinstance(payload, dict) else None
         if not tickers:
