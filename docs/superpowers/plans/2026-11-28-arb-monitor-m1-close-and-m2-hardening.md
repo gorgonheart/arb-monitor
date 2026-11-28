@@ -28,6 +28,8 @@
   - **Ruling #1**: `MAX_REGULAR_CYCLE_P95_S = 45.0` (pragmatic regular-cycle p95 gate; still optimize latency aggressively).
   - **Ruling #2**: `DEFAULT_REQUIRED_CEX_VENUES = ("binance",)`, `MIN_CEX_VERIFIED_RATIO = 0.0` (Binance-first M1 gate requiring `binance` as `venue_class == "CEX"` with `> 0` verified quoted assets; `HYBRID_DEX` MUST NEVER satisfy the CEX gate).
   - **Ruling #3**: Gradual modular extraction only (`engine/edge_cache.py`, `storage/compaction.py`, `ops/health.py`); zero breaking renames.
+  - **Ruling #4 (Error Budget)**: `MAX_ERROR_CYCLE_RATIO = 0.02`. `zero_fatal_errors_ok` becomes `total_cycles > 0 and error_cycle_ratio <= max_error_cycle_ratio`, where `error_cycles` counts telemetry rows with `collector_error_count > 0`. The field name is retained for backward compatibility; `total_cycles == 0` is still an unconditional fail.
+  - **Ruling #5 (No Stale Grading)**: The pipeline writes `data/mapping/mapping_freshness.json` (`{"stale_venues": [...], "ts": "..."}`) after every Stage 0 rebuild; `generate_shadow_run_report` MUST fail any required venue listed there and surface it in `stale_required_venues`. **Never** add a column to `asset_mapping.parquet` for this.
   - `ThresholdsConfig.max_cycle_gap_s = 300.0`, `SchedulerConfig.goplus_cache_ttl_s = 3600.0`.
   - `OpsHealthConfig`: `enabled = True`, `alert_cooldown_minutes = 15.0`, `dex_outage_cycle_threshold = 3`, `required_cex_venues = ["binance"]`.
 
@@ -39,6 +41,8 @@
 4. **Cross-Cycle GoPlus TTL Cache & Non-Caching of Transient `None`** — Valid `SecurityReport` hits cache across cycles within TTL without a second HTTP call, re-fetches after TTL expiry, and transient `None` responses are NEVER cached (pinned in Task 4).
 5. **Stage 1 Anti-Starvation & Granular Stage 2 Reject Attribution** — 30 paths for one 300% thin pool MUST NOT crowd out a verified 25% `$200k`-liquidity token under `max_paths=5`, and a Stage 2 failure with `no_bridge_route` MUST surface `"no_bridge_route"` (not generic `"insufficient_liquidity"`) in `hard_reject_reasons` and `ShadowRunReport.top_hard_reject_reasons` (pinned in Task 5).
 6. **Health Alert Silence-Breaking, Cooldown & Recovery** — 3 consecutive zero-DEX-quote cycles emit `DEX_COVERAGE_OUTAGE` once, suppress within cooldown, and emit `DEX_COVERAGE_RECOVERED` upon recovery; open breakers and missing `binance` emit scoped severity alerts without leaking webhook secrets (pinned in Task 6).
+7. **Error Budget Instead of Zero-Tolerance** — 100 telemetry cycles with **2** error cycles passes (`0.02 <= 0.02`), with **3** error cycles fails (`0.03 > 0.02`); one error cycle among 400 passes (`0.0025`); `total_cycles == 0` fails unconditionally; and `--max-error-cycle-ratio 0.001` makes the 2/100 case fail (pinned in Task 1).
+8. **Stale Mapping Cannot Fake-Verify** — With `mapping_freshness.json` listing `okx` and `required_cex_venues=("binance", "okx")`, `wallet_coverage_ok is False` and `stale_required_venues == ["okx"]` even though `okx` has `ratio = 1.0` in `asset_mapping.parquet`; a healthy rebuild writing an empty list MUST clear the marker (pinned in Tasks 1 & 2).
 
 ---
 
@@ -79,9 +83,13 @@
   - `MAX_REGULAR_CYCLE_P95_S = 45.0`
   - `DEFAULT_REQUIRED_CEX_VENUES: tuple[str, ...] = ("binance",)`
   - `MIN_CEX_VERIFIED_RATIO = 0.0`
+  - `MAX_ERROR_CYCLE_RATIO = 0.02`
   - `ShadowRunReport.required_cex_venues: list[str]`, `ShadowRunReport.min_cex_verified_ratio: float`
-  - `generate_shadow_run_report(data_dir: Path, *, hours: float = 72.0, max_regular_p95_s: float = MAX_REGULAR_CYCLE_P95_S, required_cex_venues: Sequence[str] = DEFAULT_REQUIRED_CEX_VENUES, min_cex_verified_ratio: float = MIN_CEX_VERIFIED_RATIO) -> ShadowRunReport`
-  - CLI flags `--required-cex-venues` (default `"binance"`) and `--min-cex-verified-ratio` (default `0.0`).
+  - `ShadowRunReport.max_error_cycle_ratio: float`, `ShadowRunReport.error_cycle_ratio: float`, `ShadowRunReport.error_cycles: int`
+  - `ShadowRunReport.stale_required_venues: list[str]`
+  - `generate_shadow_run_report(data_dir: Path, *, hours: float = 72.0, max_regular_p95_s: float = MAX_REGULAR_CYCLE_P95_S, required_cex_venues: Sequence[str] = DEFAULT_REQUIRED_CEX_VENUES, min_cex_verified_ratio: float = MIN_CEX_VERIFIED_RATIO, max_error_cycle_ratio: float = MAX_ERROR_CYCLE_RATIO) -> ShadowRunReport`
+  - CLI flags `--required-cex-venues` (default `"binance"`), `--min-cex-verified-ratio` (default `0.0`), and `--max-error-cycle-ratio` (default `0.02`).
+  - `_load_stale_venues(base_dir: Path) -> set[str]` reading `mapping/mapping_freshness.json`, returning `set()` when absent/malformed (never raises).
 - Produces in `diagnostics/preflight.py`:
   - CLI flag `--required-venues` (default `None`, comma-separated).
   - `_strict_passed(report: PreflightReport, *, offline: bool, required_venues: Sequence[str] | None = None) -> bool`.
@@ -89,9 +97,15 @@
 - [ ] **Step 1: Update and add failing tests in `tests/unit/test_m1_diagnostics_cli.py` and `tests/unit/test_hybrid_dex_diagnostics.py`**
   1. In `tests/unit/test_m1_diagnostics_cli.py`:
      - Update `assert report.regular_p95_limit_s == pytest.approx(45.0)`.
-     - Add `test_binance_first_m1_gate_passes_at_40s_p95_without_3_cexs_or_80pct`: seed 26h telemetry with `regular_cycle_p95_s = 38.0s` (`< 45.0s`), `collector_error_count = 0`, and ONLY `binance` verified (`verified=5, total=20, ratio=0.25`, no `okx`/`gate`/`mexc`) -> `exit_gate.passed is True`, `wallet_coverage_ok is True`, `regular_cycle_p95_ok is True`.
+     - Add `test_binance_first_m1_gate_passes_at_38s_p95_without_3_cexs_or_80pct`: seed 26h telemetry with `regular_cycle_p95_s = 38.0s` (`< 45.0s`), `collector_error_count = 0`, and ONLY `binance` verified (`verified=5, total=20, ratio=0.25`, no `okx`/`gate`/`mexc`) -> `exit_gate.passed is True`, `wallet_coverage_ok is True`, `regular_cycle_p95_ok is True`.
      - Verify explicit strict override: calling `generate_shadow_run_report(..., required_cex_venues=("binance", "okx", "gate"), min_cex_verified_ratio=0.80)` on the same dataset returns `wallet_coverage_ok is False`.
      - Verify `preflight._strict_passed(report, offline=True, required_venues=("binance",))` returns `True` when only `binance` has read-only keys set and `okx`/`gate`/`mexc` do not.
+     - Add `test_error_budget_tolerates_a_few_degraded_cycles` (Ruling #4): 26h of telemetry, `binance` verified, `p95 = 38.0s`, 100 cycles of which **2** carry `collector_error_count = 1` -> `exit_gate.zero_fatal_errors_ok is True`, `error_cycles == 2`, `error_cycle_ratio == pytest.approx(0.02)`, `exit_gate.passed is True`.
+     - Add `test_error_budget_rejects_a_sustained_outage`: same fixture but **3** error cycles -> `zero_fatal_errors_ok is False`, `exit_gate.passed is False`, and `any("budget" in r for r in exit_gate.reasons)`.
+     - Add `test_error_budget_zero_cycles_always_fails`: empty telemetry -> `total_cycles == 0`, `zero_fatal_errors_ok is False`, `error_cycle_ratio == 0.0`.
+     - Add `test_error_budget_cli_override_tightens_the_gate`: `generate_shadow_run_report(..., max_error_cycle_ratio=0.001)` on the 2/100 fixture -> `zero_fatal_errors_ok is False`.
+     - Add `test_stale_required_venue_rejects_even_with_full_ratio` (Ruling #5): write `data/mapping/mapping_freshness.json` containing `{"stale_venues": ["okx"], "ts": "2026-11-28T00:00:00Z"}` where `okx` has `ratio = 1.0` in `asset_mapping.parquet`, call with `required_cex_venues=("binance", "okx")` -> `wallet_coverage_ok is False`, `stale_required_venues == ["okx"]`.
+     - Add `test_malformed_freshness_sidecar_is_ignored`: write `mapping_freshness.json` containing `not json` -> no exception, `stale_required_venues == []`, gate verdict driven by coverage alone.
   2. In `tests/unit/test_hybrid_dex_diagnostics.py`:
      - Update `test_m1_exit_gate_rejects_when_only_hybrid_dex_venues_verified` so `binance` has `verified=0, total=20, ratio=0.0` (while `hyperliquid`, `aster`, `backpack` are 100% verified) and assert `exit_gate.wallet_coverage_ok is False` and `exit_gate.passed is False`.
 
@@ -100,9 +114,12 @@
   ```powershell
   $env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest tests/unit/test_m1_diagnostics_cli.py tests/unit/test_hybrid_dex_diagnostics.py tests/unit/test_cli_runtime_windows.py -q -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest
   ```
-  Expected: FAIL (`TypeError` for new keyword args / `45.0 != 15.0`).
+  Expected: FAIL (`TypeError` for new keyword args, `45.0 != 15.0`, and the new error-budget / stale-sidecar assertions failing against the zero-tolerance boolean).
 
-- [ ] **Step 3: Implement Ruling #1 & #2 changes in `src/arb_monitor/diagnostics/report.py` and `src/arb_monitor/diagnostics/preflight.py`**
+- [ ] **Step 3: Implement Ruling #1, #2, #4 & #5 changes in `src/arb_monitor/diagnostics/report.py` and `src/arb_monitor/diagnostics/preflight.py`**
+  - Recompute `zero_fatal_errors_ok` from the per-cycle telemetry rows **before** they are discarded; keep the `total_collector_errors` figure in the summary table but do not gate on it.
+  - Read `mapping/mapping_freshness.json` through `_load_stale_venues` and exclude any stale required venue from passing, appending a readable reason.
+  - Keep `MIN_VERIFIED_CEXS` exported but stop using it for the gate (only the required-venue loop decides `wallet_coverage_ok`); do not leave two parallel definitions of coverage.
 
 - [ ] **Step 4: Run pytest to verify GREEN**
   Run:
@@ -114,7 +131,7 @@
 - [ ] **Step 5: Commit**
   ```bash
   git add src/arb_monitor/diagnostics/report.py src/arb_monitor/diagnostics/preflight.py tests/unit/test_m1_diagnostics_cli.py tests/unit/test_hybrid_dex_diagnostics.py
-  git commit -m "feat(m1): align exit gate to 45s regular p95 and Binance-first CEX coverage with preflight --required-venues"
+  git commit -m "feat(m1): align exit gate to 45s regular p95, Binance-first coverage, 2% error budget and stale-mapping rejection"
   ```
 
 ---
@@ -135,13 +152,16 @@
   - `fetch_coingecko_exchange_tickers(client, venue_name, cg_exchange_id, base_url=..., max_pages=..., page_delay_s=..., *, api_key: str | None = None)`
 - Produces in `pipeline.py`:
   - `merge_mappings_preserving_missing_venues(fresh: Sequence[VenueAssetMapping], previous: Sequence[VenueAssetMapping], enabled_cex_ids: set[str]) -> tuple[list[VenueAssetMapping], list[str]]`
+  - `write_mapping_freshness(path: Path, stale_venues: Sequence[str], ts: datetime) -> None` — atomic `.tmp` + `os.replace` JSON write of `{"stale_venues": [...], "ts": "<iso8601>"}` targeting `data/mapping/mapping_freshness.json` (Ruling #5). The file lives under the git-ignored `data/` tree; never commit it.
 
 - [ ] **Step 1: Write failing tests in `tests/unit/test_stage0_venue_merge_resilience.py`**
-  Pin 4 behaviors:
+  Pin 6 behaviors:
   1. `merge_mappings_preserving_missing_venues`: given `fresh=[binance_new]` and `previous=[binance_old, gate_old, gate_dex_old]`, returns `binance_new` + `gate_old` + `gate_dex_old`, with `preserved_stale == ["gate"]`.
   2. `MonitorPipeline.refresh_mappings_if_due`: Cycle 1 builds `[binance, gate]`; Cycle 2 (after 24h TTL) returns `[binance]` only -> `self.mappings` and `asset_mapping.parquet` STILL contain `gate`, `_mapping_retry_after` is set to `ts + 15m`, and because `gate` is preserved (and not a required CEX), `_current_cycle_error_count == 0`.
   3. Cold-start loss (`previous == []`) where `gate` is missing from build 1 STILL increments `_current_cycle_error_count == 1` and schedules 15m retry (preserves `test_missing_cex_venue_forces_a_bounded_mapping_retry`).
   4. `fetch_coingecko_coins_list` & `fetch_coingecko_exchange_tickers` attach `x-cg-demo-api-key` header when `api_key="cg-demo-secret"` is provided.
+  5. **Freshness sidecar written** (Ruling #5): after the Cycle 2 partial rebuild above, `mapping/mapping_freshness.json` exists with `stale_venues == ["gate"]` and an ISO `ts`; the write is atomic (no leftover `.tmp` file in `data/mapping/`).
+  6. **Sidecar cleared on a healthy rebuild**: a following Cycle 3 that returns `[binance, gate]` rewrites the sidecar with `stale_venues == []` (assert the marker is replaced, not merely appended to).
 
 - [ ] **Step 2: Run pytest to verify RED failure**
   Run:
@@ -150,7 +170,7 @@
   ```
   Expected: FAIL (`ImportError: cannot import name 'merge_mappings_preserving_missing_venues'`).
 
-- [ ] **Step 3: Implement `AggregatorsConfig.coingecko_api_key`, CoinGecko header forwarding in `mapping/sources.py`, and stale-while-revalidate merge + audit wiring in `pipeline.py`**
+- [ ] **Step 3: Implement `AggregatorsConfig.coingecko_api_key`, CoinGecko header forwarding in `mapping/sources.py`, stale-while-revalidate merge + audit wiring in `pipeline.py`, and the `write_mapping_freshness` sidecar call on every successful rebuild (success-with-preserved-stale writes the venue list; a fully successful rebuild writes `[]`)**
 
 - [ ] **Step 4: Run pytest to verify GREEN**
   Run:
@@ -162,7 +182,7 @@
 - [ ] **Step 5: Commit**
   ```bash
   git add src/arb_monitor/config.py config/settings.example.yaml src/arb_monitor/mapping/sources.py src/arb_monitor/pipeline.py tests/unit/test_stage0_venue_merge_resilience.py
-  git commit -m "fix(stage0): preserve missing CEX venues via stale-while-revalidate merge and support CoinGecko API key"
+  git commit -m "fix(stage0): preserve missing CEX venues via stale-while-revalidate merge, publish freshness sidecar, and support CoinGecko API key"
   ```
 
 ---
@@ -332,13 +352,13 @@
 - Produces in `notifier/webhook.py`:
   - `format_health_telegram_markdown(event: HealthAlertEvent) -> str`
   - `format_health_feishu_card(event: HealthAlertEvent) -> dict[str, Any]`
-  - `WebhookNotifier.dispatch_system_alert(event: HealthAlertEvent) -> list[bool]`
+  - **`async def dispatch_system_alert(self, event: HealthAlertEvent) -> list[bool]`** — must be a coroutine function, matching `async def dispatch` / `async def _post_json`; the pipeline awaits it.
 
 - [ ] **Step 1: Write failing tests in `tests/unit/test_ops_health_alerts.py`**
   Pin 4 behaviors:
   1. **DEX outage threshold + cooldown + recovery**: Cycles 1 & 2 with `dex_tasks_count=4, dex_quotes_count=0` emit `[]`; Cycle 3 emits `[DEX_COVERAGE_OUTAGE (CRITICAL)]`; Cycle 4 (within 15m cooldown) emits `[]`; Cycle 5 with `dex_quotes_count=120` emits `[DEX_COVERAGE_RECOVERED (INFO)]`.
   2. **Circuit breaker & Binance-first missing CEX**: Open `dexscreener` or `binance` breaker emits `CRITICAL`, open `gate` breaker emits `WARNING`; missing `binance` emits `REQUIRED_CEX_MISSING:binance (CRITICAL)` while missing `okx` does NOT emit `REQUIRED_CEX_MISSING`.
-  3. **Webhook dispatch & error safety**: `WebhookNotifier.dispatch_system_alert` posts to mocked Telegram & Feishu webhooks (`[True, True]`), handles HTTP 500 cleanly (`[False]`), and never leaks secrets into payload text.
+  3. **Webhook dispatch & error safety**: `inspect.iscoroutinefunction(WebhookNotifier.dispatch_system_alert)` is `True`; `await notifier.dispatch_system_alert(event)` posts to mocked Telegram & Feishu webhooks (`[True, True]`), handles HTTP 500 cleanly (`[False]`), and never leaks secrets into payload text.
   4. **Status API integration**: `GET /api/v1/status` exposes `health_status` with `healthy`, `consecutive_dex_zero_cycles`, `open_breakers`, and `active_alerts`.
 
 - [ ] **Step 2: Run pytest to verify RED failure**
@@ -373,10 +393,11 @@
 
 - [ ] **Step 1: Update `README.md` and `docs/superpowers/specs/2026-11-27-arb-monitor-phase3-roadmap-and-m1-design.md`**
   - Document:
-    - Updated M1 Exit Gate (`>= 24h`, `regular_cycle_p95_s < 45s`, Binance-first CEX wallet verification, `zero_fatal_errors`);
-    - CLI flags `--max-duration-s`, `--max-regular-p95-s`, `--required-cex-venues`, `--min-cex-verified-ratio`, `preflight --required-venues`;
+    - Updated M1 Exit Gate (`>= 24h`, `regular_cycle_p95_s < 45s`, Binance-first CEX wallet verification, **error-cycle budget `<= 2%` instead of zero-tolerance**, and **required venues served from stale mappings cannot pass**);
+    - CLI flags `--max-duration-s`, `--max-regular-p95-s`, `--required-cex-venues`, `--min-cex-verified-ratio`, `--max-error-cycle-ratio`, `preflight --required-venues`;
     - `ARB_MONITOR__AGGREGATORS__COINGECKO_API_KEY` optional Demo key;
     - Daily Parquet compaction CLI (`python -m arb_monitor.storage.compaction`);
+    - `data/mapping/mapping_freshness.json` sidecar semantics (runtime artifact under git-ignored `data/`, safe to delete, missing = assume fresh);
     - `GET /api/v1/status` new `stage_timings_s` & `health_status` fields;
     - Link to [M1 Closure & M2 Core Hardening Design](docs/superpowers/specs/2026-11-28-arb-monitor-m1-close-and-m2-hardening-design.md).
 
@@ -394,7 +415,7 @@
   - Full `pytest` passes (`0 failed`, `0 skipped`).
   - `preflight --offline --json` outputs valid JSON with zero secrets.
   - `main --once --dry-run` writes `latest_candidates.json` containing `stage_timings_s` and `health_status`.
-  - `report` writes Markdown showing `Regular Cycle p95 Limit (s) | 45.0` and `Required CEX Coverage (binance)`.
+  - `report` writes Markdown showing `Regular Cycle p95 Limit (s) | 45.0`, `Required CEX Coverage (binance)`, an `Error Cycles` row in the runtime table, and `Error Cycle Budget <= 2.0%`.
   - `compaction --dry-run --json` exits `0` with valid JSON.
 
 - [ ] **Step 3: Commit documentation sync**

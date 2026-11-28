@@ -35,14 +35,16 @@ An 8-hour live shadow run (`reports/m1_shadow_8h_report.md`, 466 cycles, `2026-1
 - **Ruling #1 (Latency SLO)**: Actively optimize cycle p95 latency (DuckDB partition pruning + cross-cycle GoPlus TTL cache + per-stage latency profiling), while updating the pragmatic M1 regular-cycle p95 gate default to **`45.0s`** (`MAX_REGULAR_CYCLE_P95_S = 45.0`, overridable via `--max-regular-p95-s`).
 - **Ruling #2 (Binance-First M1 CEX Gate)**: Remove the mandatory `>= 3` CEXs and `>= 80%` threshold from the default M1 Exit Gate. Focus first on **`binance`** (`DEFAULT_REQUIRED_CEX_VENUES = ("binance",)`, `MIN_CEX_VERIFIED_RATIO = 0.0`, requiring `binance` to be present as `venue_class == "CEX"` with `> 0` verified quoted assets). Keyless `HYBRID_DEX` venues (`hyperliquid`, `aster`, `backpack`) MUST still never satisfy the CEX gate. Keep multi-CEX / ratio tightening available via CLI flags (`--required-cex-venues`, `--min-cex-verified-ratio`).
 - **Ruling #3 (Gradual Refactoring Boundary)**: Extract only the newly enhanced modules (`engine/edge_cache.py`, `storage/compaction.py`, `ops/health.py`) cleanly without breaking existing imports, Parquet schemas, or unit/integration test contracts.
+- **Ruling #4 (Error Budget Instead of Zero-Tolerance, review 2026-11-28 09:05)**: `zero_fatal_errors_ok` currently evaluates `total_collector_errors == 0` (`report.py:334`), which no live run can satisfy: the 8h run logged `Total Collector Errors = 0` only because the empty-DEX-coverage counter landed *after* that process started (`0bd01a3`, `00:33`), while the `02:14–06:01` DexScreener breaker outage spanned **228 cycles**. Under current code the same outage would record 228 error cycles and fail the gate; a single transient CoinGecko hiccup would fail it too. Replace the boolean with an **error-cycle budget**: `error_cycle_ratio <= max_error_cycle_ratio` (default `0.02`, CLI `--max-error-cycle-ratio`), computed from per-cycle `collector_error_count` in `cycle_telemetry`. `total_cycles == 0` remains a hard fail. The `zero_fatal_errors_ok` field name is **retained** (backward-compatible symbol, existing tests) but now means "error budget respected"; the report additionally exposes `error_cycle_ratio` and `max_error_cycle_ratio` so the verdict is auditable.
+- **Ruling #5 (Stale Mapping Must Not Fake-Verify, review 2026-11-28 09:05)**: Stale-while-revalidate (Task 2) preserves old `asset_mapping.parquet` rows, and `_compute_wallet_coverage` (`report.py:138-154`) grades `wallet_status_verified` straight off that file with no notion of freshness. Under Binance-first this is harmless, but a strict `--required-cex-venues binance,okx,gate --min-cex-verified-ratio 0.8` run would read last rebuild's verification for `okx`/`gate` and pass on stale data. The pipeline MUST persist preserved-stale venue names to a sidecar `data/mapping/mapping_freshness.json` (no Parquet schema change — Anti-Goal), and the report MUST fail any **required** venue whose mapping came from stale data, marking it in the coverage table.
 
 ---
 
 ## 2. Goals, Non-Goals & Anti-Goals
 
 ### Goals
-- **G1 (Ruling-Aligned M1 Gate & Preflight)**: Update `diagnostics/report.py` (`45s` p95 default, Binance-first CEX gate with optional multi-CEX CLI overrides) and add `--required-venues` to `diagnostics/preflight.py` so Binance-first operators can run strict preflight cleanly.
-- **G2 (Stage 0 Stale-While-Revalidate Venue Preservation)**: Never wipe previously healthy CEX venues from `asset_mapping.parquet` when a rebuild suffers CoinGecko 429 or transient errors; support optional CoinGecko Demo API key via `ARB_MONITOR__AGGREGATORS__COINGECKO_API_KEY`.
+- **G1 (Ruling-Aligned M1 Gate & Preflight)**: Update `diagnostics/report.py` (`45s` p95 default, Binance-first CEX gate with optional multi-CEX CLI overrides, **2% error-cycle budget** per Ruling #4, **stale-mapping rejection for required venues** per Ruling #5) and add `--required-venues` to `diagnostics/preflight.py` so Binance-first operators can run strict preflight cleanly.
+- **G2 (Stage 0 Stale-While-Revalidate Venue Preservation)**: Never wipe previously healthy CEX venues from `asset_mapping.parquet` when a rebuild suffers CoinGecko 429 or transient errors; persist preserved venue names to `data/mapping/mapping_freshness.json` so the exit gate can refuse to grade stale rows (Ruling #5); support optional CoinGecko Demo API key via `ARB_MONITOR__AGGREGATORS__COINGECKO_API_KEY`.
 - **G3 (Bounded-Time DuckDB Queries & Daily Compaction)**: Add Hive `dt=YYYY-MM-DD` partition pruning to `DuckDBRepository` and provide an atomic daily Parquet compaction utility/CLI (`storage/compaction.py`) that never modifies today's active partition.
 - **G4 (Cross-Cycle GoPlus TTL Cache, Latency Profiling & 300s Cycle Gap)**: Extract `Stage2EdgeCache` + add persistent `GoPlusTTLCache` (`3600s` TTL) in `engine/edge_cache.py`, instrument per-stage cycle wall-clock timings (`stage_timings_s`), and raise `ThresholdsConfig.max_cycle_gap_s` to `300.0s`.
 - **G5 (Liquidity-Aware Stage 1 Ranking & Granular Stage 2 Attribution)**: Prevent noisy/thin high-spread tokens from starving Stage 2 (`<= 3` paths per token + spread-capped liquidity-weighted ranking) and propagate exact `multihop_sim.py` `infeasible_reason` codes into `RiskProfile.hard_reject_reasons` and calibration reports.
@@ -73,10 +75,15 @@ An 8-hour live shadow run (`reports/m1_shadow_8h_report.md`, 466 cycles, `2026-1
   - `DEFAULT_REQUIRED_CEX_VENUES: tuple[str, ...] = ("binance",)` *(Ruling #2)*
   - `MIN_CEX_VERIFIED_RATIO = 0.0` *(Ruling #2)*
   - `MIN_VERIFIED_CEXS = 1` *(retained for symbol backward compatibility)*
+  - `MAX_ERROR_CYCLE_RATIO = 0.02` *(Ruling #4 — 2% of cycles may carry `collector_error_count > 0`)*
 - Extend `ShadowRunReport` with backward-compatible defaults:
   - `regular_p95_limit_s: float = MAX_REGULAR_CYCLE_P95_S`
   - `required_cex_venues: list[str] = Field(default_factory=lambda: list(DEFAULT_REQUIRED_CEX_VENUES))`
   - `min_cex_verified_ratio: float = MIN_CEX_VERIFIED_RATIO`
+  - `max_error_cycle_ratio: float = MAX_ERROR_CYCLE_RATIO`
+  - `error_cycle_ratio: float = 0.0` *(observed: `cycles_with_errors / total_cycles`, `0.0` when `total_cycles == 0`)*
+  - `error_cycles: int = 0`
+  - `stale_required_venues: list[str] = Field(default_factory=list)`
 - Extend `generate_shadow_run_report`:
   ```python
   def generate_shadow_run_report(
@@ -86,24 +93,36 @@ An 8-hour live shadow run (`reports/m1_shadow_8h_report.md`, 466 cycles, `2026-1
       max_regular_p95_s: float = MAX_REGULAR_CYCLE_P95_S,
       required_cex_venues: Sequence[str] = DEFAULT_REQUIRED_CEX_VENUES,
       min_cex_verified_ratio: float = MIN_CEX_VERIFIED_RATIO,
+      max_error_cycle_ratio: float = MAX_ERROR_CYCLE_RATIO,
   ) -> ShadowRunReport:
   ```
 - **Required CEX Coverage Gate Evaluation**:
   - Normalize `req_venues = [v.strip().lower() for v in required_cex_venues if v and v.strip()]`.
   - Build lowercase lookup `coverage_by_venue = {k.lower(): v for k, v in wallet_verified_by_venue.items()}`.
+  - Load `base_dir / "mapping" / "mapping_freshness.json"` if present (`{"stale_venues": [...], "ts": "<iso>"}`) and build `stale_set = {v.strip().lower() for v in payload.get("stale_venues", [])}`; a missing or malformed sidecar means `stale_set == set()` (never raises).
   - For each `venue` in `req_venues`:
     - Must exist in `coverage_by_venue`;
+    - **Must NOT be in `stale_set`** *(Ruling #5 — a preserved-from-previous-rebuild venue cannot be graded as fresh verification; record it in `stale_required_venues`)*;
     - `str(stats.get("venue_class", "CEX")) == "CEX"` (blocks `HYBRID_DEX` inflation);
     - `quoted_total = int(stats.get("quoted_total", 0))`;
     - `eff_verified = int(stats.get("quoted_verified", 0)) if quoted_total > 0 else int(stats.get("verified", 0))`;
     - Passes iff `eff_verified > 0` and `float(stats.get("ratio", 0.0)) >= min_cex_verified_ratio`.
   - `wallet_coverage_ok = bool(req_venues) and len(missing_or_unverified_required) == 0`.
+  - `stale_required_venues` is surfaced in `M1ExitGateStatus.reasons` (e.g. `"binance mapping is stale (preserved from previous rebuild); rerun Stage 0 before grading"`) and in the markdown coverage table as a `(stale)` marker.
+- **Error Budget Gate Evaluation** *(Ruling #4)*:
+  - `total_cycles = len(telemetry_rows)`; `error_cycles = sum(1 for r in telemetry_rows if int(r.get("collector_error_count", 0)) > 0)`.
+  - `error_cycle_ratio = round(error_cycles / total_cycles, 4) if total_cycles > 0 else 0.0`.
+  - `zero_fatal_errors_ok = total_cycles > 0 and error_cycle_ratio <= max_error_cycle_ratio`.
+  - When the budget is exceeded, `M1ExitGateStatus.reasons` reports the concrete numbers (`"{error_cycles}/{total_cycles} cycles ({ratio:.1%}) carried collector errors, budget {max:.1%}"`) so the operator can tell a 4-hour outage from a one-cycle blip without re-reading Parquet.
 - Extend CLI `build_arg_parser()`:
   - `--max-regular-p95-s` (default `45.0`)
   - `--required-cex-venues` (default `"binance"`, comma-separated)
   - `--min-cex-verified-ratio` (type `float`, default `0.0`)
+  - `--max-error-cycle-ratio` (type `float`, default `0.02`)
 - Update `render_shadow_report_markdown()`:
-  - Section 5 displays `- **Regular Cycle p95 < {report.regular_p95_limit_s:.0f}s**: ...` and `- **Required CEX Coverage ({', '.join(report.required_cex_venues)})**: ...`.
+  - Section 1 adds `| Error Cycles (collector_error_count > 0) | {error_cycles} / {total_cycles} ({error_cycle_ratio:.1%}) |` right after `Total Collector Errors`.
+  - Section 5 displays `- **Regular Cycle p95 < {report.regular_p95_limit_s:.0f}s**: ...`, `- **Required CEX Coverage ({', '.join(report.required_cex_venues)})**: ...`, and `- **Error Cycle Budget <= {report.max_error_cycle_ratio:.1%}**: ...` (the `zero_fatal_errors_ok` line is relabelled, not removed).
+  - The coverage table appends ` (stale)` to any venue listed in `stale_required_venues`.
 
 #### `src/arb_monitor/diagnostics/preflight.py`
 - Add CLI flag `--required-venues` (optional comma-separated string, default `None`).
@@ -138,6 +157,16 @@ An 8-hour live shadow run (`reports/m1_shadow_8h_report.md`, 466 cycles, `2026-1
     - Schedules bounded 15m retry (`_mapping_retry_after`, `_mapping_retry_budget`) whenever any enabled CEX was missing in `fresh`.
     - Increments `self._current_cycle_error_count += 1` if any enabled CEX has **zero rows even after merge** (preserves existing `test_missing_cex_venue_forces_a_bounded_mapping_retry`!), OR if any venue in `settings.ops.required_cex_venues` (default `["binance"]`) fell back to stale.
     - Non-required venues preserved from stale log `stage0_venue_preserved_stale` (warning) without poisoning `collector_error_count`.
+- **Persist freshness sidecar** *(Ruling #5)*:
+  - `src/arb_monitor/storage/sink.py` (or a small helper in `pipeline.py`) gains
+    `write_mapping_freshness(path: Path, stale_venues: Sequence[str], ts: datetime) -> None` that atomically writes
+    `data/mapping/mapping_freshness.json` as `{"stale_venues": [...sorted unique...], "ts": "<iso8601>"}` via `.tmp` + `os.replace`.
+  - `refresh_mappings_if_due` calls it after every rebuild — including the **success-with-preserved-stale** path and the
+    **fully successful** path (empty list), so a later healthy rebuild clears the marker instead of leaving last week's
+    staleness pinned on the venue.
+  - The sidecar is deliberately **not** a Parquet table: `asset_mapping.parquet` keeps its exact schema (Anti-Goal),
+    and a missing sidecar degrades to "assume fresh", which only reproduces today's behaviour rather than failing closed.
+  - `diagnostics/report.py` reads it read-only; a malformed sidecar logs a warning and is treated as empty.
 
 ---
 
@@ -251,7 +280,12 @@ An 8-hour live shadow run (`reports/m1_shadow_8h_report.md`, 466 cycles, `2026-1
 - Webhook extension (`src/arb_monitor/notifier/webhook.py`):
   - `format_health_telegram_markdown(event: HealthAlertEvent) -> str`
   - `format_health_feishu_card(event: HealthAlertEvent) -> dict[str, Any]`
-  - `WebhookNotifier.dispatch_system_alert(event: HealthAlertEvent) -> list[bool]` (uses configured Telegram/Feishu endpoints, catches all transport/HTTP errors cleanly without raising, never prints secrets).
+  - **`async def dispatch_system_alert(self, event: HealthAlertEvent) -> list[bool]`** — MUST be `async`, matching the
+    existing `async def dispatch` / `async def _post_json` on this class. A synchronous signature would be called without
+    `await` from `run_cycle`, silently returning an un-awaited coroutine and recreating the exact invisible-outage failure
+    mode Task 6 exists to fix. Pipeline calls it as `await self.webhook_notifier.dispatch_system_alert(event)` inside
+    `asyncio.gather`-compatible code (or awaits each event sequentially); it uses configured Telegram/Feishu endpoints,
+    catches all transport/HTTP errors cleanly without raising, and never prints secrets.
 - Pipeline & Console wiring:
   - `MonitorPipeline` runs `self.health_monitor.evaluate_cycle(...)` at the end of each cycle (collecting open breakers from `cex_collectors`, `dex_screener`, `dex_quote`, `bridge_collector`, `goplus_collector`), dispatches emitted events via `webhook_notifier.dispatch_system_alert(...)` when `settings.ops.enabled`, and writes `health_status = self.health_monitor.status_summary()` to `HandoffCycleSnapshot` and `GET /api/v1/status`.
 
@@ -261,7 +295,7 @@ An 8-hour live shadow run (`reports/m1_shadow_8h_report.md`, 466 cycles, `2026-1
 
 | Existing Test File | Impact | Required Action |
 | :--- | :--- | :--- |
-| `tests/unit/test_m1_diagnostics_cli.py` | Line 237 asserts `report.regular_p95_limit_s == pytest.approx(15.0)` | Update expected default to `45.0` (Ruling #1) and add Binance-first + strict multi-CEX override assertions (Ruling #2). |
+| `tests/unit/test_m1_diagnostics_cli.py` | Line 237 asserts `report.regular_p95_limit_s == pytest.approx(15.0)`; existing telemetry fixtures seed `collector_error_count = 0` | Update expected default to `45.0` (Ruling #1), add Binance-first + strict multi-CEX override assertions (Ruling #2), and add error-budget fixtures (Ruling #4): 100 cycles with 3 error cycles passes at `0.02` and fails at `0.001`; plus a `mapping_freshness.json` fixture where `binance` is stale → `wallet_coverage_ok is False` (Ruling #5). |
 | `tests/unit/test_hybrid_dex_diagnostics.py` | `test_m1_exit_gate_rejects_when_only_hybrid_dex_venues_verified` seeds `binance` with `verified=10/20` | Update fixture to `binance: verified=0` (and 3 `HYBRID_DEX` at 100%) so the Non-Inflation test verifies `HYBRID_DEX` cannot pass the Binance-first gate. |
 | `tests/unit/test_whitelist_and_runtime_fixes.py` | `test_missing_cex_venue_forces_a_bounded_mapping_retry` expects `_current_cycle_error_count == 1` when `gate` has 0 prior & 0 fresh rows | Preserved automatically: error increments whenever a venue has 0 rows after merge (cold-start loss). |
 | `tests/unit/test_phase2_models_and_config.py` | Does NOT pin `max_cycle_gap_s == 180.0` | Zero breakage; add assertion for `max_cycle_gap_s == 300.0` and `ops.required_cex_venues == ["binance"]`. |
