@@ -241,8 +241,14 @@ async def test_two_tier_dex_whitelist_pruning_rediscovery_and_outage_fallback(
     t0 = datetime(2026, 11, 26, 12, 0, tzinfo=timezone.utc)
     # Discovery pass: outage returns 0 DEX quotes -> must NOT lock active whitelist to empty
     mode["outage"] = True
+    pipeline._current_cycle_error_count = 0
     await pipeline._collect_stage1_quotes(t0)
     assert pipeline._dex_active_whitelist is None
+    # A total DEX outage must surface on the M1 gate metric. DexScreener returns an empty batch
+    # instead of raising, so without this counter the 2026-11-28 run reported 0 collector errors
+    # across 240 consecutive zero-path cycles.
+    assert pipeline._current_cycle_error_count == 1
+    pipeline._current_cycle_error_count = 0
 
     # Successful discovery pass: queries all 4 reachable tokens (excludes single-chain-only)
     mode["outage"] = False
@@ -311,3 +317,63 @@ async def test_coingecko_exchange_tickers_retries_429() -> None:
     assert calls["count"] == 2
     assert len(res) == 1
     assert res[0].coin_id == "arbitrum"
+
+
+@pytest.mark.asyncio
+async def test_missing_cex_venue_forces_a_bounded_mapping_retry(tmp_path: Path) -> None:
+    """A CoinGecko 429 that drops a venue must not stay invisible for the whole 24h mapping TTL."""
+    settings = AppSettings(
+        cexs=[
+            CEXVenueConfig(id="binance", ccxt_id="binance", enabled=True),
+            CEXVenueConfig(id="gate", ccxt_id="gateio", enabled=True),
+        ],
+        enabled_chains=["eip155:8453"],
+    )
+    settings.storage.data_dir = str(tmp_path)
+    sink = BufferedParquetSink(base_dir=tmp_path)
+    builds: list[int] = []
+
+    async def _fetcher() -> list[VenueAssetMapping]:
+        builds.append(1)
+        return [
+            VenueAssetMapping(
+                canonical_id="only-binance",
+                venue_type="CEX",
+                venue_name="binance",
+                venue_symbol="ONLY/USDT",
+                base_symbol="ONLY",
+                chain_id="eip155:8453",
+                contract_address="0x1111111111111111111111111111111111111111",
+            )
+        ]
+
+    pipeline = MonitorPipeline(
+        settings=settings,
+        chain_registry=CHAIN_REGISTRY,
+        cex_collectors=[],
+        dex_screener=None,  # type: ignore[arg-type]
+        dex_quote=None,  # type: ignore[arg-type]
+        bridge_collector=None,  # type: ignore[arg-type]
+        goplus_collector=None,  # type: ignore[arg-type]
+        sink=sink,
+        repo=DuckDBRepository(base_dir=tmp_path, sink=sink),
+        fsm=AnomalyFSM(),
+        ai_analyst=AIAnalyst(LLMConfig(enabled=False)),
+        webhook_notifier=WebhookNotifier(WebhookConfig()),
+        mapping_fetcher=_fetcher,
+    )
+
+    t0 = datetime(2026, 11, 28, 6, 0, tzinfo=timezone.utc)
+    pipeline._current_cycle_error_count = 0
+    await pipeline.refresh_mappings_if_due(t0)
+    assert len(builds) == 1
+    assert pipeline._current_cycle_error_count == 1
+    assert pipeline._mapping_retry_after == t0 + timedelta(minutes=15)
+
+    # Inside the 15-minute backoff the cached mapping is reused (no rebuild storm).
+    await pipeline.refresh_mappings_if_due(t0 + timedelta(minutes=5))
+    assert len(builds) == 1
+
+    # After the backoff the rebuild is retried instead of waiting for the 24h TTL.
+    await pipeline.refresh_mappings_if_due(t0 + timedelta(minutes=16))
+    assert len(builds) == 2

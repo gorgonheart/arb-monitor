@@ -63,6 +63,7 @@ class DexScreenerCollector(AbstractBaseCollector):
         token_mappings: Sequence[VenueAssetMapping],
         now_ts: datetime | None = None,
         chunk_size: int = 30,
+        max_concurrent_chunks: int = 8,
     ) -> list[CoarseQuote]:
         """Batch fetch DEX pool snapshots for mapped tokens on a single chain."""
         addr_to_mappings: dict[str, list[VenueAssetMapping]] = {}
@@ -90,15 +91,21 @@ class DexScreenerCollector(AbstractBaseCollector):
         ]
 
         ts = now_ts or datetime.now(timezone.utc)
-        payloads = await asyncio.gather(
-            *[
-                self._get_json(
+        # A discovery pass fans out one request per 30-token chunk (hundreds of chunks). Firing
+        # them all at once saturates the httpx connection pool, so one slow proxy window turns
+        # into a PoolTimeout storm that trips the breaker and silences DEX data for hours
+        # (2026-11-28 02:14-06:01: 228 cycles, 2343 PoolTimeouts, zero DEX quotes). Bounding the
+        # fan-out turns a stall into a slower cycle instead of a total outage.
+        semaphore = asyncio.Semaphore(max(1, max_concurrent_chunks))
+
+        async def _fetch_chunk(chunk: list[str]) -> Any:
+            async with semaphore:
+                return await self._get_json(
                     "fetch_pool_quotes",
                     f"{self.base_url}/tokens/v1/{chain_info.dexscreener_id}/{','.join(chunk)}",
                 )
-                for chunk in chunks
-            ]
-        )
+
+        payloads = await asyncio.gather(*[_fetch_chunk(chunk) for chunk in chunks])
 
         quotes: list[CoarseQuote] = []
         for payload in payloads:

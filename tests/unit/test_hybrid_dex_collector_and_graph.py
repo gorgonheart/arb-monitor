@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1031,3 +1032,41 @@ async def test_prefetch_edge_cache_skips_vol15m_when_orderbook_fetch_fails(tmp_p
 
     assert ("aster", "FAIL/USDT") not in edge_cache.cex_books_usd
     assert ("aster", "FAIL/USDT") not in edge_cache.cex_vol_15m
+
+
+@pytest.mark.asyncio
+async def test_dexscreener_chunk_fanout_is_bounded_to_protect_the_connection_pool() -> None:
+    """A discovery pass must not fire every 30-token chunk at once (PoolTimeout storm -> breaker open)."""
+    in_flight = 0
+    peak = 0
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        try:
+            await asyncio.sleep(0.01)
+            return httpx.Response(200, json=[])
+        finally:
+            in_flight -= 1
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    collector = DexScreenerCollector(client=client, rate_limit_rps=200.0, owns_client=True)
+    reg = ChainRegistry.from_yaml(Path("config/chain_registry.yaml"))
+    chain_info = reg.get_chain("eip155:8453")
+    assert chain_info is not None
+    mappings = [
+        VenueAssetMapping(
+            canonical_id=f"tok-{i}",
+            venue_type="DEX",
+            venue_name="onchain",
+            venue_symbol=f"T{i}",
+            base_symbol=f"T{i}",
+            chain_id="eip155:8453",
+            contract_address=f"0x{i:040x}",
+        )
+        for i in range(240)  # 8 chunks of 30
+    ]
+    await collector.fetch_pool_quotes(chain_info, mappings, max_concurrent_chunks=3)
+    assert peak <= 3, f"chunk fan-out was not bounded (peak in-flight={peak})"
+    await client.aclose()

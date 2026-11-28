@@ -80,6 +80,9 @@ from arb_monitor.storage.sink import write_handoff_snapshot
 
 _USD_STABLES = frozenset({"USDT", "USDC", "USD", "FDUSD"})
 _DEFAULT_QUOTE_PRIORITY = ("USDT", "USDC", "USD", "FDUSD", "BTC", "ETH", "SOL", "BNB")
+# Backoff before retrying a Stage 0 rebuild that lost an enabled CEX venue (CoinGecko 429).
+_MAPPING_RETRY_MINUTES = 15.0
+_MAPPING_RETRY_BUDGET = 2
 
 
 def _ensure_utc(ts: datetime) -> datetime:
@@ -316,6 +319,8 @@ class MonitorPipeline:
         self.mapping_path = Path(self.sink.base_dir) / "mapping" / "asset_mapping.parquet"
         self.mappings: list[VenueAssetMapping] = []
         self._last_mapping_refresh: datetime | None = None
+        self._mapping_retry_after: datetime | None = None
+        self._mapping_retry_budget = _MAPPING_RETRY_BUDGET
         self._last_incremental_refresh: datetime | None = None
         self._dex_active_whitelist: set[tuple[str, str]] | None = None
         self._dex_whitelist_refreshed_at: datetime | None = None
@@ -595,7 +600,10 @@ class MonitorPipeline:
         ttl = timedelta(hours=self.settings.storage.mapping_refresh_hours)
 
         if not force and self.mappings and self._last_mapping_refresh is not None:
-            if (ts - self._last_mapping_refresh) < ttl:
+            retry_due = (
+                self._mapping_retry_after is not None and ts >= self._mapping_retry_after
+            )
+            if not retry_due and (ts - self._last_mapping_refresh) < ttl:
                 return self.mappings
 
         if not force and not self.mappings and self.mapping_path.exists():
@@ -615,6 +623,7 @@ class MonitorPipeline:
                 save_mapping_parquet(mappings, self.mapping_path)
                 self.mappings = mappings
                 self._last_mapping_refresh = ts
+                self._audit_venue_coverage(ts)
             elif not self.mappings and self.mapping_path.exists():
                 self.mappings = load_mapping_parquet(self.mapping_path)
                 self._last_mapping_refresh = ts
@@ -625,6 +634,39 @@ class MonitorPipeline:
                 self._last_mapping_refresh = ts
 
         return self.mappings
+
+    def _audit_venue_coverage(self, ts: datetime) -> None:
+        """Surface enabled CEX venues that ended up with zero mapping rows and retry soon.
+
+        Stage 0 seeds CEX mappings from CoinGecko /exchanges/{id}/tickers. On 2026-11-28 four
+        venues hit HTTP 429 on page 1 during the rebuild and stayed invisible for the whole 8h
+        run: a successful rebuild pins the mapping for the full 24h TTL and nothing counted the
+        loss, so the CEX-coverage gate silently graded a single venue.
+        """
+        present = {m.venue_name for m in self.mappings if m.venue_type == "CEX"}
+        missing = [c.id for c in self.settings.cexs if c.enabled and c.id not in present]
+        if not missing:
+            self._mapping_retry_after = None
+            self._mapping_retry_budget = _MAPPING_RETRY_BUDGET
+            return
+
+        self._current_cycle_error_count += 1
+        if self._mapping_retry_budget <= 0:
+            self._mapping_retry_after = None
+            self._logger.error(
+                "stage0_venue_coverage_lost",
+                missing_venues=missing,
+                retry="exhausted_until_ttl",
+            )
+            return
+
+        self._mapping_retry_budget -= 1
+        self._mapping_retry_after = ts + timedelta(minutes=_MAPPING_RETRY_MINUTES)
+        self._logger.error(
+            "stage0_venue_coverage_lost",
+            missing_venues=missing,
+            retry_in_min=_MAPPING_RETRY_MINUTES,
+        )
 
     async def refresh_incremental_if_due(self, now_ts: datetime) -> bool:
         """Overlay per-chain CEX wallet states and detect new spot listings every 5 minutes."""
@@ -951,6 +993,19 @@ class MonitorPipeline:
                 )
                 continue
             quotes.extend(res)
+
+        dex_task_count = sum(1 for label, _ in tasks if label.startswith("dexscreener:"))
+        if dex_task_count and not any(q.venue_type == "DEX" for q in quotes):
+            # DexScreener swallows its own transport errors and returns an empty batch, so a full
+            # DEX outage would otherwise leave collector_error_count at 0 while every cycle emits
+            # zero paths — exactly what happened on 2026-11-28 02:14-06:01 (240 cycles, 0 paths).
+            self._current_cycle_error_count += 1
+            self._logger.error(
+                "stage1_dex_coverage_lost",
+                dex_tasks=dex_task_count,
+                dex_quotes=0,
+                discovery_cycle=is_discovery,
+            )
 
         if is_discovery:
             self._update_dex_active_whitelist(quotes, selected_dex, now_ts)
