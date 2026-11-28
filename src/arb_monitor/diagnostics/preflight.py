@@ -18,7 +18,7 @@ from arb_monitor.config import AppSettings
 from arb_monitor.mapping.chain_normalizer import ChainRegistry
 from arb_monitor.mapping.hybrid_dex_networks import enrich_hybrid_dex_networks
 from arb_monitor.mapping.sources import parse_ccxt_currencies
-from arb_monitor.runtime import configure_event_loop_policy, route_structlog_to_stderr
+from arb_monitor.runtime import configure_event_loop_policy, load_env_file, route_structlog_to_stderr
 
 
 class VenuePreflightStatus(BaseModel):
@@ -298,6 +298,7 @@ async def async_main(argv: Sequence[str] | None = None) -> int:
 
 
 def main() -> None:
+    load_env_file()
     configure_event_loop_policy()
     raise SystemExit(asyncio.run(async_main(sys.argv[1:])))
 
