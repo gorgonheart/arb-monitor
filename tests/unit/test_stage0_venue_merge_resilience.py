@@ -197,3 +197,43 @@ def test_write_mapping_freshness_sorts_dedupes_and_cleans_tmp(tmp_path: Path) ->
     payload = json.loads(out.read_text(encoding="utf-8"))
     assert payload == {"stale_venues": ["gate", "okx"], "ts": ts.isoformat()}
     assert not (tmp_path / "mapping" / "mapping_freshness.json.tmp").exists()
+
+
+@pytest.mark.asyncio
+async def test_total_stage0_rebuild_failure_marks_fallback_stale_and_schedules_retry(
+    tmp_path: Path,
+) -> None:
+    b_row = _cex_map("binance", "tok-a", "TOKA", "0x1111111111111111111111111111111111111111")
+    g_row = _cex_map("gate", "tok-g", "TOKG", "0x2222222222222222222222222222222222222222")
+    mode = {"behavior": "ok"}
+
+    async def _fetcher() -> list[VenueAssetMapping]:
+        if mode["behavior"] == "ok":
+            return [b_row, g_row]
+        if mode["behavior"] == "empty":
+            return []
+        raise RuntimeError("coingecko 429 on all endpoints")
+
+    pipeline = _make_pipeline(tmp_path, _fetcher)
+    t0 = datetime(2026, 11, 28, 0, 0, tzinfo=timezone.utc)
+    await pipeline.refresh_mappings_if_due(t0)
+
+    # Case A: total rebuild returns empty after 25h
+    mode["behavior"] = "empty"
+    t1 = t0 + timedelta(hours=25)
+    pipeline._current_cycle_error_count = 0
+    await pipeline.refresh_mappings_if_due(t1)
+    assert pipeline._current_cycle_error_count == 1
+    assert pipeline._mapping_retry_after == t1 + timedelta(minutes=15)
+    freshness = json.loads((tmp_path / "mapping" / "mapping_freshness.json").read_text(encoding="utf-8"))
+    assert freshness["stale_venues"] == ["binance", "gate"]
+
+    # Case B: retry after 15m raises exception
+    mode["behavior"] = "raise"
+    t2 = t1 + timedelta(minutes=16)
+    pipeline._current_cycle_error_count = 0
+    await pipeline.refresh_mappings_if_due(t2)
+    assert pipeline._current_cycle_error_count == 1
+    assert pipeline._mapping_retry_after == t2 + timedelta(minutes=15)
+    freshness2 = json.loads((tmp_path / "mapping" / "mapping_freshness.json").read_text(encoding="utf-8"))
+    assert freshness2["stale_venues"] == ["binance", "gate"]

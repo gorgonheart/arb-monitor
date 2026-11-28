@@ -690,6 +690,10 @@ class MonitorPipeline:
             if self.mappings
             else (load_mapping_parquet(self.mapping_path) if self.mapping_path.exists() else [])
         )
+        enabled_cex_ids = {
+            c.id for c in self.settings.cexs if c.enabled and c.venue_class == "CEX"
+        }
+        rebuild_succeeded = False
         try:
             mappings = (
                 await self._mapping_fetcher()
@@ -697,9 +701,6 @@ class MonitorPipeline:
                 else await self._fetch_live_mappings()
             )
             if mappings:
-                enabled_cex_ids = {
-                    c.id for c in self.settings.cexs if c.enabled and c.venue_class == "CEX"
-                }
                 merged, preserved_stale = merge_mappings_preserving_missing_venues(
                     mappings, previous, enabled_cex_ids
                 )
@@ -716,14 +717,40 @@ class MonitorPipeline:
                     fresh_mappings=mappings,
                     preserved_stale_venues=preserved_stale,
                 )
-            elif not self.mappings and self.mapping_path.exists():
-                self.mappings = load_mapping_parquet(self.mapping_path)
-                self._last_mapping_refresh = ts
+                rebuild_succeeded = True
         except Exception as exc:
             self._logger.warning("stage0_mapping_refresh_failed", error=str(exc))
-            if not self.mappings and self.mapping_path.exists():
-                self.mappings = load_mapping_parquet(self.mapping_path)
-                self._last_mapping_refresh = ts
+
+        if not rebuild_succeeded:
+            if not self.mappings:
+                self.mappings = (
+                    list(previous)
+                    if previous
+                    else (
+                        load_mapping_parquet(self.mapping_path)
+                        if self.mapping_path.exists()
+                        else []
+                    )
+                )
+            self._last_mapping_refresh = ts
+            preserved_stale = sorted(
+                {
+                    m.venue_name
+                    for m in self.mappings
+                    if m.venue_type == "CEX" and m.venue_name in enabled_cex_ids
+                }
+            )
+            if self.mappings:
+                write_mapping_freshness(
+                    self.mapping_path.parent / "mapping_freshness.json",
+                    preserved_stale,
+                    ts,
+                )
+            self._audit_venue_coverage(
+                ts,
+                fresh_mappings=[],
+                preserved_stale_venues=preserved_stale,
+            )
 
         return self.mappings
 
@@ -762,7 +789,7 @@ class MonitorPipeline:
             v for v in preserved_stale_venues if v.strip().lower() in required_cex
         ]
 
-        if missing_after_merge or stale_required:
+        if missing_after_merge or stale_required or (fresh_mappings is not None and not fresh_mappings):
             self._current_cycle_error_count += 1
 
         if not missing_in_fresh:

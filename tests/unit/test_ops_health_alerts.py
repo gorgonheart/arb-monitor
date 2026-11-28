@@ -8,6 +8,7 @@ from pathlib import Path
 import httpx
 import pytest
 import respx
+import structlog.testing
 
 from arb_monitor.config import AppSettings, OpsHealthConfig, WebhookConfig
 from arb_monitor.models.handoff import HandoffCycleSnapshot
@@ -210,3 +211,38 @@ async def test_console_status_exposes_health_status_and_config_defaults(tmp_path
         assert payload["health_status"]["consecutive_dex_zero_cycles"] == 3
         assert payload["health_status"]["open_breakers"] == ["dexscreener"]
         assert "DEX_COVERAGE_OUTAGE" in payload["health_status"]["active_alerts"]
+
+
+@pytest.mark.asyncio
+async def test_webhook_post_json_redacts_secrets_from_exception_logs() -> None:
+    cfg = WebhookConfig(
+        telegram_bot_token="bot-secret-token-999",
+        telegram_chat_id="12345678",
+        feishu_webhook_url="https://open.feishu.cn/open-apis/bot/v2/hook/feishu-secret-abc",
+    )
+    notifier = WebhookNotifier(config=cfg)
+    event = HealthAlertEvent(
+        code="DEX_COVERAGE_OUTAGE",
+        severity="CRITICAL",
+        title="DEX coverage lost",
+        detail="dex_tasks=4, dex_quotes=0",
+        ts=datetime(2026, 11, 28, 3, 0, tzinfo=timezone.utc),
+    )
+
+    with structlog.testing.capture_logs() as logs:
+        with respx.mock(assert_all_called=True) as mock:
+            def _raise_with_url(request: httpx.Request) -> httpx.Response:
+                raise httpx.ConnectError(f"failed to reach {request.url}", request=request)
+
+            mock.post("https://api.telegram.org/botbot-secret-token-999/sendMessage").mock(
+                side_effect=_raise_with_url
+            )
+            mock.post("https://open.feishu.cn/open-apis/bot/v2/hook/feishu-secret-abc").mock(
+                side_effect=_raise_with_url
+            )
+            outcomes = await notifier.dispatch_system_alert(event)
+
+    assert outcomes == [False, False]
+    serialized_logs = json.dumps(logs)
+    assert "bot-secret-token-999" not in serialized_logs
+    assert "feishu-secret-abc" not in serialized_logs

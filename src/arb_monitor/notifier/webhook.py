@@ -285,6 +285,17 @@ class WebhookNotifier:
             return bool(self.config.alert_on_uncertain)
         return False
 
+    def _redact_secrets(self, text: str) -> str:
+        sanitized = text
+        for secret in (
+            self.config.telegram_bot_token,
+            self.config.telegram_chat_id,
+            self.config.feishu_webhook_url,
+        ):
+            if secret and secret.strip():
+                sanitized = sanitized.replace(secret.strip(), "[REDACTED]")
+        return sanitized
+
     async def _post_json(
         self,
         client: httpx.AsyncClient,
@@ -300,7 +311,7 @@ class WebhookNotifier:
                 "webhook_http_error",
                 channel=channel,
                 status_code=resp.status_code,
-                body=resp.text[:200],
+                body=self._redact_secrets(resp.text[:200]),
             )
             return False
         except Exception as exc:
@@ -308,7 +319,7 @@ class WebhookNotifier:
                 "webhook_dispatch_failed",
                 channel=channel,
                 error_type=type(exc).__name__,
-                error=str(exc),
+                error=self._redact_secrets(str(exc)),
             )
             return False
 
