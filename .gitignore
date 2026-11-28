@@ -1,7 +1,9 @@
 data/
 .tmp-pytest/
 .superpowers/
-reports/
+.workbuddy/
+reports/*
+!reports/*.md
 config/settings.local.yaml
 .env
 __pycache__/
