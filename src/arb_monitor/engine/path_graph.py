@@ -1,5 +1,6 @@
 """Stage 1 extensible hub-constrained multi-hop arbitrage path graph engine."""
 
+import math
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -202,6 +203,29 @@ def _infer_route_type(edges: Sequence[_GraphEdge], hop_count: int) -> RouteType:
     return "MULTI_HOP"
 
 
+def _stage1_priority_score(path: CandidatePath) -> float:
+    """Compute liquidity- and wallet-weighted Stage 1 priority score capped at 100% spread."""
+    capped_spread = min(1.0, max(0.0, path.coarse_net_spread_pct))
+    dex_liqs = [
+        leg.pool_liquidity_usd
+        for leg in path.legs
+        if leg.kind == "DEX_SWAP"
+        and leg.pool_liquidity_usd is not None
+        and leg.pool_liquidity_usd > 0.0
+    ]
+    liq_usd = min(dex_liqs) if dex_liqs else 50_000.0
+    liq_factor = math.log1p(max(0.0, liq_usd))
+    transfer_legs = [
+        leg for leg in path.legs if leg.kind in ("ONCHAIN_WITHDRAW", "ONCHAIN_DEPOSIT")
+    ]
+    wallet_mult = (
+        1.25
+        if (not transfer_legs or all(leg.wallet_status_verified for leg in transfer_legs))
+        else 0.75
+    )
+    return capped_spread * liq_factor * wallet_mult
+
+
 def discover_multihop_paths(
     quotes: Sequence[CoarseQuote],
     mappings: Sequence[VenueAssetMapping],
@@ -220,6 +244,7 @@ def discover_multihop_paths(
     min_volume_24h_usd: float = 10000.0,
     max_total_path_duration_s: int = 900,
     max_paths: int = 25,
+    max_paths_per_target: int = 3,
     venue_transfer_timings: dict[tuple[str, str | None], tuple[int, int]] | None = None,
 ) -> list[CandidatePath]:
     """Discover bounded USD-anchored multi-hop arbitrage cycles across CEX, DEX, and bridges."""
@@ -864,19 +889,23 @@ def discover_multihop_paths(
 
     _dfs(_ANCHOR_NODE, [], {_ANCHOR_NODE}, 0, 0, set())
 
-    # Deduplicate per (target_canonical_id, entry_venue, exit_venue) keeping top 2 distinct paths
-    discovered.sort(key=lambda p: p.coarse_net_spread_pct, reverse=True)
+    # Deduplicate per (target_canonical_id, entry_venue, exit_venue) and cap per target token
+    discovered.sort(key=lambda p: (-_stage1_priority_score(p), -p.coarse_net_spread_pct))
     bucket_counts: dict[tuple[str, str, str], int] = defaultdict(int)
+    target_counts: dict[str, int] = defaultdict(int)
     seen_sigs: set[str] = set()
     kept: list[CandidatePath] = []
     for path in discovered:
         if path.path_signature in seen_sigs:
+            continue
+        if max_paths_per_target > 0 and target_counts[path.target_canonical_id] >= max_paths_per_target:
             continue
         bkey = (path.target_canonical_id, path.entry_venue, path.exit_venue)
         if bucket_counts[bkey] >= 2:
             continue
         seen_sigs.add(path.path_signature)
         bucket_counts[bkey] += 1
+        target_counts[path.target_canonical_id] += 1
         kept.append(path)
         if len(kept) >= max_paths:
             break

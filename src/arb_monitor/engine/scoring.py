@@ -61,6 +61,7 @@ def score_and_classify_candidate(
     dislocation_flags: Sequence[str],
     thresholds: ThresholdsConfig,
     latency_rejected_reason: str | None = None,
+    infeasible_reasons: Sequence[str] = (),
 ) -> tuple[float, ScoreBreakdown, HandoffTier, RiskProfile, float]:
     """Compute 0-100 Actionability Score, RiskProfile, projected spread, and HandoffTier."""
     hard_reject_reasons: list[str] = []
@@ -77,7 +78,15 @@ def score_and_classify_candidate(
         hard_reject_reasons.append(latency_rejected_reason)
 
     if capacity.optimal_size_usd <= 0.0:
-        hard_reject_reasons.append("insufficient_liquidity")
+        unique_infeasible: list[str] = []
+        for reason in infeasible_reasons:
+            cleaned = reason.strip() if isinstance(reason, str) else ""
+            if cleaned and cleaned not in hard_reject_reasons and cleaned not in unique_infeasible:
+                unique_infeasible.append(cleaned)
+        if unique_infeasible:
+            hard_reject_reasons.extend(unique_infeasible)
+        elif not latency_rejected_reason:
+            hard_reject_reasons.append("insufficient_liquidity")
 
     hard_reject_passed = len(hard_reject_reasons) == 0
 

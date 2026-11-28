@@ -2463,6 +2463,11 @@ class MonitorPipeline:
                 ),
                 None,
             )
+            sim_infeasible_reasons: list[str] = []
+            for m in multi_sims:
+                reason = m.simulation.infeasible_reason
+                if reason and reason not in sim_infeasible_reasons:
+                    sim_infeasible_reasons.append(reason)
 
             optimal_sim = next(
                 (
@@ -2644,6 +2649,7 @@ class MonitorPipeline:
                 dislocation_flags=dislocation_flags,
                 thresholds=thresholds,
                 latency_rejected_reason=latency_reason if capacity.optimal_size_usd <= 0.0 else None,
+                infeasible_reasons=sim_infeasible_reasons if capacity.optimal_size_usd <= 0.0 else (),
             )
             if cap_restricted and "VENUE_HOURLY_WITHDRAW_CAP" not in risk_profile.execution_risk_flags:
                 risk_profile = risk_profile.model_copy(
