@@ -62,7 +62,7 @@ class ThresholdsConfig(BaseModel):
     trial_capital_usd: float = 100.0
     leg_slippage_guard_bps: int = 100
     max_ai_candidates_per_cycle: int = 5
-    max_cycle_gap_s: float = 180.0
+    max_cycle_gap_s: float = 300.0
     min_sane_price_usd: float = 1e-12
     max_stage1_dex_cex_price_ratio: float = 100.0
     core_hub_symbols: list[str] = Field(
@@ -143,6 +143,7 @@ class SchedulerConfig(BaseModel):
     dex_whitelist_hysteresis_ratio: float = 0.5
     incremental_mapping_refresh_s: float = 300.0
     coingecko_max_ticker_pages: int = 10
+    goplus_cache_ttl_s: float = 3600.0
 
 
 class ConsoleConfig(BaseModel):

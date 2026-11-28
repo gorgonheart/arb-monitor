@@ -140,5 +140,6 @@ class HandoffCycleSnapshot(BaseModel):
     edge_cache_hit_rate: float = 0.0
     collector_error_count: int = 0
     wallet_verified_by_venue: dict[str, float] = Field(default_factory=dict)
+    stage_timings_s: dict[str, float] = Field(default_factory=dict)
     top_candidates: list[ExecutionCandidatePacket] = Field(default_factory=list)
     all_candidates: list[ExecutionCandidatePacket] = Field(default_factory=list)

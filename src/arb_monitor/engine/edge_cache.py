@@ -1,0 +1,94 @@
+"""Stage 2 intra-cycle edge cache and cross-cycle GoPlus security TTL cache."""
+
+from __future__ import annotations
+
+import time
+from collections import OrderedDict
+
+from arb_monitor.engine.multihop_sim import ResolvedEdgeData
+from arb_monitor.models import (
+    BridgeQuoteLadder,
+    DexQuoteLadder,
+    OrderBookSnapshot,
+    SecurityReport,
+)
+
+
+class GoPlusTTLCache:
+    """Bounded cross-cycle TTL cache for non-None GoPlus SecurityReport lookups."""
+
+    def __init__(self, ttl_s: float = 3600.0, max_entries: int = 4096) -> None:
+        self.ttl_s = max(0.0, float(ttl_s))
+        self.max_entries = max(0, int(max_entries))
+        self._entries: OrderedDict[tuple[str, str], tuple[float, SecurityReport]] = OrderedDict()
+        self.hits: int = 0
+        self.misses: int = 0
+
+    @property
+    def size(self) -> int:
+        return len(self._entries)
+
+    def get(
+        self,
+        key: tuple[str, str],
+        now_mono: float | None = None,
+    ) -> tuple[bool, SecurityReport | None]:
+        entry = self._entries.get(key)
+        if entry is None:
+            self.misses += 1
+            return False, None
+        expires_at, report = entry
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        if self.ttl_s <= 0.0 or now > expires_at:
+            self._entries.pop(key, None)
+            self.misses += 1
+            return False, None
+        self.hits += 1
+        return True, report
+
+    def put(
+        self,
+        key: tuple[str, str],
+        report: SecurityReport | None,
+        now_mono: float | None = None,
+    ) -> None:
+        if report is None or self.ttl_s <= 0.0 or self.max_entries <= 0:
+            return
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        if key in self._entries:
+            self._entries.pop(key, None)
+        while len(self._entries) >= self.max_entries:
+            self._entries.popitem(last=False)
+        self._entries[key] = (now + self.ttl_s, report)
+
+
+class Stage2EdgeCache:
+    """Per-cycle memoization cache for CEX books, DEX pair ladders, bridges, and GoPlus."""
+
+    def __init__(self) -> None:
+        self.cex_books_usd: dict[tuple[str, str], OrderBookSnapshot] = {}
+        self.cex_books_raw: dict[tuple[str, str], OrderBookSnapshot] = {}
+        self.cex_vol_15m: dict[tuple[str, str], float] = {}
+        self.dex_ladders: dict[tuple[str, str, str], DexQuoteLadder | None] = {}
+        self.bridge_ladders: dict[tuple[str, str, str, str], BridgeQuoteLadder | None] = {}
+        self.security_by_contract: dict[tuple[str, str], SecurityReport | None] = {}
+        self._cex_fetched: set[tuple[str, str]] = set()
+        self.hits: int = 0
+        self.misses: int = 0
+
+    @property
+    def hit_rate(self) -> float:
+        """Return cache hit ratio in [0.0, 1.0], or 0.0 when no edges were requested."""
+        total = self.hits + self.misses
+        return (self.hits / total) if total > 0 else 0.0
+
+    def to_resolved_edge_data(self) -> ResolvedEdgeData:
+        return ResolvedEdgeData(
+            cex_books_usd=dict(self.cex_books_usd),
+            cex_books_raw=dict(self.cex_books_raw),
+            dex_ladders={k: v for k, v in self.dex_ladders.items() if v is not None},
+            bridge_ladders={k: v for k, v in self.bridge_ladders.items() if v is not None},
+            security_by_contract={
+                k: v for k, v in self.security_by_contract.items() if v is not None
+            },
+        )

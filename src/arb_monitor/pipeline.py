@@ -27,7 +27,9 @@ from arb_monitor.collectors import (
 from arb_monitor.config import AppSettings, CEXVenueConfig, WebhookConfig
 from arb_monitor.engine import (
     ExecutionContext,
+    GoPlusTTLCache,
     ResolvedEdgeData,
+    Stage2EdgeCache,
     build_execution_candidate_packet,
     compute_capacity_profile,
     detect_price_dislocation_suspect,
@@ -339,38 +341,6 @@ class CycleSummary(BaseModel):
     top_packets: list[ExecutionCandidatePacket] = Field(default_factory=list)
 
 
-class Stage2EdgeCache:
-    """Per-cycle memoization cache for CEX books, DEX pair ladders, bridges, and GoPlus."""
-
-    def __init__(self) -> None:
-        self.cex_books_usd: dict[tuple[str, str], OrderBookSnapshot] = {}
-        self.cex_books_raw: dict[tuple[str, str], OrderBookSnapshot] = {}
-        self.cex_vol_15m: dict[tuple[str, str], float] = {}
-        self.dex_ladders: dict[tuple[str, str, str], DexQuoteLadder | None] = {}
-        self.bridge_ladders: dict[tuple[str, str, str, str], BridgeQuoteLadder | None] = {}
-        self.security_by_contract: dict[tuple[str, str], SecurityReport | None] = {}
-        self._cex_fetched: set[tuple[str, str]] = set()
-        self.hits: int = 0
-        self.misses: int = 0
-
-    @property
-    def hit_rate(self) -> float:
-        """Return cache hit ratio in [0.0, 1.0], or 0.0 when no edges were requested."""
-        total = self.hits + self.misses
-        return (self.hits / total) if total > 0 else 0.0
-
-    def to_resolved_edge_data(self) -> ResolvedEdgeData:
-        return ResolvedEdgeData(
-            cex_books_usd=dict(self.cex_books_usd),
-            cex_books_raw=dict(self.cex_books_raw),
-            dex_ladders={k: v for k, v in self.dex_ladders.items() if v is not None},
-            bridge_ladders={k: v for k, v in self.bridge_ladders.items() if v is not None},
-            security_by_contract={
-                k: v for k, v in self.security_by_contract.items() if v is not None
-            },
-        )
-
-
 class MonitorPipeline:
     """Coordinates Stage 0 mapping, Stage 1 scanning, Stage 2 simulation, and Stage 3 AI/alerts."""
 
@@ -423,6 +393,7 @@ class MonitorPipeline:
         self._cycle_count = 0
         self._last_cycle_was_discovery = False
         self._current_cycle_error_count = 0
+        self._goplus_ttl_cache = GoPlusTTLCache(ttl_s=settings.scheduler.goplus_cache_ttl_s)
         self._logger = structlog.get_logger().bind(component="monitor_pipeline")
 
     @classmethod
@@ -2120,23 +2091,23 @@ class MonitorPipeline:
                     else:
                         dex_wave2_legs.append(leg)
 
-                if leg.chain_id and leg.out_contract and leg.out_symbol.upper() not in _USD_STABLES:
+                for contract_addr, contract_sym in (
+                    (leg.out_contract, leg.out_symbol),
+                    (leg.in_contract, leg.in_symbol),
+                ):
+                    if not (leg.chain_id and contract_addr and contract_sym.upper() not in _USD_STABLES):
+                        continue
                     c_info = self.chain_registry.get_chain(leg.chain_id)
-                    if c_info is not None:
-                        norm_c = normalize_contract_address(leg.chain_id, leg.out_contract)
-                        g_key = (leg.chain_id, norm_c)
-                        if g_key in cache.security_by_contract or g_key in goplus_requests:
-                            cache.hits += 1
-                        else:
-                            cache.misses += 1
-                            goplus_requests[g_key] = (c_info, norm_c)
-
-                if leg.chain_id and leg.in_contract and leg.in_symbol.upper() not in _USD_STABLES:
-                    c_info = self.chain_registry.get_chain(leg.chain_id)
-                    if c_info is not None:
-                        norm_c = normalize_contract_address(leg.chain_id, leg.in_contract)
-                        g_key = (leg.chain_id, norm_c)
-                        if g_key in cache.security_by_contract or g_key in goplus_requests:
+                    if c_info is None:
+                        continue
+                    norm_c = normalize_contract_address(leg.chain_id, contract_addr)
+                    g_key = (leg.chain_id, norm_c)
+                    if g_key in cache.security_by_contract or g_key in goplus_requests:
+                        cache.hits += 1
+                    else:
+                        ttl_hit, cached_sec = self._goplus_ttl_cache.get(g_key)
+                        if ttl_hit:
+                            cache.security_by_contract[g_key] = cached_sec
                             cache.hits += 1
                         else:
                             cache.misses += 1
@@ -2190,6 +2161,7 @@ class MonitorPipeline:
                     cache.dex_ladders[key] = res
                 elif kind == "goplus":
                     cache.security_by_contract[key] = res
+                    self._goplus_ttl_cache.put(key, res)
 
         # Wave 2: Target-token DEX sells & Cross-chain bridge ladders
         dex_wave2_requests: dict[
@@ -2348,10 +2320,13 @@ class MonitorPipeline:
         self._last_cycle_was_discovery = False
         self._current_cycle_error_count = 0
 
+        t_stage0 = time.monotonic()
         await self.refresh_mappings_if_due(now_ts=ts)
         await self.refresh_incremental_if_due(now_ts=ts)
+        stage0_s = round(time.monotonic() - t_stage0, 4)
 
         thresholds = self.settings.thresholds
+        t_stage1 = time.monotonic()
         raw_coarse_quotes = await self._collect_stage1_quotes(ts)
         coarse_quotes, noise_filtered = filter_noisy_stage1_quotes(
             raw_coarse_quotes,
@@ -2359,7 +2334,9 @@ class MonitorPipeline:
             max_dex_cex_price_ratio=thresholds.max_stage1_dex_cex_price_ratio,
         )
         await self.sink.enqueue_coarse_quotes(coarse_quotes)
+        stage1_s = round(time.monotonic() - t_stage1, 4)
 
+        t_graph = time.monotonic()
         cex_taker_fees = {c.id: c.taker_fee for c in self.settings.cexs if c.enabled}
         active_hub_ids = select_active_hub_ids(
             coarse_quotes,
@@ -2419,8 +2396,14 @@ class MonitorPipeline:
                     covered_pairs.add(key)
 
         candidate_paths = candidate_paths[: thresholds.max_stage2_candidates_per_cycle]
+        graph_s = round(time.monotonic() - t_graph, 4)
+
+        t_prefetch = time.monotonic()
         edge_cache = await self._prefetch_edge_cache(candidate_paths, coarse_quotes, ts)
         resolved_edges = edge_cache.to_resolved_edge_data()
+        stage2_prefetch_s = round(time.monotonic() - t_prefetch, 4)
+
+        t_sim = time.monotonic()
 
         evaluated_items: list[dict[str, Any]] = []
         seen_stage2_keys: set[RouteKey] = set()
@@ -2701,6 +2684,8 @@ class MonitorPipeline:
                 -item["capacity"].max_single_profit_usd,
             )
         )
+        stage2_sim_s = round(time.monotonic() - t_sim, 4)
+        t_stage3 = time.monotonic()
 
         verified_count = 0
         ai_calls_count = 0
@@ -2924,6 +2909,20 @@ class MonitorPipeline:
             wallet_verified_json=json.dumps(wallet_stats, sort_keys=True),
         )
         await self.sink.enqueue_cycle_telemetry(telemetry)
+        stage3_s = round(time.monotonic() - t_stage3, 4)
+        stage_timings_s = {
+            "stage0_s": stage0_s,
+            "stage1_s": stage1_s,
+            "graph_s": graph_s,
+            "stage2_prefetch_s": stage2_prefetch_s,
+            "stage2_sim_s": stage2_sim_s,
+            "stage3_s": stage3_s,
+        }
+        self._logger.info(
+            "cycle_stage_timings",
+            cycle=self._cycle_count,
+            **stage_timings_s,
+        )
 
         snapshot = HandoffCycleSnapshot(
             cycle_ts=ts,
@@ -2936,6 +2935,7 @@ class MonitorPipeline:
             edge_cache_hit_rate=edge_hit_rate,
             collector_error_count=self._current_cycle_error_count,
             wallet_verified_by_venue=wallet_verified_by_venue,
+            stage_timings_s=stage_timings_s,
             top_candidates=top_packets,
             all_candidates=all_packets,
         )

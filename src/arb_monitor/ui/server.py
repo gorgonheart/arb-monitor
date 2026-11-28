@@ -61,6 +61,7 @@ def create_console_app(
                 "edge_cache_hit_rate": 0.0,
                 "collector_error_count": 0,
                 "wallet_verified_by_venue": {},
+                "stage_timings_s": {},
             }
         return {
             "status": "ready",
@@ -75,6 +76,7 @@ def create_console_app(
             "edge_cache_hit_rate": snap.edge_cache_hit_rate,
             "collector_error_count": snap.collector_error_count,
             "wallet_verified_by_venue": snap.wallet_verified_by_venue,
+            "stage_timings_s": snap.stage_timings_s,
         }
 
     @app.get("/api/v1/candidates/top")
