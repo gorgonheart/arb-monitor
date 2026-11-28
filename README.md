@@ -6,17 +6,17 @@ Read-only cross-venue multi-hop Web3 arbitrage intelligence, latency-gated flow 
 
 1. **Stage 0 — L1–L3 Dynamic Asset & Per-Chain Wallet Alignment (`src/arb_monitor/mapping/`)**
    - Normalizes vendor network aliases to CAIP-2 chain IDs (`config/chain_registry.yaml`), with expanded Core Hubs (`USDT`, `USDC`, `FDUSD`, `DAI`, `ETH`, `WETH`, `WBTC`, `cbBTC`, `SOL`, `WSOL`, `BNB`, `WBNB`, `ARB`, `CAKE`, `AERO`, `JitoSOL`) and per-chain settlement latency & public-mempool metadata.
-   - Joins CEX wallet networks, CoinGecko platforms/tickers (`max_pages=10`), and LI.FI tokens strictly by `(chain_id, contract_address)`, backfills contract-less CEX network fees/flags onto verified contracts, and runs 5-minute incremental wallet-status overlays + new-listing diffs.
+   - Joins CEX wallet networks, CoinGecko platforms/tickers (`max_pages=10`, optional `ARB_MONITOR__AGGREGATORS__COINGECKO_API_KEY` Demo key), and LI.FI tokens strictly by `(chain_id, contract_address)`, preserves previously healthy CEX venues across transient rebuild failures via stale-while-revalidate merge (recording preserved venues in `data/mapping/mapping_freshness.json`), backfills contract-less CEX network fees/flags onto verified contracts, and runs 5-minute incremental wallet-status overlays + new-listing diffs.
    - Quarantines corporate-action / stock-split anomalies (`CORP_ACTION_SPLIT_SUSPECT`) and flags static MEV exposure (`engine/sanity_guard.py`).
 2. **Stage 1 — Hub-Constrained Multi-Hop Path Graph (`src/arb_monitor/engine/path_graph.py`)**
-   - Concurrently polls enabled CEX venues via async CCXT and DEX pools via two-tier adaptive whitelisting on DexScreener.
+   - Concurrently polls enabled CEX venues via async CCXT and DEX pools via two-tier adaptive whitelisting on DexScreener, with liquidity- and wallet-weighted anti-starvation ranking (`<= 3` paths per target token).
    - Builds a USD-anchored directed execution graph across Core Hubs + dynamically promoted high-liquidity hubs (`hub_min_volume_24h_usd = $5M`, `hub_min_dex_liquidity_usd = $500k`), supporting **2–4 transform hops** (up to 6 atomic legs including `ONCHAIN_WITHDRAW`, `ONCHAIN_DEPOSIT`, `CROSSCHAIN_BRIDGE`, and cross-chain `ONCHAIN_DEPOSIT(chain_a) -> ONCHAIN_WITHDRAW(chain_b)` pass-through across both traditional CEXs and Hybrid CLOB DEXs when `chain_a != chain_b`).
-3. **Stage 2 — Edge-Cached Flow Simulation, Hard Latency Gates & 0–100 Actionability Scoring (`src/arb_monitor/engine/multihop_sim.py`, `scoring.py`)**
-   - Shares L2 USD & raw cross-pair orderbooks, generalized DEX pair ladders, LI.FI bridge quotes, and GoPlus reports via a per-cycle `Stage2EdgeCache`.
-   - Hard-rejects slow bridges (`> 600s`) and slow total paths (`> 900s`), enforces decay-vs-latency arrival checks (`min_projected_arrival_spread_pct = 5%`), computes cycle-aware stability (`max_cycle_gap_s = 180s`), separates deterministic hard-rejects (`HONEYPOT`, `TRANSFER_PAUSABLE`, `HIGH_COMBINED_TAX`) from soft audit flags (`MINTABLE`, `BLACKLIST_ENABLED`, `OWNERSHIP_RECLAIMABLE`), and ranks candidates into `TIER_A_TRIAL_EXEC`, `TIER_B_AI_AUDIT_FIRST`, `WATCHLIST`, `QUARANTINED`, and `REJECTED`.
-4. **Stage 3 & Dual-Channel Handoff (`src/arb_monitor/storage/`, `src/arb_monitor/ui/`)**
-   - Runs `AnomalyFSM` + `AIAnalyst` on Top-K `TIER_A`/`TIER_B` candidates with full multi-hop `legs` and `risk_profile`.
-   - Atomically writes `data/handoff/latest_candidates.json` and Hive-partitioned `data/timeseries/candidate_packets/`, preserving `coarse_quotes` and `verified_anomalies`, and serves a zero-CDN read-only `FastAPI` Web Console + REST API.
+3. **Stage 2 — Edge-Cached Flow Simulation, Hard Latency Gates & 0–100 Actionability Scoring (`src/arb_monitor/engine/multihop_sim.py`, `scoring.py`, `edge_cache.py`)**
+   - Shares L2 USD & raw cross-pair orderbooks, generalized DEX pair ladders, LI.FI bridge quotes, and GoPlus reports via a per-cycle `Stage2EdgeCache` backed by a cross-cycle `GoPlusTTLCache` (`3600s` TTL).
+   - Hard-rejects slow bridges (`> 600s`) and slow total paths (`> 900s`), enforces decay-vs-latency arrival checks (`min_projected_arrival_spread_pct = 5%`), computes cycle-aware stability (`max_cycle_gap_s = 300s`), propagates granular `infeasible_reason` codes (`no_bridge_route`, `insufficient_dex_liquidity`, etc.), separates deterministic hard-rejects (`HONEYPOT`, `TRANSFER_PAUSABLE`, `HIGH_COMBINED_TAX`) from soft audit flags (`MINTABLE`, `BLACKLIST_ENABLED`, `OWNERSHIP_RECLAIMABLE`), and ranks candidates into `TIER_A_TRIAL_EXEC`, `TIER_B_AI_AUDIT_FIRST`, `WATCHLIST`, `QUARANTINED`, and `REJECTED`.
+4. **Stage 3, Operational Health & Dual-Channel Handoff (`src/arb_monitor/storage/`, `src/arb_monitor/ops/`, `src/arb_monitor/ui/`)**
+   - Runs `AnomalyFSM` + `AIAnalyst` on Top-K `TIER_A`/`TIER_B` candidates with full multi-hop `legs` and `risk_profile`, and `HealthMonitor` for DEX outage / circuit-breaker / required-CEX webhook alerts (`dispatch_system_alert`).
+   - Atomically writes `data/handoff/latest_candidates.json` and Hive-partitioned `data/timeseries/candidate_packets/`, `coarse_quotes`, `verified_anomalies`, and `cycle_telemetry` (with `dt=` partition pruning in `DuckDBRepository` and daily compaction via `arb_monitor.storage.compaction`), and serves a zero-CDN read-only `FastAPI` Web Console + REST API.
 
 ## Environment Setup
 
@@ -36,7 +36,9 @@ For per-CEX read-only metadata credentials (`fetch_currencies` wallet verificati
 - `ARB_MONITOR_CEX_{VENUE}_API_SECRET`
 - `ARB_MONITOR_CEX_{VENUE}_PASSWORD` (for passphrased venues such as `OKX`)
 
-See the Phase 3 M1–M4 roadmap and Milestone 1 design in [Phase 3 Roadmap & M1 Design](docs/superpowers/specs/2026-11-27-arb-monitor-phase3-roadmap-and-m1-design.md) and the Hybrid DEX integration design in [Hybrid Orderbook DEX Design](docs/superpowers/specs/2026-11-27-arb-monitor-hybrid-dex-crosschain-design.md).
+For optional CoinGecko Demo API rate-limit relief during Stage 0 rebuilds, set `ARB_MONITOR__AGGREGATORS__COINGECKO_API_KEY`. Stage 0 also writes a runtime freshness sidecar `data/mapping/mapping_freshness.json` under git-ignored `data/` (`{"stale_venues": [...], "ts": "..."}`); it is safe to delete (a missing file assumes all mappings are fresh), and `diagnostics/report.py` rejects any required venue listed there until a clean Stage 0 rebuild clears it.
+
+See the Phase 3 M1–M4 roadmap and Milestone 1 design in [Phase 3 Roadmap & M1 Design](docs/superpowers/specs/2026-11-27-arb-monitor-phase3-roadmap-and-m1-design.md), the [M1 Closure & M2 Core Hardening Design](docs/superpowers/specs/2026-11-28-arb-monitor-m1-close-and-m2-hardening-design.md), and the Hybrid DEX integration design in [Hybrid Orderbook DEX Design](docs/superpowers/specs/2026-11-27-arb-monitor-hybrid-dex-crosschain-design.md).
 
 ### Hybrid Orderbook DEXs (`HYBRID_DEX`) & Cross-Chain Hubs
 
@@ -46,7 +48,7 @@ See the Phase 3 M1–M4 roadmap and Milestone 1 design in [Phase 3 Roadmap & M1 
 - **Aster** (`aster`): Public CCXT Spot V3 (`params={"type": "spot"}`) with contract-verified `baseAssetAddress` and multi-chain hub enrichment across BSC (`eip155:56`), Arbitrum (`eip155:42161`), Ethereum (`eip155:1`), and Solana (`solana:mainnet`). Because Aster's public CCXT endpoints do not expose live deposit/withdraw switches, its synthesized records conservatively carry `wallet_status_verified=False` (preventing auto-promotion to `TIER_A_TRIAL_EXEC`) and enforce `hourly_withdraw_cap_usd: 100000.0` as a hard cap on optimal/max-viable capital.
 - **Backpack** (`backpack`): Public CCXT spot markets and native `/api/v1/assets` per-chain `networks` with `wallet_status_verified=True`.
 
-Cross-chain pass-through (`ONCHAIN_DEPOSIT(chain_a) -> ONCHAIN_WITHDRAW(chain_b)` for `chain_a != chain_b`) is enabled across both `HYBRID_DEX` and `CEX` venues, while M1 Exit Gate wallet coverage (`>= 3` venues at `>= 80%`) continues to be evaluated strictly over traditional `CEX` venues.
+Cross-chain pass-through (`ONCHAIN_DEPOSIT(chain_a) -> ONCHAIN_WITHDRAW(chain_b)` for `chain_a != chain_b`) is enabled across both `HYBRID_DEX` and `CEX` venues, while M1 Exit Gate wallet coverage (Binance-first default `binance`, overridable via `--required-cex-venues` and `--min-cex-verified-ratio`) continues to be evaluated strictly over traditional `CEX` venues (`HYBRID_DEX` venues never satisfy the CEX gate).
 
 ## Running the Monitor
 
@@ -81,6 +83,7 @@ CLI options:
 - `--dry-run`: execute against offline recorded fixture bundle
 - `--fixture-bundle`: custom recorded market bundle JSON path
 - `--max-cycles`: cap polling iterations before graceful flush & exit
+- `--max-duration-s`: cap total wall-clock run duration in seconds before graceful flush & exit
 - `--data-dir`: override `storage.data_dir`
 - `--serve`: serve the read-only FastAPI Web Console alongside the monitor pipeline
 - `--ui-only`: serve only the read-only Web Console over `data_dir`
@@ -90,30 +93,39 @@ CLI options:
 ## Read-Only Console & Downstream REST API Endpoints
 
 - `GET /` — 4-tab self-contained Web Console (Top-K Ranked Board + Quarantined Drawer, Multi-Hop Step Visualizer with `$100` Trial / Optimal toggle, JSON Handoff Inspector, L1–L3 Mapping & Wallet Matrix)
-- `GET /api/v1/status` — latest cycle timestamp, duration, active hubs, tier counts, `is_discovery_cycle`, `stage1_noise_pools_filtered`, `edge_cache_hit_rate`, `collector_error_count`, and `wallet_verified_by_venue`
+- `GET /api/v1/status` — latest cycle timestamp, duration, active hubs, tier counts, `is_discovery_cycle`, `stage1_noise_pools_filtered`, `edge_cache_hit_rate`, `collector_error_count`, `wallet_verified_by_venue`, `stage_timings_s`, and `health_status`
 - `GET /api/v1/candidates/top?tiers=TIER_A_TRIAL_EXEC,TIER_B_AI_AUDIT_FIRST&min_score=0&limit=10` — ranked `ExecutionCandidatePacket` handoff list
 - `GET /api/v1/candidates/all` — full cycle candidate list (including `QUARANTINED` and `REJECTED`)
 - `GET /api/v1/anomalies/recent?limit=100` — DuckDB query over recent `verified_anomalies`
 - `GET /api/v1/mappings/summary` — L1–L3 asset mapping and per-venue/chain wallet verification stats
 
-## Phase 3 M1 Diagnostics & Calibration CLIs
+## Phase 3 M1 Diagnostics, Calibration & Storage CLIs
 
 ### Read-Only Preflight Checker
 
-Validate read-only CEX credential presence, proxy routing, LLM/search/webhook readiness, and (when online) `fetch_currencies_guarded()` without printing any secrets:
+Validate read-only CEX credential presence, proxy routing, LLM/search/webhook readiness, and (when online) `fetch_currencies_guarded()` without printing any secrets (`--required-venues binance` scopes `--strict` checks):
 
 ```powershell
 $env:PYTHONPATH="E:/arbitrage/src"
-& "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.diagnostics.preflight --config config/settings.example.yaml --offline --json
+& "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.diagnostics.preflight --config config/settings.example.yaml --offline --json --required-venues binance
 ```
 
 ### Automated 24–72h Shadow-Run Calibration Report
 
-Analyze `cycle_telemetry`, `candidate_packets`, `verified_anomalies`, and `asset_mapping.parquet` via DuckDB + Polars and evaluate M1 Exit Criteria:
+Analyze `cycle_telemetry`, `candidate_packets`, `verified_anomalies`, and `asset_mapping.parquet` via DuckDB + Polars and evaluate M1 Exit Criteria (`>= 24h`, `regular_cycle_p95_s < 45s`, Binance-first CEX wallet verification with stale-mapping rejection, and `<= 2%` error-cycle budget):
 
 ```powershell
 $env:PYTHONPATH="E:/arbitrage/src"
-& "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.diagnostics.report --data-dir data --hours 72 --output reports/m1_shadow_report.md
+& "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.diagnostics.report --data-dir data --hours 72 --max-regular-p95-s 45 --required-cex-venues binance --min-cex-verified-ratio 0.0 --max-error-cycle-ratio 0.02 --output reports/m1_shadow_report.md
+```
+
+### Daily Parquet Compaction CLI
+
+Atomically merge multi-part Parquet files in completed past `dt=YYYY-MM-DD` partitions (never mutating today's active partition):
+
+```powershell
+$env:PYTHONPATH="E:/arbitrage/src"
+& "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.storage.compaction --data-dir data --dry-run --json
 ```
 
 ## Running Tests
