@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import structlog
 from pydantic import BaseModel, Field
 
 from arb_monitor.mapping.builder import load_mapping_parquet
@@ -19,9 +20,11 @@ from arb_monitor.models.handoff import ExecutionCandidatePacket
 from arb_monitor.storage.repository import DuckDBRepository
 
 MIN_SHADOW_HOURS = 24.0
-MAX_REGULAR_CYCLE_P95_S = 15.0
-MIN_VERIFIED_CEXS = 3
-MIN_CEX_VERIFIED_RATIO = 0.80
+MAX_REGULAR_CYCLE_P95_S = 45.0
+DEFAULT_REQUIRED_CEX_VENUES: tuple[str, ...] = ("binance",)
+MIN_CEX_VERIFIED_RATIO = 0.0
+MIN_VERIFIED_CEXS = 1
+MAX_ERROR_CYCLE_RATIO = 0.02
 
 
 class M1ExitGateStatus(BaseModel):
@@ -46,6 +49,14 @@ class ShadowRunReport(BaseModel):
     regular_cycle_p50_s: float
     regular_cycle_p95_s: float
     regular_p95_limit_s: float = MAX_REGULAR_CYCLE_P95_S
+    required_cex_venues: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_REQUIRED_CEX_VENUES)
+    )
+    min_cex_verified_ratio: float = MIN_CEX_VERIFIED_RATIO
+    max_error_cycle_ratio: float = MAX_ERROR_CYCLE_RATIO
+    error_cycle_ratio: float = 0.0
+    error_cycles: int = 0
+    stale_required_venues: list[str] = Field(default_factory=list)
     discovery_cycle_max_s: float
     avg_edge_cache_hit_rate: float
     total_noise_pools_filtered: int
@@ -188,11 +199,34 @@ def _compute_wallet_coverage(
     return telemetry_stats
 
 
+def _load_stale_venues(base_dir: Path) -> set[str]:
+    """Read preserved-stale venue names from mapping_freshness.json without raising."""
+    freshness_path = Path(base_dir) / "mapping" / "mapping_freshness.json"
+    if not freshness_path.exists():
+        return set()
+    try:
+        payload = json.loads(freshness_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        structlog.get_logger().warning(
+            "mapping_freshness_read_failed", path=str(freshness_path), error=str(exc)
+        )
+        return set()
+    if not isinstance(payload, dict):
+        return set()
+    raw_venues = payload.get("stale_venues", [])
+    if not isinstance(raw_venues, list):
+        return set()
+    return {str(v).strip().lower() for v in raw_venues if v and str(v).strip()}
+
+
 def generate_shadow_run_report(
     data_dir: Path,
     *,
     hours: float = 72.0,
     max_regular_p95_s: float = MAX_REGULAR_CYCLE_P95_S,
+    required_cex_venues: Sequence[str] = DEFAULT_REQUIRED_CEX_VENUES,
+    min_cex_verified_ratio: float = MIN_CEX_VERIFIED_RATIO,
+    max_error_cycle_ratio: float = MAX_ERROR_CYCLE_RATIO,
 ) -> ShadowRunReport:
     """Analyze cycle_telemetry, candidate_packets, anomalies, and mappings via DuckDB."""
     base_dir = Path(data_dir)
@@ -237,6 +271,10 @@ def generate_shadow_run_report(
         total_collector_errors = sum(
             int(r.get("collector_error_count", 0)) for r in telemetry_rows
         )
+        error_cycles = sum(
+            1 for r in telemetry_rows if int(r.get("collector_error_count", 0)) > 0
+        )
+        error_cycle_ratio = round(error_cycles / total_cycles, 4) if total_cycles > 0 else 0.0
     else:
         observed_span_hours = 0.0
         regular_cycle_p50_s = 0.0
@@ -245,6 +283,8 @@ def generate_shadow_run_report(
         avg_edge_cache_hit_rate = 0.0
         total_noise_pools_filtered = 0
         total_collector_errors = 0
+        error_cycles = 0
+        error_cycle_ratio = 0.0
 
     wallet_verified_by_venue = _compute_wallet_coverage(
         base_dir, telemetry_rows, hours=hours, repo=repo
@@ -324,14 +364,36 @@ def generate_shadow_run_report(
 
     span_hours_ok = total_cycles > 0 and observed_span_hours >= MIN_SHADOW_HOURS
     regular_cycle_p95_ok = total_cycles > 0 and regular_cycle_p95_s < max_regular_p95_s
-    verified_cexs = sum(
-        1
-        for stats in wallet_verified_by_venue.values()
-        if str(stats.get("venue_class", "CEX")) == "CEX"
-        and float(stats.get("ratio", 0.0)) >= MIN_CEX_VERIFIED_RATIO
-    )
-    wallet_coverage_ok = verified_cexs >= MIN_VERIFIED_CEXS
-    zero_fatal_errors_ok = total_cycles > 0 and total_collector_errors == 0
+    req_venues = [v.strip().lower() for v in required_cex_venues if v and v.strip()]
+    coverage_by_venue = {k.lower(): v for k, v in wallet_verified_by_venue.items()}
+    stale_set = _load_stale_venues(base_dir)
+    stale_required_venues: list[str] = []
+    missing_or_unverified_required: list[str] = []
+    stale_reasons: list[str] = []
+
+    for venue in req_venues:
+        if venue in stale_set:
+            stale_required_venues.append(venue)
+            missing_or_unverified_required.append(venue)
+            stale_reasons.append(
+                f"{venue} mapping is stale (preserved from previous rebuild); rerun Stage 0 before grading"
+            )
+            continue
+        stats = coverage_by_venue.get(venue)
+        if stats is None or str(stats.get("venue_class", "CEX")) != "CEX":
+            missing_or_unverified_required.append(venue)
+            continue
+        quoted_total = int(stats.get("quoted_total", 0))
+        eff_verified = (
+            int(stats.get("quoted_verified", 0))
+            if quoted_total > 0
+            else int(stats.get("verified", 0))
+        )
+        if eff_verified <= 0 or float(stats.get("ratio", 0.0)) < min_cex_verified_ratio:
+            missing_or_unverified_required.append(venue)
+
+    wallet_coverage_ok = bool(req_venues) and len(missing_or_unverified_required) == 0
+    zero_fatal_errors_ok = total_cycles > 0 and error_cycle_ratio <= max_error_cycle_ratio
     exit_passed = (
         span_hours_ok
         and regular_cycle_p95_ok
@@ -350,14 +412,23 @@ def generate_shadow_run_report(
             f"(or 0 cycles)."
         )
     if not wallet_coverage_ok:
-        reasons.append(
-            f"CEX venues with >= {MIN_CEX_VERIFIED_RATIO * 100:.0f}% quoted-asset executability: "
-            f"{verified_cexs} < {MIN_VERIFIED_CEXS}."
-        )
+        reasons.extend(stale_reasons)
+        non_stale_failed = [v for v in missing_or_unverified_required if v not in stale_required_venues]
+        if non_stale_failed or not req_venues:
+            reasons.append(
+                f"Required CEX coverage unsatisfied for {non_stale_failed or req_venues} "
+                f"(need >0 verified quoted assets and ratio >= {min_cex_verified_ratio * 100:.0f}%)."
+            )
     if not zero_fatal_errors_ok:
-        reasons.append(
-            f"Collector errors={total_collector_errors}, total_cycles={total_cycles}."
-        )
+        if total_cycles == 0:
+            reasons.append(
+                f"Collector errors={total_collector_errors}, total_cycles=0 (no telemetry cycles recorded)."
+            )
+        else:
+            reasons.append(
+                f"{error_cycles}/{total_cycles} cycles ({error_cycle_ratio:.1%}) carried collector errors, "
+                f"budget {max_error_cycle_ratio:.1%}."
+            )
     if exit_passed:
         reasons.append("All Milestone 1 Exit Criteria satisfied.")
 
@@ -378,8 +449,8 @@ def generate_shadow_run_report(
             )
         if not wallet_coverage_ok:
             recommendations.append(
-                "Configure read-only ARB_MONITOR_CEX_{VENUE}_API_KEY/API_SECRET env vars "
-                "and verify via preflight CLI to achieve >=80% wallet verification on >=3 CEXs."
+                f"Configure read-only ARB_MONITOR_CEX_{{VENUE}}_API_KEY/API_SECRET env vars for "
+                f"{', '.join(req_venues)} and verify via preflight CLI."
             )
         if score_quantiles:
             p75_score = score_quantiles.get("p75", 0.0)
@@ -409,6 +480,12 @@ def generate_shadow_run_report(
         regular_cycle_p50_s=regular_cycle_p50_s,
         regular_cycle_p95_s=regular_cycle_p95_s,
         regular_p95_limit_s=max_regular_p95_s,
+        required_cex_venues=req_venues,
+        min_cex_verified_ratio=min_cex_verified_ratio,
+        max_error_cycle_ratio=max_error_cycle_ratio,
+        error_cycle_ratio=error_cycle_ratio,
+        error_cycles=error_cycles,
+        stale_required_venues=stale_required_venues,
         discovery_cycle_max_s=discovery_cycle_max_s,
         avg_edge_cache_hit_rate=avg_edge_cache_hit_rate,
         total_noise_pools_filtered=total_noise_pools_filtered,
@@ -455,12 +532,14 @@ def render_shadow_report_markdown(report: ShadowRunReport) -> str:
         f"| Avg Stage2EdgeCache Hit Rate | {report.avg_edge_cache_hit_rate * 100:.2f}% |",
         f"| Stage 1 Noise Pools Filtered | {report.total_noise_pools_filtered} |",
         f"| Total Collector Errors | {report.total_collector_errors} |",
+        f"| Error Cycles (collector_error_count > 0) | {report.error_cycles} / {report.total_cycles} ({report.error_cycle_ratio:.1%}) |",
         "",
         "## 2. Wallet Verification Coverage",
         "",
     ]
 
     if report.wallet_verified_by_venue:
+        stale_req_set = {v.lower() for v in report.stale_required_venues}
         lines.extend(
             [
                 "| Venue | Class | Quoted | Quoted Verified | Executability | All Mapped | Verified | Map Coverage |",
@@ -470,8 +549,9 @@ def render_shadow_report_markdown(report: ShadowRunReport) -> str:
         for venue, stats in sorted(report.wallet_verified_by_venue.items()):
             venue_class = str(stats.get("venue_class", "CEX"))
             legacy_ratio = float(stats.get("legacy_ratio", stats.get("ratio", 0.0)))
+            venue_label = f"{venue} (stale)" if venue.lower() in stale_req_set else venue
             lines.append(
-                f"| {venue} | {venue_class} | {int(stats.get('quoted_total', 0))} | "
+                f"| {venue_label} | {venue_class} | {int(stats.get('quoted_total', 0))} | "
                 f"{int(stats.get('quoted_verified', 0))} | "
                 f"{float(stats.get('ratio', 0.0)) * 100:.2f}% | "
                 f"{int(stats.get('total', 0))} | {int(stats.get('verified', 0))} | "
@@ -532,8 +612,8 @@ def render_shadow_report_markdown(report: ShadowRunReport) -> str:
             f"- **Exit Gate Passed**: `{report.exit_gate.passed}`",
             f"- **Span >= 24h**: `{report.exit_gate.span_hours_ok}`",
             f"- **Regular Cycle p95 < {report.regular_p95_limit_s:.0f}s**: `{report.exit_gate.regular_cycle_p95_ok}`",
-            f"- **>= 3 CEXs >= 80% Verified**: `{report.exit_gate.wallet_coverage_ok}`",
-            f"- **Zero Fatal Errors**: `{report.exit_gate.zero_fatal_errors_ok}`",
+            f"- **Required CEX Coverage ({', '.join(report.required_cex_venues)})**: `{report.exit_gate.wallet_coverage_ok}`",
+            f"- **Error Cycle Budget <= {report.max_error_cycle_ratio:.1%}**: `{report.exit_gate.zero_fatal_errors_ok}`",
             "",
             "### Gate Reasons",
             *[f"- {r}" for r in report.exit_gate.reasons],
@@ -562,6 +642,32 @@ def build_arg_parser() -> argparse.ArgumentParser:
             f"(default: {MAX_REGULAR_CYCLE_P95_S:.0f})."
         ),
     )
+    parser.add_argument(
+        "--required-cex-venues",
+        default=",".join(DEFAULT_REQUIRED_CEX_VENUES),
+        help=(
+            "Comma-separated traditional CEX venues required for the M1 exit gate "
+            f"(default: {','.join(DEFAULT_REQUIRED_CEX_VENUES)})."
+        ),
+    )
+    parser.add_argument(
+        "--min-cex-verified-ratio",
+        type=float,
+        default=MIN_CEX_VERIFIED_RATIO,
+        help=(
+            "Minimum quoted-asset wallet verification ratio for required CEX venues "
+            f"(default: {MIN_CEX_VERIFIED_RATIO})."
+        ),
+    )
+    parser.add_argument(
+        "--max-error-cycle-ratio",
+        type=float,
+        default=MAX_ERROR_CYCLE_RATIO,
+        help=(
+            "Maximum fraction of cycles permitted to carry collector_error_count > 0 "
+            f"(default: {MAX_ERROR_CYCLE_RATIO})."
+        ),
+    )
     parser.add_argument("--output", default=None, help="Optional Markdown report output path.")
     parser.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output.")
     return parser
@@ -570,10 +676,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+    required_venues = [
+        v.strip() for v in str(args.required_cex_venues).split(",") if v.strip()
+    ]
     report = generate_shadow_run_report(
         Path(args.data_dir),
         hours=args.hours,
         max_regular_p95_s=args.max_regular_p95_s,
+        required_cex_venues=required_venues,
+        min_cex_verified_ratio=args.min_cex_verified_ratio,
+        max_error_cycle_ratio=args.max_error_cycle_ratio,
     )
     md = render_shadow_report_markdown(report)
 

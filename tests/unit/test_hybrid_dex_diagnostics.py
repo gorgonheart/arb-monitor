@@ -59,7 +59,7 @@ async def test_m1_exit_gate_rejects_when_only_hybrid_dex_venues_verified(tmp_pat
         "hyperliquid": {"verified": 20, "total": 20, "ratio": 1.0, "venue_class": "HYBRID_DEX"},
         "aster": {"verified": 20, "total": 20, "ratio": 1.0, "venue_class": "HYBRID_DEX"},
         "backpack": {"verified": 20, "total": 20, "ratio": 1.0, "venue_class": "HYBRID_DEX"},
-        "binance": {"verified": 10, "total": 20, "ratio": 0.5, "venue_class": "CEX"},
+        "binance": {"verified": 0, "total": 20, "ratio": 0.0, "venue_class": "CEX"},
         "okx": {"verified": 10, "total": 20, "ratio": 0.5, "venue_class": "CEX"},
     }
     for idx in range(27):

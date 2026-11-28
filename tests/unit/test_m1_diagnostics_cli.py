@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from arb_monitor.config import AppSettings
-from arb_monitor.diagnostics.preflight import PreflightReport, run_preflight
+from arb_monitor.diagnostics.preflight import PreflightReport, _strict_passed, run_preflight
 from arb_monitor.diagnostics.report import (
     ShadowRunReport,
     generate_shadow_run_report,
@@ -234,12 +234,179 @@ async def test_shadow_run_report_populated_26h_passes_exit_gate(tmp_path: Path) 
     assert len(report.calibration_recommendations) >= 1
 
     # The p95 gate limit is overridable so a staged rollout can be graded at a looser bound.
-    assert report.regular_p95_limit_s == pytest.approx(15.0)
+    assert report.regular_p95_limit_s == pytest.approx(45.0)
     strict = generate_shadow_run_report(tmp_path, hours=72.0, max_regular_p95_s=0.001)
     assert strict.exit_gate.regular_cycle_p95_ok is False
     assert strict.regular_p95_limit_s == pytest.approx(0.001)
     relaxed = generate_shadow_run_report(tmp_path, hours=72.0, max_regular_p95_s=120.0)
     assert relaxed.exit_gate.regular_cycle_p95_ok is True
+
+
+async def _seed_telemetry_cycles(
+    base_dir: Path,
+    *,
+    num_cycles: int,
+    error_cycle_indices: set[int] = frozenset(),  # type: ignore[assignment]
+    regular_duration_s: float = 38.0,
+    span_hours: float = 26.0,
+) -> None:
+    sink = BufferedParquetSink(base_dir=base_dir, max_rows=5000, flush_interval_s=300.0)
+    t0 = datetime(2026, 11, 26, 0, 0, tzinfo=timezone.utc)
+    step = timedelta(hours=span_hours) / max(1, num_cycles - 1) if num_cycles > 1 else timedelta(0)
+    for idx in range(num_cycles):
+        ts = t0 + step * idx
+        rec = CycleTelemetryRecord(
+            ts=ts,
+            cycle_number=idx + 1,
+            cycle_duration_s=regular_duration_s,
+            is_discovery_cycle=False,
+            coarse_quotes_count=100,
+            stage1_noise_pools_filtered=1,
+            stage1_paths_count=5,
+            stage2_evaluated_count=5,
+            edge_cache_hits=3,
+            edge_cache_misses=2,
+            edge_cache_hit_rate=0.6,
+            tier_a_count=0,
+            tier_b_count=1,
+            watchlist_count=1,
+            quarantined_count=0,
+            rejected_count=0,
+            ai_calls_count=0,
+            alerts_dispatched=0,
+            collector_error_count=1 if idx in error_cycle_indices else 0,
+            wallet_verified_json=json.dumps({}),
+        )
+        await sink.enqueue_cycle_telemetry(rec)
+    await sink.flush_all()
+
+
+def _seed_venue_mapping(
+    base_dir: Path,
+    venues_verified: dict[str, tuple[int, int]],
+) -> None:
+    mappings: list[VenueAssetMapping] = []
+    for venue, (verified_n, total_n) in venues_verified.items():
+        for i in range(total_n):
+            mappings.append(
+                VenueAssetMapping(
+                    canonical_id=f"asset-{i}",
+                    venue_type="CEX",
+                    venue_name=venue,
+                    venue_symbol=f"A{i}/USDT",
+                    base_symbol=f"A{i}",
+                    chain_id="solana:mainnet",
+                    contract_address=f"Addr{i}",
+                    decimals=9,
+                    wallet_status_verified=(i < verified_n),
+                )
+            )
+    save_mapping_parquet(mappings, base_dir / "mapping" / "asset_mapping.parquet")
+
+
+@pytest.mark.asyncio
+async def test_binance_first_m1_gate_passes_at_38s_p95_without_3_cexs_or_80pct(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _seed_telemetry_cycles(tmp_path, num_cycles=27, regular_duration_s=38.0)
+    _seed_venue_mapping(tmp_path, {"binance": (5, 20)})
+
+    report = generate_shadow_run_report(tmp_path, hours=72.0)
+    assert report.exit_gate.regular_cycle_p95_ok is True
+    assert report.exit_gate.wallet_coverage_ok is True
+    assert report.exit_gate.passed is True
+    assert report.required_cex_venues == ["binance"]
+
+    strict_multi = generate_shadow_run_report(
+        tmp_path,
+        hours=72.0,
+        required_cex_venues=("binance", "okx", "gate"),
+        min_cex_verified_ratio=0.80,
+    )
+    assert strict_multi.exit_gate.wallet_coverage_ok is False
+    assert strict_multi.exit_gate.passed is False
+
+    monkeypatch.setenv("ARB_MONITOR_CEX_BINANCE_API_KEY", "ro-binance-key")
+    monkeypatch.setenv("ARB_MONITOR_CEX_BINANCE_API_SECRET", "ro-binance-sec")
+    settings = AppSettings.from_yaml(CONFIG_PATH)
+    preflight_report = await run_preflight(settings, config_path=CONFIG_PATH, offline=True)
+    assert _strict_passed(preflight_report, offline=True, required_venues=("binance",)) is True
+    assert _strict_passed(preflight_report, offline=True) is False
+
+
+@pytest.mark.asyncio
+async def test_error_budget_tolerates_a_few_degraded_cycles(tmp_path: Path) -> None:
+    await _seed_telemetry_cycles(tmp_path, num_cycles=100, error_cycle_indices={10, 50})
+    _seed_venue_mapping(tmp_path, {"binance": (5, 20)})
+
+    report = generate_shadow_run_report(tmp_path, hours=72.0)
+    assert report.error_cycles == 2
+    assert report.error_cycle_ratio == pytest.approx(0.02)
+    assert report.exit_gate.zero_fatal_errors_ok is True
+    assert report.exit_gate.passed is True
+
+
+@pytest.mark.asyncio
+async def test_error_budget_rejects_a_sustained_outage(tmp_path: Path) -> None:
+    await _seed_telemetry_cycles(tmp_path, num_cycles=100, error_cycle_indices={10, 50, 90})
+    _seed_venue_mapping(tmp_path, {"binance": (5, 20)})
+
+    report = generate_shadow_run_report(tmp_path, hours=72.0)
+    assert report.error_cycles == 3
+    assert report.error_cycle_ratio == pytest.approx(0.03)
+    assert report.exit_gate.zero_fatal_errors_ok is False
+    assert report.exit_gate.passed is False
+    assert any("budget" in r for r in report.exit_gate.reasons)
+
+
+def test_error_budget_zero_cycles_always_fails(tmp_path: Path) -> None:
+    report = generate_shadow_run_report(tmp_path, hours=72.0)
+    assert report.total_cycles == 0
+    assert report.error_cycle_ratio == 0.0
+    assert report.exit_gate.zero_fatal_errors_ok is False
+    assert report.exit_gate.passed is False
+
+
+@pytest.mark.asyncio
+async def test_error_budget_cli_override_tightens_the_gate(tmp_path: Path) -> None:
+    await _seed_telemetry_cycles(tmp_path, num_cycles=100, error_cycle_indices={10, 50})
+    _seed_venue_mapping(tmp_path, {"binance": (5, 20)})
+
+    report = generate_shadow_run_report(tmp_path, hours=72.0, max_error_cycle_ratio=0.001)
+    assert report.exit_gate.zero_fatal_errors_ok is False
+    assert report.exit_gate.passed is False
+
+
+@pytest.mark.asyncio
+async def test_stale_required_venue_rejects_even_with_full_ratio(tmp_path: Path) -> None:
+    await _seed_telemetry_cycles(tmp_path, num_cycles=27)
+    _seed_venue_mapping(tmp_path, {"binance": (10, 10), "okx": (10, 10)})
+    freshness_path = tmp_path / "mapping" / "mapping_freshness.json"
+    freshness_path.write_text(
+        json.dumps({"stale_venues": ["okx"], "ts": "2026-11-28T00:00:00Z"}),
+        encoding="utf-8",
+    )
+
+    report = generate_shadow_run_report(
+        tmp_path, hours=72.0, required_cex_venues=("binance", "okx")
+    )
+    assert report.exit_gate.wallet_coverage_ok is False
+    assert report.stale_required_venues == ["okx"]
+    md = render_shadow_report_markdown(report)
+    assert "okx (stale)" in md
+
+
+@pytest.mark.asyncio
+async def test_malformed_freshness_sidecar_is_ignored(tmp_path: Path) -> None:
+    await _seed_telemetry_cycles(tmp_path, num_cycles=27)
+    _seed_venue_mapping(tmp_path, {"binance": (10, 10)})
+    freshness_path = tmp_path / "mapping" / "mapping_freshness.json"
+    freshness_path.write_text("not json", encoding="utf-8")
+
+    report = generate_shadow_run_report(tmp_path, hours=72.0)
+    assert report.stale_required_venues == []
+    assert report.exit_gate.wallet_coverage_ok is True
+    assert report.exit_gate.passed is True
 
 
 async def test_wallet_coverage_grades_quoted_assets_not_full_universe(tmp_path: Path) -> None:

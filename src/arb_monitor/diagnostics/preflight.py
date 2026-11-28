@@ -187,17 +187,34 @@ async def run_preflight(
     )
 
 
-def _strict_passed(report: PreflightReport, *, offline: bool) -> bool:
-    for v in report.venues:
-        if not v.enabled:
-            continue
-        if v.error is not None:
-            return False
-        if v.requires_auth and (not v.has_api_key or not v.has_api_secret):
-            return False
-        if not offline and (v.live_currencies_verified or 0) <= 0:
-            return False
+def _venue_strict_ok(v: VenuePreflightStatus, *, offline: bool) -> bool:
+    if not v.enabled or v.error is not None:
+        return False
+    if v.requires_auth and (not v.has_api_key or not v.has_api_secret):
+        return False
+    if not offline and (v.live_currencies_verified or 0) <= 0:
+        return False
     return True
+
+
+def _strict_passed(
+    report: PreflightReport,
+    *,
+    offline: bool,
+    required_venues: Sequence[str] | None = None,
+) -> bool:
+    if required_venues:
+        req_list = [v.strip().lower() for v in required_venues if v and v.strip()]
+        if req_list:
+            by_id = {v.venue_id.lower(): v for v in report.venues}
+            return all(
+                (v := by_id.get(req_id)) is not None and _venue_strict_ok(v, offline=offline)
+                for req_id in req_list
+            )
+
+    return all(
+        _venue_strict_ok(v, offline=offline) for v in report.venues if v.enabled
+    )
 
 
 def _render_rich(report: PreflightReport) -> None:
@@ -248,6 +265,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Exit with code 2 if any enabled CEX fails readiness checks.",
     )
+    parser.add_argument(
+        "--required-venues",
+        default=None,
+        help="Optional comma-separated venue IDs checked by --strict (defaults to all enabled venues).",
+    )
     return parser
 
 
@@ -265,7 +287,12 @@ async def async_main(argv: Sequence[str] | None = None) -> int:
     else:
         _render_rich(report)
 
-    if args.strict and not _strict_passed(report, offline=args.offline):
+    req_venues = (
+        [v.strip() for v in args.required_venues.split(",") if v.strip()]
+        if args.required_venues is not None
+        else None
+    )
+    if args.strict and not _strict_passed(report, offline=args.offline, required_venues=req_venues):
         return 2
     return 0
 
