@@ -159,6 +159,7 @@ class AggregatorsConfig(BaseModel):
     zerox_api_key: str | None = None
     oneinch_api_key: str | None = None
     lifi_api_key: str | None = None
+    coingecko_api_key: str | None = None
 
 
 class AppSettings(BaseSettings):

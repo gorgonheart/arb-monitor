@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime, timedelta, timezone
@@ -89,6 +90,100 @@ def _ensure_utc(ts: datetime) -> datetime:
     if ts.tzinfo is None:
         return ts.replace(tzinfo=timezone.utc)
     return ts.astimezone(timezone.utc)
+
+
+def merge_mappings_preserving_missing_venues(
+    fresh: Sequence[VenueAssetMapping],
+    previous: Sequence[VenueAssetMapping],
+    enabled_cex_ids: set[str],
+) -> tuple[list[VenueAssetMapping], list[str]]:
+    """Preserve prior CEX rows (and matching DEX rows) for enabled CEX venues absent from fresh."""
+    fresh_cex_venues = {m.venue_name for m in fresh if m.venue_type == "CEX"}
+    missing_venues = sorted(
+        vid
+        for vid in enabled_cex_ids
+        if vid not in fresh_cex_venues
+        and any(m.venue_type == "CEX" and m.venue_name == vid for m in previous)
+    )
+    if not missing_venues:
+        return list(fresh), []
+
+    missing_set = set(missing_venues)
+    merged: list[VenueAssetMapping] = list(fresh)
+    seen_keys: set[tuple[str, str, str, str, str, str]] = {
+        (
+            m.canonical_id,
+            m.venue_type,
+            m.venue_name,
+            m.venue_symbol,
+            m.chain_id,
+            normalize_contract_address(m.chain_id, m.contract_address),
+        )
+        for m in fresh
+    }
+    fresh_dex_contracts: set[tuple[str, str]] = {
+        (m.chain_id, normalize_contract_address(m.chain_id, m.contract_address))
+        for m in fresh
+        if m.venue_type == "DEX" and m.contract_address.strip()
+    }
+    preserved_contracts: set[tuple[str, str]] = set()
+
+    for m in previous:
+        if m.venue_type != "CEX" or m.venue_name not in missing_set:
+            continue
+        norm_addr = normalize_contract_address(m.chain_id, m.contract_address)
+        row_key = (
+            m.canonical_id,
+            m.venue_type,
+            m.venue_name,
+            m.venue_symbol,
+            m.chain_id,
+            norm_addr,
+        )
+        if row_key not in seen_keys:
+            seen_keys.add(row_key)
+            merged.append(m)
+        if m.contract_address.strip():
+            preserved_contracts.add((m.chain_id, norm_addr))
+
+    for m in previous:
+        if m.venue_type != "DEX" or not m.contract_address.strip():
+            continue
+        norm_addr = normalize_contract_address(m.chain_id, m.contract_address)
+        c_key = (m.chain_id, norm_addr)
+        if c_key not in preserved_contracts or c_key in fresh_dex_contracts:
+            continue
+        row_key = (
+            m.canonical_id,
+            m.venue_type,
+            m.venue_name,
+            m.venue_symbol,
+            m.chain_id,
+            norm_addr,
+        )
+        if row_key not in seen_keys:
+            seen_keys.add(row_key)
+            merged.append(m)
+            fresh_dex_contracts.add(c_key)
+
+    return merged, missing_venues
+
+
+def write_mapping_freshness(
+    path: Path,
+    stale_venues: Sequence[str],
+    ts: datetime,
+) -> None:
+    """Atomically persist preserved-stale CEX venue names to mapping_freshness.json."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(f"{target.name}.tmp")
+    payload = {
+        "stale_venues": sorted({v.strip().lower() for v in stale_venues if v and v.strip()}),
+        "ts": _ensure_utc(ts).isoformat(),
+    }
+    tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(tmp_path, target)
 
 
 def _derive_quote_usd_rate(
@@ -443,9 +538,10 @@ class MonitorPipeline:
         ):
             async def _fetch_cg_task() -> None:
                 nonlocal cg_coins
+                cg_api_key = self.settings.aggregators.coingecko_api_key
                 try:
                     cg_coins = await asyncio.wait_for(
-                        fetch_coingecko_coins_list(cg_client),
+                        fetch_coingecko_coins_list(cg_client, api_key=cg_api_key),
                         timeout=30.0,
                     )
                 except Exception as exc:
@@ -467,6 +563,7 @@ class MonitorPipeline:
                                 venue_name=venue_id,
                                 cg_exchange_id=collector.cfg.coingecko_exchange_id,
                                 max_pages=self.settings.scheduler.coingecko_max_ticker_pages,
+                                api_key=cg_api_key,
                             ),
                             timeout=60.0,
                         )
@@ -613,6 +710,11 @@ class MonitorPipeline:
                 self._last_mapping_refresh = mtime
                 return self.mappings
 
+        previous = (
+            list(self.mappings)
+            if self.mappings
+            else (load_mapping_parquet(self.mapping_path) if self.mapping_path.exists() else [])
+        )
         try:
             mappings = (
                 await self._mapping_fetcher()
@@ -620,10 +722,25 @@ class MonitorPipeline:
                 else await self._fetch_live_mappings()
             )
             if mappings:
-                save_mapping_parquet(mappings, self.mapping_path)
-                self.mappings = mappings
+                enabled_cex_ids = {
+                    c.id for c in self.settings.cexs if c.enabled and c.venue_class == "CEX"
+                }
+                merged, preserved_stale = merge_mappings_preserving_missing_venues(
+                    mappings, previous, enabled_cex_ids
+                )
+                save_mapping_parquet(merged, self.mapping_path)
+                write_mapping_freshness(
+                    self.mapping_path.parent / "mapping_freshness.json",
+                    preserved_stale,
+                    ts,
+                )
+                self.mappings = merged
                 self._last_mapping_refresh = ts
-                self._audit_venue_coverage(ts)
+                self._audit_venue_coverage(
+                    ts,
+                    fresh_mappings=mappings,
+                    preserved_stale_venues=preserved_stale,
+                )
             elif not self.mappings and self.mapping_path.exists():
                 self.mappings = load_mapping_parquet(self.mapping_path)
                 self._last_mapping_refresh = ts
@@ -635,27 +752,55 @@ class MonitorPipeline:
 
         return self.mappings
 
-    def _audit_venue_coverage(self, ts: datetime) -> None:
-        """Surface enabled CEX venues that ended up with zero mapping rows and retry soon.
+    def _audit_venue_coverage(
+        self,
+        ts: datetime,
+        *,
+        fresh_mappings: Sequence[VenueAssetMapping] | None = None,
+        preserved_stale_venues: Sequence[str] = (),
+    ) -> None:
+        """Audit Stage 0 CEX coverage, schedule bounded retries, and surface stale fallbacks."""
+        if preserved_stale_venues:
+            self._logger.warning(
+                "stage0_venue_preserved_stale",
+                preserved_venues=list(preserved_stale_venues),
+            )
 
-        Stage 0 seeds CEX mappings from CoinGecko /exchanges/{id}/tickers. On 2026-11-28 four
-        venues hit HTTP 429 on page 1 during the rebuild and stayed invisible for the whole 8h
-        run: a successful rebuild pins the mapping for the full 24h TTL and nothing counted the
-        loss, so the CEX-coverage gate silently graded a single venue.
-        """
-        present = {m.venue_name for m in self.mappings if m.venue_type == "CEX"}
-        missing = [c.id for c in self.settings.cexs if c.enabled and c.id not in present]
-        if not missing:
+        fresh_source = fresh_mappings if fresh_mappings is not None else self.mappings
+        fresh_present = {m.venue_name for m in fresh_source if m.venue_type == "CEX"}
+        missing_in_fresh = [
+            c.id for c in self.settings.cexs if c.enabled and c.id not in fresh_present
+        ]
+
+        merged_present = {m.venue_name for m in self.mappings if m.venue_type == "CEX"}
+        missing_after_merge = [
+            c.id for c in self.settings.cexs if c.enabled and c.id not in merged_present
+        ]
+
+        ops_cfg = getattr(self.settings, "ops", None)
+        required_cex = {
+            v.strip().lower()
+            for v in (ops_cfg.required_cex_venues if ops_cfg is not None else ("binance",))
+            if v and v.strip()
+        }
+        stale_required = [
+            v for v in preserved_stale_venues if v.strip().lower() in required_cex
+        ]
+
+        if missing_after_merge or stale_required:
+            self._current_cycle_error_count += 1
+
+        if not missing_in_fresh:
             self._mapping_retry_after = None
             self._mapping_retry_budget = _MAPPING_RETRY_BUDGET
             return
 
-        self._current_cycle_error_count += 1
         if self._mapping_retry_budget <= 0:
             self._mapping_retry_after = None
             self._logger.error(
                 "stage0_venue_coverage_lost",
-                missing_venues=missing,
+                missing_venues=missing_in_fresh,
+                missing_after_merge=missing_after_merge,
                 retry="exhausted_until_ttl",
             )
             return
@@ -664,7 +809,8 @@ class MonitorPipeline:
         self._mapping_retry_after = ts + timedelta(minutes=_MAPPING_RETRY_MINUTES)
         self._logger.error(
             "stage0_venue_coverage_lost",
-            missing_venues=missing,
+            missing_venues=missing_in_fresh,
+            missing_after_merge=missing_after_merge,
             retry_in_min=_MAPPING_RETRY_MINUTES,
         )
 
