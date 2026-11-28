@@ -163,6 +163,15 @@ class AggregatorsConfig(BaseModel):
     coingecko_api_key: str | None = None
 
 
+class OpsHealthConfig(BaseModel):
+    """Operational health monitoring and webhook alert cooldown configuration."""
+
+    enabled: bool = True
+    alert_cooldown_minutes: float = 15.0
+    dex_outage_cycle_threshold: int = 3
+    required_cex_venues: list[str] = Field(default_factory=lambda: ["binance"])
+
+
 class AppSettings(BaseSettings):
     """Top-level application settings loaded from YAML with ARB_MONITOR__ env overrides."""
 
@@ -183,6 +192,7 @@ class AppSettings(BaseSettings):
     scheduler: SchedulerConfig = Field(default_factory=SchedulerConfig)
     aggregators: AggregatorsConfig = Field(default_factory=AggregatorsConfig)
     console: ConsoleConfig = Field(default_factory=ConsoleConfig)
+    ops: OpsHealthConfig = Field(default_factory=OpsHealthConfig)
 
     @classmethod
     def settings_customise_sources(

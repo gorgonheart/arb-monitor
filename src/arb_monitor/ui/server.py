@@ -62,6 +62,7 @@ def create_console_app(
                 "collector_error_count": 0,
                 "wallet_verified_by_venue": {},
                 "stage_timings_s": {},
+                "health_status": {},
             }
         return {
             "status": "ready",
@@ -77,6 +78,7 @@ def create_console_app(
             "collector_error_count": snap.collector_error_count,
             "wallet_verified_by_venue": snap.wallet_verified_by_venue,
             "stage_timings_s": snap.stage_timings_s,
+            "health_status": snap.health_status,
         }
 
     @app.get("/api/v1/candidates/top")

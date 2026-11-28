@@ -77,6 +77,7 @@ from arb_monitor.models import (
     VerifiedSpreadRecord,
 )
 from arb_monitor.notifier import WebhookNotifier, format_telegram_markdown
+from arb_monitor.ops import HealthMonitor
 from arb_monitor.state import AnomalyFSM, RouteKey
 from arb_monitor.storage import BufferedParquetSink, DuckDBRepository
 from arb_monitor.storage.sink import write_handoff_snapshot
@@ -393,7 +394,10 @@ class MonitorPipeline:
         self._cycle_count = 0
         self._last_cycle_was_discovery = False
         self._current_cycle_error_count = 0
+        self._last_dex_tasks_count = 0
+        self._last_dex_quotes_count = 0
         self._goplus_ttl_cache = GoPlusTTLCache(ttl_s=settings.scheduler.goplus_cache_ttl_s)
+        self.health_monitor = HealthMonitor(settings.ops)
         self._logger = structlog.get_logger().bind(component="monitor_pipeline")
 
     @classmethod
@@ -1112,7 +1116,10 @@ class MonitorPipeline:
             quotes.extend(res)
 
         dex_task_count = sum(1 for label, _ in tasks if label.startswith("dexscreener:"))
-        if dex_task_count and not any(q.venue_type == "DEX" for q in quotes):
+        dex_quotes_count = sum(1 for q in quotes if q.venue_type == "DEX")
+        self._last_dex_tasks_count = dex_task_count
+        self._last_dex_quotes_count = dex_quotes_count
+        if dex_task_count and not dex_quotes_count:
             # DexScreener swallows its own transport errors and returns an empty batch, so a full
             # DEX outage would otherwise leave collector_error_count at 0 while every cycle emits
             # zero paths — exactly what happened on 2026-11-28 02:14-06:01 (240 cycles, 0 paths).
@@ -2319,6 +2326,8 @@ class MonitorPipeline:
         self._cycle_count += 1
         self._last_cycle_was_discovery = False
         self._current_cycle_error_count = 0
+        self._last_dex_tasks_count = 0
+        self._last_dex_quotes_count = 0
 
         t_stage0 = time.monotonic()
         await self.refresh_mappings_if_due(now_ts=ts)
@@ -2930,6 +2939,40 @@ class MonitorPipeline:
             **stage_timings_s,
         )
 
+        if self.settings.ops.enabled:
+            open_breakers: list[str] = []
+            for cex_col in self.cex_collectors:
+                cb = getattr(cex_col, "circuit_breaker", None)
+                if cb is not None and cb.is_open:
+                    open_breakers.append(cex_col.cfg.id)
+            for name, col in (
+                ("dexscreener", self.dex_screener),
+                ("dex_quote", self.dex_quote),
+                ("lifi_bridge", self.bridge_collector),
+                ("goplus", self.goplus_collector),
+            ):
+                cb = getattr(col, "circuit_breaker", None)
+                if cb is not None and cb.is_open:
+                    open_breakers.append(name)
+
+            present_cex_venues = {
+                m.venue_name for m in self.mappings if m.venue_type == "CEX"
+            }
+            enabled_cex_venues = [
+                c.id for c in self.settings.cexs if c.enabled and c.venue_class == "CEX"
+            ]
+            health_events = self.health_monitor.evaluate_cycle(
+                ts=ts,
+                dex_quotes_count=self._last_dex_quotes_count,
+                dex_tasks_count=self._last_dex_tasks_count,
+                open_breakers=open_breakers,
+                present_cex_venues=present_cex_venues,
+                enabled_cex_venues=enabled_cex_venues,
+            )
+            for event in health_events:
+                await self.webhook_notifier.dispatch_system_alert(event)
+        health_status = self.health_monitor.status_summary()
+
         snapshot = HandoffCycleSnapshot(
             cycle_ts=ts,
             cycle_duration_s=cycle_duration_s,
@@ -2942,6 +2985,7 @@ class MonitorPipeline:
             collector_error_count=self._current_cycle_error_count,
             wallet_verified_by_venue=wallet_verified_by_venue,
             stage_timings_s=stage_timings_s,
+            health_status=health_status,
             top_candidates=top_packets,
             all_candidates=all_packets,
         )

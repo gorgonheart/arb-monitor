@@ -190,3 +190,10 @@ console:
   enabled: false
   host: "127.0.0.1"
   port: 8787
+
+ops:
+  enabled: true
+  alert_cooldown_minutes: 15.0
+  dex_outage_cycle_threshold: 3
+  required_cex_venues:
+    - "binance"

@@ -11,6 +11,7 @@ import structlog
 
 from arb_monitor.config import WebhookConfig
 from arb_monitor.models import AIDiligenceResult, AnomalyCandidate
+from arb_monitor.ops.health import HealthAlertEvent
 
 _SHARED_SSL_CONTEXT: ssl.SSLContext | None = None
 
@@ -220,6 +221,52 @@ def format_feishu_card(
     }
 
 
+def format_health_telegram_markdown(event: HealthAlertEvent) -> str:
+    """Format an operational health event for Telegram notification."""
+    return "\n".join(
+        [
+            f"*[{event.severity}] {event.title}*",
+            "",
+            f"- Code: `{event.code}`",
+            f"- Time (UTC): `{event.ts.isoformat()}`",
+            f"- Detail: {event.detail}",
+        ]
+    )
+
+
+def format_health_feishu_card(event: HealthAlertEvent) -> dict[str, Any]:
+    """Format an operational health event as a Feishu interactive card."""
+    template_color = (
+        "red"
+        if event.severity == "CRITICAL"
+        else ("orange" if event.severity == "WARNING" else "green")
+    )
+    body_md = "\n".join(
+        [
+            f"- Severity: **{event.severity}**",
+            f"- Code: `{event.code}`",
+            f"- Time (UTC): `{event.ts.isoformat()}`",
+            f"- Detail: {event.detail}",
+        ]
+    )
+    return {
+        "msg_type": "interactive",
+        "card": {
+            "config": {"wide_screen_mode": True},
+            "header": {
+                "title": {
+                    "tag": "plain_text",
+                    "content": f"[{event.severity}] {event.title}",
+                },
+                "template": template_color,
+            },
+            "elements": [
+                {"tag": "markdown", "content": body_md},
+            ],
+        },
+    }
+
+
 class WebhookNotifier:
     """Dispatches formatted arbitrage alerts to Telegram and Feishu webhooks."""
 
@@ -265,6 +312,22 @@ class WebhookNotifier:
             )
             return False
 
+    async def _dispatch_targets(
+        self,
+        targets: list[tuple[str, str, dict[str, Any]]],
+    ) -> list[bool]:
+        if not targets:
+            return []
+        outcomes: list[bool] = []
+        async with httpx.AsyncClient(
+            proxy=self.proxy,
+            timeout=10.0,
+            verify=_get_shared_ssl_context(),
+        ) as client:
+            for channel, url, payload in targets:
+                outcomes.append(await self._post_json(client, channel, url, payload))
+        return outcomes
+
     async def dispatch(
         self,
         candidate: AnomalyCandidate,
@@ -294,15 +357,26 @@ class WebhookNotifier:
                 )
             )
 
-        if not targets:
-            return []
+        return await self._dispatch_targets(targets)
 
-        outcomes: list[bool] = []
-        async with httpx.AsyncClient(
-            proxy=self.proxy,
-            timeout=10.0,
-            verify=_get_shared_ssl_context(),
-        ) as client:
-            for channel, url, payload in targets:
-                outcomes.append(await self._post_json(client, channel, url, payload))
-        return outcomes
+    async def dispatch_system_alert(self, event: HealthAlertEvent) -> list[bool]:
+        """Async dispatch of operational health alerts to configured Telegram/Feishu webhooks."""
+        targets: list[tuple[str, str, dict[str, Any]]] = []
+        if self.config.telegram_bot_token and self.config.telegram_chat_id:
+            tg_url = f"https://api.telegram.org/bot{self.config.telegram_bot_token}/sendMessage"
+            tg_payload = {
+                "chat_id": self.config.telegram_chat_id,
+                "text": format_health_telegram_markdown(event),
+            }
+            targets.append(("telegram", tg_url, tg_payload))
+
+        if self.config.feishu_webhook_url:
+            targets.append(
+                (
+                    "feishu",
+                    self.config.feishu_webhook_url,
+                    format_health_feishu_card(event),
+                )
+            )
+
+        return await self._dispatch_targets(targets)

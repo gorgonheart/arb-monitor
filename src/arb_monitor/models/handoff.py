@@ -1,7 +1,7 @@
 """Downstream AI trial-execution handoff packet and risk profile models."""
 
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -141,5 +141,6 @@ class HandoffCycleSnapshot(BaseModel):
     collector_error_count: int = 0
     wallet_verified_by_venue: dict[str, float] = Field(default_factory=dict)
     stage_timings_s: dict[str, float] = Field(default_factory=dict)
+    health_status: dict[str, Any] = Field(default_factory=dict)
     top_candidates: list[ExecutionCandidatePacket] = Field(default_factory=list)
     all_candidates: list[ExecutionCandidatePacket] = Field(default_factory=list)
