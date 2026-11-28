@@ -175,3 +175,25 @@ async def test_cex_collector_wallet_network_states_and_raw_cross_pair_orderbook(
     assert raw_book.asks[0].price_usd == pytest.approx(0.0021)
     assert usd_book.asks[0].price_usd == pytest.approx(0.0021 * 3000.0)
     assert vol_15m == pytest.approx(0.0020 * 100.0 * 3000.0)
+
+
+def test_live_caip19_sndkb_eight_x_gap_is_quarantined_without_wallet_exemption() -> None:
+    """The 18 leaked TIER_A packets used a CAIP-19 id, so the slug-based tokenized-stock cap missed."""
+    flags = detect_price_dislocation_suspect(
+        80.34,
+        640.55,
+        canonical_id="caip19:eip155:56/0x3ee4df61bd4f867e349beae8bfe07bc31b4850fb",
+        wallet_status_verified=True,
+        sell_vol_15m_usd=92072.0,
+    )
+    assert "CORP_ACTION_SPLIT_SUSPECT" in flags
+
+    # Drift outside every split band but still >=5x: not face value either.
+    drifted = detect_price_dislocation_suspect(
+        80.34,
+        441.9,
+        canonical_id="caip19:eip155:56/0x3ee4df61bd4f867e349beae8bfe07bc31b4850fb",
+        wallet_status_verified=True,
+        sell_vol_15m_usd=92072.0,
+    )
+    assert "EXTREME_PRICE_DISLOCATION" in drifted

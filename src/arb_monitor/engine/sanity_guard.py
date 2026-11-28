@@ -30,8 +30,15 @@ def detect_price_dislocation_suspect(
     is_split_multiple = any(
         abs(ratio - factor) / factor <= 0.06 for factor in _CANONICAL_SPLIT_FACTORS
     )
+    # A near-exact split multiple of 5x or more is quarantined regardless of wallet status.
+    # A verified withdrawal path only proves the transfer channel exists, not that the DEX quote
+    # is real: SNDKB on 2026-11-27 traded at $80.34 on Binance (BEP20 withdrawals enabled) against
+    # $640.55 on PancakeSwap, so verification exempted an 8x unit mismatch straight into TIER_A.
     if is_split_multiple and (
-        not wallet_status_verified or is_tokenized_stock or sell_vol_15m_usd <= 0.0
+        ratio >= 5.0
+        or not wallet_status_verified
+        or is_tokenized_stock
+        or sell_vol_15m_usd <= 0.0
     ):
         flags.append("CORP_ACTION_SPLIT_SUSPECT")
 
@@ -43,6 +50,12 @@ def detect_price_dislocation_suspect(
     # mismatch until proven otherwise — never a face-value arbitrage.
     if is_tokenized_stock and ratio >= 5.0:
         flags.append("TOKENIZED_STOCK_UNIT_MISMATCH")
+
+    # Closes the drift gap: a >=5x gap that lands outside every split band (e.g. 5.5x) but is
+    # still backed by a verified wallet and a human-readable id. Such a gap is not executable
+    # face value either, so it is quarantined rather than promoted.
+    if ratio >= 5.0 and not flags:
+        flags.append("EXTREME_PRICE_DISLOCATION")
 
     return flags
 
