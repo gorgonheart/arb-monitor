@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+import math
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,50 @@ def _normalize_utc(ts: datetime) -> datetime:
     return ts.astimezone(timezone.utc)
 
 
+def _parse_hive_dt(name: str) -> date | None:
+    if not name.startswith("dt="):
+        return None
+    try:
+        return date.fromisoformat(name[3:])
+    except ValueError:
+        return None
+
+
+def _list_pruned_parquet_files(
+    table_dir: Path,
+    *,
+    min_dt: date | None = None,
+    max_dt: date | None = None,
+) -> list[Path]:
+    """List Parquet files under table_dir while pruning Hive dt=YYYY-MM-DD directories."""
+    if not table_dir.exists():
+        return []
+    files: list[Path] = []
+    for entry in table_dir.iterdir():
+        if entry.is_dir():
+            part_dt = _parse_hive_dt(entry.name)
+            if part_dt is not None:
+                if (min_dt is not None and part_dt < min_dt) or (
+                    max_dt is not None and part_dt > max_dt
+                ):
+                    continue
+            files.extend(entry.rglob("*.parquet"))
+        elif entry.is_file() and entry.suffix == ".parquet":
+            files.append(entry)
+    return sorted(files)
+
+
+def _latest_partition_date(table_dir: Path) -> date | None:
+    if not table_dir.exists():
+        return None
+    dates = [
+        part_dt
+        for entry in table_dir.iterdir()
+        if entry.is_dir() and (part_dt := _parse_hive_dt(entry.name)) is not None
+    ]
+    return max(dates) if dates else None
+
+
 class DuckDBRepository:
     """Ephemeral in-memory DuckDB query runner across Parquet partitions and memory buffers."""
 
@@ -39,9 +84,14 @@ class DuckDBRepository:
         table_name: str,
         schema: pa.Schema,
         buffer_rows: list[dict[str, Any]],
+        *,
+        min_dt: date | None = None,
+        max_dt: date | None = None,
     ) -> duckdb.DuckDBPyConnection | None:
         table_dir = self.base_dir / "timeseries" / table_name
-        parquet_files = sorted(table_dir.rglob("*.parquet")) if table_dir.exists() else []
+        parquet_files = _list_pruned_parquet_files(
+            table_dir, min_dt=min_dt, max_dt=max_dt
+        )
 
         if not parquet_files and not buffer_rows:
             return None
@@ -80,7 +130,13 @@ class DuckDBRepository:
         """Compute rolling 60m duration, 10m decay slope, and 15m bilateral turnover."""
         now_utc = _normalize_utc(now_ts)
         buffer_rows = self.sink.peek_coarse_quotes() if self.sink is not None else []
-        conn = self._open_table_connection("coarse_quotes", COARSE_QUOTES_ARROW_SCHEMA, buffer_rows)
+        conn = self._open_table_connection(
+            "coarse_quotes",
+            COARSE_QUOTES_ARROW_SCHEMA,
+            buffer_rows,
+            min_dt=(now_utc - timedelta(hours=2)).date(),
+            max_dt=(now_utc + timedelta(days=1)).date(),
+        )
         if conn is None:
             return compute_stability_metrics(
                 spread_series=[],
@@ -180,7 +236,13 @@ class DuckDBRepository:
         """Return minute-bucketed price & raw spread trajectory for Stage 3 AI context."""
         now_utc = _normalize_utc(now_ts)
         buffer_rows = self.sink.peek_coarse_quotes() if self.sink is not None else []
-        conn = self._open_table_connection("coarse_quotes", COARSE_QUOTES_ARROW_SCHEMA, buffer_rows)
+        conn = self._open_table_connection(
+            "coarse_quotes",
+            COARSE_QUOTES_ARROW_SCHEMA,
+            buffer_rows,
+            min_dt=(now_utc - timedelta(minutes=max(60, window_minutes * 2))).date(),
+            max_dt=(now_utc + timedelta(days=1)).date(),
+        )
         if conn is None:
             return []
 
@@ -275,8 +337,17 @@ class DuckDBRepository:
     def query_cycle_telemetry(self, hours: float = 72.0, limit: int = 10000) -> pl.DataFrame:
         """Query recent per-cycle telemetry across Parquet partitions and memory buffer."""
         buffer_rows = self.sink.peek_cycle_telemetry() if self.sink is not None else []
+        latest_dt = _latest_partition_date(self.base_dir / "timeseries" / "cycle_telemetry")
+        min_dt = (
+            latest_dt - timedelta(days=math.ceil(hours / 24.0) + 1)
+            if (hours > 0.0 and latest_dt is not None)
+            else None
+        )
         conn = self._open_table_connection(
-            "cycle_telemetry", CYCLE_TELEMETRY_ARROW_SCHEMA, buffer_rows
+            "cycle_telemetry",
+            CYCLE_TELEMETRY_ARROW_SCHEMA,
+            buffer_rows,
+            min_dt=min_dt,
         )
         if conn is None:
             return pl.from_arrow(pa.Table.from_pylist([], schema=CYCLE_TELEMETRY_ARROW_SCHEMA))
@@ -308,7 +379,18 @@ class DuckDBRepository:
         how many have a verified deposit/withdraw mapping — instead of the full-universe
         mapping ratio, which is dominated by assets that never enter a candidate path.
         """
-        conn = self._open_table_connection("coarse_quotes", COARSE_QUOTES_ARROW_SCHEMA, [])
+        latest_dt = _latest_partition_date(self.base_dir / "timeseries" / "coarse_quotes")
+        min_dt = (
+            latest_dt - timedelta(days=math.ceil(hours / 24.0) + 1)
+            if (hours > 0.0 and latest_dt is not None)
+            else None
+        )
+        conn = self._open_table_connection(
+            "coarse_quotes",
+            COARSE_QUOTES_ARROW_SCHEMA,
+            [],
+            min_dt=min_dt,
+        )
         if conn is None:
             return pl.DataFrame({"venue_name": [], "canonical_id": []})
 
