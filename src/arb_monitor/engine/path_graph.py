@@ -268,23 +268,38 @@ def discover_multihop_paths(
 
     latest_ts = max(_ensure_utc(q.ts) for q in clean_quotes)
 
-    # O(1) mapping indexes built in a single pass (DEX precedence matches _resolve_chain_contract)
+    # O(1) mapping indexes built in a single pass over quoted assets (DEX precedence matches _resolve_chain_contract)
+    quoted_cids: set[str] = {q.canonical_id for q in clean_quotes}
+    norm_addr_cache: dict[tuple[str, str], str] = {}
+
+    def _norm_cached(chain_id: str, raw_addr: str) -> str:
+        ckey = (chain_id, raw_addr)
+        cached = norm_addr_cache.get(ckey)
+        if cached is None:
+            cached = normalize_contract_address(chain_id, raw_addr)
+            norm_addr_cache[ckey] = cached
+        return cached
+
     contract_by_cid_chain: dict[tuple[str, str], tuple[str, int]] = {}
     dex_contracts_by_cid_chain: dict[tuple[str, str], tuple[str, int]] = {}
+    cex_transfer_mappings: list[tuple[VenueAssetMapping, str]] = []
     for m in mappings:
-        if m.venue_type == "DEX" and m.contract_address.strip():
-            norm_addr = normalize_contract_address(m.chain_id, m.contract_address)
-            key = (m.canonical_id, m.chain_id)
+        if m.canonical_id not in quoted_cids:
+            continue
+        raw_addr = m.contract_address
+        if not raw_addr or not raw_addr.strip():
+            continue
+        norm_addr = _norm_cached(m.chain_id, raw_addr)
+        key = (m.canonical_id, m.chain_id)
+        if m.venue_type == "DEX":
             contract_by_cid_chain.setdefault(key, (norm_addr, m.decimals))
             dex_contracts_by_cid_chain[key] = (norm_addr, m.decimals)
-    for m in mappings:
-        if m.venue_type != "DEX" and m.contract_address.strip():
-            key = (m.canonical_id, m.chain_id)
-            if key not in contract_by_cid_chain:
-                contract_by_cid_chain[key] = (
-                    normalize_contract_address(m.chain_id, m.contract_address),
-                    m.decimals,
-                )
+        else:
+            cex_transfer_mappings.append((m, norm_addr))
+    for m, norm_addr in cex_transfer_mappings:
+        key = (m.canonical_id, m.chain_id)
+        if key not in contract_by_cid_chain:
+            contract_by_cid_chain[key] = (norm_addr, m.decimals)
 
     # Pre-prune non-hub canonical IDs with < 2 distinct trade/transfer channels
     channels_by_cid: dict[str, set[tuple[str, ...]]] = defaultdict(set)
@@ -293,16 +308,16 @@ def discover_multihop_paths(
             channels_by_cid[q.canonical_id].add(("cex_q", q.venue_name, q.pool_or_pair))
         elif q.venue_type == "DEX" and q.chain_id:
             channels_by_cid[q.canonical_id].add(("dex_q", q.venue_name, q.chain_id))
-    for m in mappings:
-        if m.venue_type == "CEX" and m.contract_address.strip() and (m.deposit_enabled or m.withdraw_enabled):
+    for m, cex_norm in cex_transfer_mappings:
+        if m.deposit_enabled or m.withdraw_enabled:
             dex_target = dex_contracts_by_cid_chain.get((m.canonical_id, m.chain_id))
-            if dex_target is not None and normalize_contract_address(m.chain_id, m.contract_address) == dex_target[0]:
+            if dex_target is not None and cex_norm == dex_target[0]:
                 channels_by_cid[m.canonical_id].add(("transfer", m.venue_name, m.chain_id))
     dex_chain_count_by_cid: dict[str, int] = defaultdict(int)
     for cid, _chain_id in dex_contracts_by_cid_chain:
         dex_chain_count_by_cid[cid] += 1
     for cid, cnt in dex_chain_count_by_cid.items():
-        if cnt >= 2 and cid in channels_by_cid:
+        if cnt >= 2:
             channels_by_cid[cid].add(("bridge_multi",))
 
     eligible_cids: set[str] = {
@@ -310,6 +325,8 @@ def discover_multihop_paths(
         for cid, chs in channels_by_cid.items()
         if cid in active_hub_ids or len(chs) >= 2
     }
+
+    chains_get = chain_registry.chains.get
 
     # Index CEX quotes for hub lookup, wallet flags, and per-asset reference USD price
     cex_quotes_by_venue_sym: dict[tuple[str, str], CoarseQuote] = {}
@@ -636,9 +653,7 @@ def discover_multihop_paths(
 
     # 3. CEX <-> Chain transfer edges (ONCHAIN_WITHDRAW / ONCHAIN_DEPOSIT)
     seen_transfers: set[tuple[str, str, str, str]] = set()
-    for m in mappings:
-        if m.venue_type != "CEX" or not m.contract_address.strip():
-            continue
+    for m, cex_addr in cex_transfer_mappings:
         if m.canonical_id not in eligible_cids:
             continue
         if m.base_symbol.strip().upper() in _USD_ANCHOR_SYMBOLS:
@@ -647,11 +662,10 @@ def discover_multihop_paths(
         if dex_target is None:
             continue
         dex_addr, _ = dex_target
-        cex_addr = normalize_contract_address(m.chain_id, m.contract_address)
         if cex_addr != dex_addr:
             continue
 
-        chain_info = chain_registry.get_chain(m.chain_id)
+        chain_info = chains_get(m.chain_id)
         timing = (
             venue_transfer_timings.get((m.venue_name, m.chain_id))
             or venue_transfer_timings.get((m.venue_name, None))
@@ -754,12 +768,12 @@ def discover_multihop_paths(
         ):
             continue
         for c1, a1, d1, sym1 in entries:
+            if chains_get(c1) is None:
+                continue
+            src_node = (f"chain:{c1}", cid)
             for c2, a2, d2, _ in entries:
-                if c1 == c2:
+                if c1 == c2 or chains_get(c2) is None:
                     continue
-                if chain_registry.get_chain(c1) is None or chain_registry.get_chain(c2) is None:
-                    continue
-                src_node = (f"chain:{c1}", cid)
                 dst_node = (f"chain:{c2}", cid)
                 adj[src_node].append(
                     _GraphEdge(
@@ -793,6 +807,8 @@ def discover_multihop_paths(
 
     # 5. Precompute exact exit ceilings and USD-normalized branch-and-bound bounds
     max_any_exit_usd_per_token: dict[str, float] = {}
+    max_out_gain_by_cid: dict[str, float] = {}
+    max_hub_out_gain = 1.0
     max_tx_gain = 1.0
     has_missing_ref = False
     for edges in adj.values():
@@ -805,6 +821,12 @@ def discover_multihop_paths(
                     edge.usd_gain_ratio = ratio
                     if ratio > max_tx_gain:
                         max_tx_gain = ratio
+                    if edge.src != _ANCHOR_NODE:
+                        src_cid = edge.src[1]
+                        if ratio > max_out_gain_by_cid.get(src_cid, 1.0):
+                            max_out_gain_by_cid[src_cid] = ratio
+                        if src_cid in active_hub_ids and ratio > max_hub_out_gain:
+                            max_hub_out_gain = ratio
                 else:
                     edge.usd_gain_ratio = 1.0
                     has_missing_ref = True
@@ -958,20 +980,6 @@ def discover_multihop_paths(
                 continue
 
             next_cid = edge.dst[1]
-            if _enable_branch_and_bound:
-                rem_hops = max_transform_hops - new_hop_count
-                if rem_hops == 1:
-                    if next_amt * max_any_exit_usd_per_token.get(next_cid, 0.0) < required_final_usd - 1e-6:
-                        continue
-                elif rem_hops >= 2 and not has_missing_ref:
-                    next_ref = ref_usd_by_cid.get(next_cid, 0.0)
-                    if (
-                        next_ref > 0.0
-                        and (next_amt * next_ref) * (max_tx_gain ** rem_hops)
-                        < required_final_usd * 0.98
-                    ):
-                        continue
-
             added_cid: str | None = None
             if (
                 next_cid not in active_hub_ids
@@ -982,6 +990,29 @@ def discover_multihop_paths(
                     continue
                 non_hub_targets.add(next_cid)
                 added_cid = next_cid
+
+            if _enable_branch_and_bound:
+                rem_hops = max_transform_hops - new_hop_count
+                if rem_hops == 1:
+                    if next_amt * max_any_exit_usd_per_token.get(next_cid, 0.0) < required_final_usd - 1e-6:
+                        if added_cid is not None:
+                            non_hub_targets.remove(added_cid)
+                        continue
+                elif rem_hops >= 2 and not has_missing_ref:
+                    next_ref = ref_usd_by_cid.get(next_cid, 0.0)
+                    if non_hub_targets:
+                        t_cid = next(iter(non_hub_targets))
+                        eff_gain = max(max_hub_out_gain, max_out_gain_by_cid.get(t_cid, 1.0))
+                    else:
+                        eff_gain = max_tx_gain
+                    if (
+                        next_ref > 0.0
+                        and (next_amt * next_ref) * (eff_gain ** rem_hops)
+                        < required_final_usd * 0.98
+                    ):
+                        if added_cid is not None:
+                            non_hub_targets.remove(added_cid)
+                        continue
 
             visited.add(edge.dst)
             edges_so_far.append(edge)
