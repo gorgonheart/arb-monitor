@@ -4,14 +4,66 @@ from __future__ import annotations
 
 import time
 from collections import OrderedDict
+from collections.abc import Sequence
+from typing import Literal
 
 from arb_monitor.engine.multihop_sim import ResolvedEdgeData
 from arb_monitor.models import (
     BridgeQuoteLadder,
     DexQuoteLadder,
+    DexQuoteTier,
     OrderBookSnapshot,
     SecurityReport,
 )
+
+
+def build_amm_reserve_fallback_ladder(
+    *,
+    chain_id: str,
+    token_address: str,
+    side: Literal["BUY", "SELL"],
+    anchor_inputs: Sequence[float],
+    spot_rate_out_per_in: float,
+    in_token_usd: float,
+    pool_liquidity_usd: float,
+    estimated_gas_usd: float,
+    haircut_bps: int = 50,
+) -> DexQuoteLadder | None:
+    """Build a conservative constant-product AMM reserve fallback ladder (capped at TIER_B)."""
+    if pool_liquidity_usd <= 0.0 or spot_rate_out_per_in <= 0.0 or in_token_usd <= 0.0:
+        return None
+    reserve_in_usd = 0.5 * pool_liquidity_usd
+    haircut_mult = max(0.0, 1.0 - max(0, haircut_bps) / 10_000.0)
+    tiers: list[DexQuoteTier] = []
+    for raw_in in anchor_inputs:
+        amt_in = float(raw_in)
+        if amt_in <= 0.0:
+            continue
+        dx_usd = amt_in * in_token_usd
+        if dx_usd >= 0.5 * reserve_in_usd:
+            continue
+        price_impact_factor = reserve_in_usd / (reserve_in_usd + dx_usd)
+        amount_out = amt_in * spot_rate_out_per_in * price_impact_factor * haircut_mult
+        if amount_out <= 0.0:
+            continue
+        tiers.append(
+            DexQuoteTier(
+                amount_in=amt_in,
+                amount_out=amount_out,
+                gas_cost_usd=max(0.0, float(estimated_gas_usd)),
+            )
+        )
+    if not tiers:
+        return None
+    tiers.sort(key=lambda tier: tier.amount_in)
+    return DexQuoteLadder(
+        chain_id=chain_id,
+        token_address=token_address,
+        side=side,
+        tiers=tiers,
+        quote_includes_dex_fee=False,
+        is_amm_fallback=True,
+    )
 
 
 class GoPlusTTLCache:

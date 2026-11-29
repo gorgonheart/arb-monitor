@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
@@ -459,11 +460,13 @@ class CEXCollector(AbstractBaseCollector):
             ts = ts.replace(tzinfo=timezone.utc)
         cutoff_ms = int((ts - timedelta(minutes=15)).timestamp() * 1000)
 
-        raw_book = await self._call_with_guards(
-            "fetch_order_book",
-            lambda: self._exchange.fetch_order_book(symbol, limit=limit),
+        raw_book, vol_opt = await asyncio.gather(
+            self._call_with_guards(
+                "fetch_order_book",
+                lambda: self._exchange.fetch_order_book(symbol, limit=limit),
+            ),
+            self._fetch_vol15m_usd_guarded(symbol, quote_usd_rate, cutoff_ms),
         )
-        vol_opt = await self._fetch_vol15m_usd_guarded(symbol, quote_usd_rate, cutoff_ms)
         self.last_vol15m_verified[symbol] = vol_opt is not None
         vol_15m_usd = vol_opt if vol_opt is not None else 0.0
 

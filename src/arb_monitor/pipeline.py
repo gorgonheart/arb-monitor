@@ -30,6 +30,7 @@ from arb_monitor.engine import (
     GoPlusTTLCache,
     ResolvedEdgeData,
     Stage2EdgeCache,
+    build_amm_reserve_fallback_ladder,
     build_execution_candidate_packet,
     compute_capacity_profile,
     detect_price_dislocation_suspect,
@@ -445,6 +446,7 @@ class MonitorPipeline:
             zerox_api_key=settings.aggregators.zerox_api_key,
             oneinch_api_key=settings.aggregators.oneinch_api_key,
             lifi_api_key=settings.aggregators.lifi_api_key,
+            enable_kyberswap=settings.aggregators.enable_kyberswap,
             proxy=proxies.get("dex_quote")
             or proxies.get("jupiter")
             or proxies.get("lifi")
@@ -2118,6 +2120,7 @@ class MonitorPipeline:
         dex_wave1_requests: dict[
             tuple[str, str, str], tuple[ChainInfo, str, int, str, int, list[float], str]
         ] = {}
+        dex_leg_meta: dict[tuple[str, str, str], tuple[PathLegSpec, list[float], str]] = {}
         dex_wave2_legs: list[PathLegSpec] = []
         bridge_requests: dict[
             tuple[str, str, str, str], tuple[ChainInfo, ChainInfo, str, str, int, int, list[float]]
@@ -2166,6 +2169,7 @@ class MonitorPipeline:
                                 usd_anchors_with_headroom,
                                 "BUY",
                             )
+                            dex_leg_meta[d_key] = (leg, usd_anchors_with_headroom, "BUY")
                     elif leg.in_asset_id != path.target_canonical_id:
                         in_usd = price_by_cid.get(leg.in_asset_id, 0.0)
                         if in_usd > 0.0:
@@ -2183,6 +2187,7 @@ class MonitorPipeline:
                                     hub_anchors,
                                     "BUY",
                                 )
+                                dex_leg_meta[d_key] = (leg, hub_anchors, "BUY")
                     else:
                         dex_wave2_legs.append(leg)
 
@@ -2293,6 +2298,7 @@ class MonitorPipeline:
                                 tok_anchors,
                                 "SELL",
                             )
+                            dex_leg_meta[d_key] = (leg, tok_anchors, "SELL")
                 elif (
                     leg.kind == "CROSSCHAIN_BRIDGE"
                     and leg.chain_id
@@ -2361,6 +2367,42 @@ class MonitorPipeline:
                     cache.dex_ladders[key] = res
                 elif kind == "bridge":
                     cache.bridge_ladders[key] = res
+
+        amm_fallback_chains = set(thresholds.amm_fallback_chains)
+        if amm_fallback_chains:
+            for d_key, (leg, anchors, side) in dex_leg_meta.items():
+                if cache.dex_ladders.get(d_key) is not None:
+                    continue
+                if (
+                    leg.chain_id not in amm_fallback_chains
+                    or (leg.pool_liquidity_usd or 0.0) < thresholds.min_dex_liquidity_usd
+                ):
+                    continue
+                in_sym_u = leg.in_symbol.strip().upper()
+                in_usd = (
+                    1.0
+                    if (in_sym_u in _USD_STABLES or in_sym_u in {"DAI", "USDD"})
+                    else price_by_cid.get(leg.in_asset_id, 0.0)
+                )
+                spot_rate = (
+                    leg.coarse_rate / (1.0 - leg.fee_rate)
+                    if 0.0 < leg.fee_rate < 1.0
+                    else leg.coarse_rate
+                )
+                tok_addr = (leg.out_contract if side == "BUY" else leg.in_contract) or ""
+                fallback_ladder = build_amm_reserve_fallback_ladder(
+                    chain_id=leg.chain_id,
+                    token_address=tok_addr,
+                    side="BUY" if side == "BUY" else "SELL",
+                    anchor_inputs=anchors,
+                    spot_rate_out_per_in=spot_rate,
+                    in_token_usd=in_usd,
+                    pool_liquidity_usd=float(leg.pool_liquidity_usd or 0.0),
+                    estimated_gas_usd=leg.estimated_gas_usd,
+                    haircut_bps=thresholds.amm_fallback_haircut_bps,
+                )
+                if fallback_ladder is not None:
+                    cache.dex_ladders[d_key] = fallback_ladder
 
         return cache
 
@@ -2731,6 +2773,12 @@ class MonitorPipeline:
                 else path.estimated_total_duration_s
             )
             max_impact = optimal_sim.max_leg_price_impact_pct if optimal_sim is not None else 0.0
+            used_amm_fallback = any(
+                lr.guard_note == "amm_reserve_estimate"
+                for sim in (optimal_sim, trial_sim)
+                if sim is not None
+                for lr in sim.leg_results
+            )
 
             score, breakdown, tier, risk_profile, proj_arrival = score_and_classify_candidate(
                 path=path,
@@ -2747,6 +2795,7 @@ class MonitorPipeline:
                 thresholds=thresholds,
                 latency_rejected_reason=latency_reason if capacity.optimal_size_usd <= 0.0 else None,
                 infeasible_reasons=sim_infeasible_reasons if capacity.optimal_size_usd <= 0.0 else (),
+                used_amm_fallback=used_amm_fallback,
             )
             if cap_restricted and "VENUE_HOURLY_WITHDRAW_CAP" not in risk_profile.execution_risk_flags:
                 risk_profile = risk_profile.model_copy(
@@ -3349,6 +3398,8 @@ class FixturePipelineFactory:
                 token_decimals_map[str(tok["address"]).lower()] = int(tok.get("decimals", 18))
 
         def _dex_quote_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "aggregator-api.kyberswap.com":
+                return httpx.Response(404, json={"error": "offline_fixture_skip_kyber"})
             params = request.url.params
             if request.url.host == "quote-api.jup.ag":
                 in_mint = params.get("inputMint", "")

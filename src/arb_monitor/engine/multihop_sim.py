@@ -231,6 +231,8 @@ def simulate_multihop_path(
             gas_usd = tier.gas_cost_usd if tier.gas_cost_usd > 0.0 else leg.estimated_gas_usd
             fee_usd = gas_usd
             total_fixed_cost_usd += gas_usd
+            if ladder.is_amm_fallback:
+                guard_note = "amm_reserve_estimate"
 
         elif leg.kind == "ONCHAIN_WITHDRAW":
             if current_amount < leg.min_amount_tokens:

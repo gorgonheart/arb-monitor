@@ -1,4 +1,4 @@
-"""Stage 2 DEX aggregator quote ladder collector (Jupiter v6, 0x v2, 1inch v6, LI.FI fallback)."""
+"""Stage 2 DEX aggregator quote ladder collector (Jupiter, KyberSwap, SunSwap V2, 0x, 1inch, LI.FI)."""
 
 from __future__ import annotations
 
@@ -9,8 +9,18 @@ from typing import Any, Literal
 import httpx
 
 from arb_monitor.collectors.base import AbstractBaseCollector
+from arb_monitor.mapping.chain_normalizer import tron_base58_to_evm_hex
 from arb_monitor.models.asset import ChainInfo
 from arb_monitor.models.market import DexQuoteLadder, DexQuoteTier
+
+KYBERSWAP_SLUGS: dict[str, str] = {
+    "eip155:1": "ethereum",
+    "eip155:56": "bsc",
+    "eip155:42161": "arbitrum",
+    "eip155:8453": "base",
+}
+SUNSWAP_V2_ROUTER = "TKzxdSv2FZKQrEqkKVgp5DcwEXBEKMg2Ax"
+TRON_WTRX = "TNUC9Qb1rRpS5CbWLmNMxXBjyFoydXjWFR"
 
 
 def _parse_int_amount(val: Any) -> int | None:
@@ -30,12 +40,15 @@ class DexQuoteCollector(AbstractBaseCollector):
         self,
         *,
         jupiter_base_url: str = "https://quote-api.jup.ag/v6",
+        kyberswap_base_url: str = "https://aggregator-api.kyberswap.com",
+        trongrid_base_url: str = "https://api.trongrid.io",
         zerox_base_url: str = "https://api.0x.org",
         oneinch_base_url: str = "https://api.1inch.dev",
         lifi_base_url: str = "https://li.quest/v1",
         zerox_api_key: str | None = None,
         oneinch_api_key: str | None = None,
         lifi_api_key: str | None = None,
+        enable_kyberswap: bool = False,
         taker_address: str = "0x000000000000000000000000000000000000dEaD",
         rate_limit_rps: float = 5.0,
         timeout_s: float = 10.0,
@@ -62,13 +75,67 @@ class DexQuoteCollector(AbstractBaseCollector):
             owns_client=owns_client,
         )
         self.jupiter_base_url = jupiter_base_url.rstrip("/")
+        self.kyberswap_base_url = kyberswap_base_url.rstrip("/")
+        self.trongrid_base_url = trongrid_base_url.rstrip("/")
         self.zerox_base_url = zerox_base_url.rstrip("/")
         self.oneinch_base_url = oneinch_base_url.rstrip("/")
         self.lifi_base_url = lifi_base_url.rstrip("/")
         self.zerox_api_key = zerox_api_key
         self.oneinch_api_key = oneinch_api_key
         self.lifi_api_key = lifi_api_key
+        self.enable_kyberswap = enable_kyberswap
         self.taker_address = taker_address
+
+    async def _query_sunswap_v2_path(
+        self,
+        path: Sequence[str],
+        from_amount_raw: int,
+    ) -> int | None:
+        """Query TronGrid triggerconstantcontract for SunSwap V2 Router getAmountsOut."""
+        path_hex: list[str] = []
+        for addr in path:
+            evm_hex = tron_base58_to_evm_hex(addr)
+            if evm_hex is None:
+                return None
+            path_hex.append(evm_hex)
+
+        parameter = (
+            f"{from_amount_raw:064x}{64:064x}{len(path_hex):064x}"
+            + "".join(h.rjust(64, "0") for h in path_hex)
+        )
+        payload = await self._post_json(
+            "sunswap_v2_quote",
+            f"{self.trongrid_base_url}/wallet/triggerconstantcontract",
+            json_body={
+                "owner_address": TRON_WTRX,
+                "contract_address": SUNSWAP_V2_ROUTER,
+                "function_selector": "getAmountsOut(uint256,address[])",
+                "parameter": parameter,
+                "visible": True,
+            },
+            partition_key="trongrid:tron:mainnet",
+        )
+        if not isinstance(payload, dict):
+            return None
+        result_meta = payload.get("result")
+        if not isinstance(result_meta, dict) or result_meta.get("result") is not True:
+            return None
+        const_res = payload.get("constant_result")
+        if not isinstance(const_res, list) or not const_res:
+            return None
+        hex_res = str(const_res[0]).strip()
+        if hex_res.lower().startswith("0x"):
+            hex_res = hex_res[2:]
+        if len(hex_res) < 128:
+            return None
+        try:
+            arr_len = int(hex_res[64:128], 16)
+            if arr_len < 2 or len(hex_res) < (2 + arr_len) * 64:
+                return None
+            out_raw = int(hex_res[(1 + arr_len) * 64 : (2 + arr_len) * 64], 16)
+        except ValueError:
+            return None
+        return out_raw if out_raw > 0 else None
 
     async def _fetch_single_quote(
         self,
@@ -91,6 +158,7 @@ class DexQuoteCollector(AbstractBaseCollector):
                     "amount": str(from_amount_raw),
                     "slippageBps": 50,
                 },
+                partition_key="jupiter:solana:mainnet",
             )
             if not isinstance(payload, dict):
                 return None
@@ -99,6 +167,18 @@ class DexQuoteCollector(AbstractBaseCollector):
                 return None
             gas_usd = float(payload.get("prioritizationFeeUsd") or 0.0)
             return out_raw, gas_usd
+
+        if chain_info.chain_id == "tron:mainnet":
+            candidate_paths: list[list[str]] = [[from_token, to_token]]
+            if from_token != TRON_WTRX and to_token != TRON_WTRX:
+                candidate_paths.append([from_token, TRON_WTRX, to_token])
+            outs = await asyncio.gather(
+                *(self._query_sunswap_v2_path(p, from_amount_raw) for p in candidate_paths)
+            )
+            valid_outs = [o for o in outs if o is not None and o > 0]
+            if not valid_outs:
+                return None
+            return max(valid_outs), 0.50
 
         evm_chain_id = (
             chain_info.chain_id.split(":", 1)[1]
@@ -118,6 +198,7 @@ class DexQuoteCollector(AbstractBaseCollector):
                     "taker": self.taker_address,
                 },
                 headers={"0x-api-key": self.zerox_api_key, "0x-version": "v2"},
+                partition_key=f"zerox:{chain_info.chain_id}",
             )
             if not isinstance(payload, dict):
                 return None
@@ -138,6 +219,7 @@ class DexQuoteCollector(AbstractBaseCollector):
                     "includeGas": "true",
                 },
                 headers={"Authorization": f"Bearer {self.oneinch_api_key}"},
+                partition_key=f"oneinch:{chain_info.chain_id}",
             )
             if not isinstance(payload, dict):
                 return None
@@ -146,6 +228,27 @@ class DexQuoteCollector(AbstractBaseCollector):
                 return None
             gas_usd = float(payload.get("gasCostUsd") or 0.0)
             return out_raw, gas_usd
+
+        if self.enable_kyberswap and chain_info.chain_id in KYBERSWAP_SLUGS:
+            slug = KYBERSWAP_SLUGS[chain_info.chain_id]
+            payload = await self._get_json(
+                "kyberswap_quote",
+                f"{self.kyberswap_base_url}/{slug}/api/v1/routes",
+                params={
+                    "tokenIn": from_token,
+                    "tokenOut": to_token,
+                    "amountIn": str(from_amount_raw),
+                },
+                partition_key=f"kyberswap:{chain_info.chain_id}",
+            )
+            if isinstance(payload, dict):
+                data = payload.get("data") or {}
+                summary = data.get("routeSummary") if isinstance(data, dict) else None
+                if isinstance(summary, dict):
+                    out_raw = _parse_int_amount(summary.get("amountOut"))
+                    if out_raw is not None:
+                        gas_usd = float(summary.get("gasUsd") or 0.25)
+                        return out_raw, gas_usd
 
         # Keyless EVM fallback: LI.FI same-chain quote
         headers = {"x-lifi-api-key": self.lifi_api_key} if self.lifi_api_key else None
@@ -161,6 +264,7 @@ class DexQuoteCollector(AbstractBaseCollector):
                 "fromAddress": self.taker_address,
             },
             headers=headers,
+            partition_key=f"lifi:{chain_info.chain_id}",
         )
         if not isinstance(payload, dict):
             return None

@@ -1,0 +1,296 @@
+from __future__ import annotations
+
+import asyncio
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from arb_monitor.collectors.cex_ccxt import CEXCollector
+from arb_monitor.collectors.dex_quote import DexQuoteCollector
+from arb_monitor.config import CEXVenueConfig, ThresholdsConfig
+from arb_monitor.engine.edge_cache import build_amm_reserve_fallback_ladder
+from arb_monitor.engine.multihop_sim import ResolvedEdgeData, simulate_multihop_path
+from arb_monitor.engine.scoring import score_and_classify_candidate
+from arb_monitor.mapping.chain_normalizer import ChainRegistry
+from arb_monitor.models.analysis import CapacityProfile, SpreadSimulation, StabilityMetrics
+from arb_monitor.models.path import CandidatePath, PathLegSpec
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+CHAIN_REGISTRY = ChainRegistry.from_yaml(REPO_ROOT / "config" / "chain_registry.yaml")
+
+
+def _encode_uint256_array(values: list[int]) -> str:
+    # ABI dynamic uint256[] return: offset(32) + length(len) + elements
+    parts = [f"{32:064x}", f"{len(values):064x}"]
+    parts.extend(f"{v:064x}" for v in values)
+    return "".join(parts)
+
+
+@pytest.mark.asyncio
+async def test_kyberswap_primary_and_isolated_breaker_fallback_to_lifi() -> None:
+    eth_chain = CHAIN_REGISTRY.get_chain("eip155:1")
+    assert eth_chain is not None
+    tok = "0x6982508145454ce325ddbe47a25d4ec3d2311933"
+
+    kyber_mode = {"fail": False}
+    calls: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        if request.url.host == "aggregator-api.kyberswap.com":
+            if kyber_mode["fail"]:
+                return httpx.Response(503, json={"error": "kyber down"})
+            amt_in = int(request.url.params["amountIn"])
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "routeSummary": {
+                            "amountOut": str(amt_in * 2),
+                            "gasUsd": "0.18",
+                        }
+                    },
+                },
+            )
+        if request.url.host == "li.quest":
+            amt_in = int(request.url.params["fromAmount"])
+            return httpx.Response(
+                200,
+                json={
+                    "estimate": {
+                        "toAmount": str(amt_in * 2),
+                        "gasCosts": [{"amountUSD": "0.35"}],
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    collector = DexQuoteCollector(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
+        owns_client=True,
+        rate_limit_rps=100.0,
+        max_retries=0,
+        failure_threshold=3,
+        enable_kyberswap=True,
+    )
+    try:
+        ladder1 = await collector.fetch_buy_ladder(eth_chain, tok, 6, anchor_sizes_usd=[100.0])
+        assert ladder1 is not None
+        assert calls == ["aggregator-api.kyberswap.com"]
+        assert ladder1.tiers[0].gas_cost_usd == pytest.approx(0.18)
+
+        # Now KyberSwap fails 503 across 3 concurrent tiers -> kyberswap:eip155:1 trips,
+        # but all 3 tiers still succeed immediately via li.quest fallback!
+        kyber_mode["fail"] = True
+        calls.clear()
+        ladder2 = await collector.fetch_buy_ladder(
+            eth_chain, tok, 6, anchor_sizes_usd=[100.0, 500.0, 5000.0]
+        )
+        assert ladder2 is not None
+        assert len(ladder2.tiers) == 3
+        assert collector.get_open_partitions() == ["dex_quote:kyberswap:eip155:1"]
+        assert "li.quest" in calls
+        assert all(t.gas_cost_usd == pytest.approx(0.35) for t in ladder2.tiers)
+    finally:
+        await collector.close()
+
+
+@pytest.mark.asyncio
+async def test_trongrid_sunswap_v2_direct_and_wtrx_two_hop_quote() -> None:
+    tron_chain = CHAIN_REGISTRY.get_chain("tron:mainnet")
+    assert tron_chain is not None
+    tok = "TLa2f6VPqDgRE67v1736s7bJ8Ray5wYjU7"
+
+    seen_payloads: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "api.trongrid.io"
+        assert request.url.path == "/wallet/triggerconstantcontract"
+        import json
+
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        param = body["parameter"]
+        arr_len = int(param[128:192], 16)
+        from_amt = int(param[0:64], 16)
+        if arr_len == 2:
+            # Direct [USDT, TOK] has no pool
+            return httpx.Response(200, json={"result": {"result": False}})
+        # 2-hop [USDT, WTRX, TOK] succeeds
+        return httpx.Response(
+            200,
+            json={
+                "result": {"result": True},
+                "constant_result": [
+                    _encode_uint256_array([from_amt, from_amt * 3, 250_000_000])
+                ],
+            },
+        )
+
+    collector = DexQuoteCollector(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
+        owns_client=True,
+        rate_limit_rps=100.0,
+        max_retries=0,
+    )
+    try:
+        ladder = await collector.fetch_buy_ladder(
+            tron_chain, tok, 6, anchor_sizes_usd=[100.0]
+        )
+    finally:
+        await collector.close()
+
+    assert ladder is not None
+    assert len(ladder.tiers) == 1
+    assert ladder.tiers[0].amount_out == pytest.approx(250.0)
+    assert ladder.tiers[0].gas_cost_usd == pytest.approx(0.50)
+    assert len(seen_payloads) == 2
+    assert seen_payloads[0]["contract_address"] == "TKzxdSv2FZKQrEqkKVgp5DcwEXBEKMg2Ax"
+
+
+def test_amm_reserve_fallback_drains_guard_and_blocks_tier_a_promotion() -> None:
+    tok = "TLa2f6VPqDgRE67v1736s7bJ8Ray5wYjU7"
+    ladder = build_amm_reserve_fallback_ladder(
+        chain_id="tron:mainnet",
+        token_address=tok,
+        side="BUY",
+        anchor_inputs=[100.0, 500.0, 5000.0],
+        spot_rate_out_per_in=2.0,
+        in_token_usd=1.0,
+        pool_liquidity_usd=20_000.0,  # $10,000 one-sided reserve
+        estimated_gas_usd=0.50,
+        haircut_bps=50,
+    )
+    assert ladder is not None
+    assert ladder.is_amm_fallback is True
+    assert ladder.quote_includes_dex_fee is False
+    # $5,000 tier is 50% of $10k reserve -> excluded by >= 50% drain guard
+    assert [t.amount_in for t in ladder.tiers] == [100.0, 500.0]
+    # Check 100 USD tier: 100 * 2 * (10000 / 10100) * 0.995
+    expected_100 = 100.0 * 2.0 * (10_000.0 / 10_100.0) * 0.995
+    assert ladder.tiers[0].amount_out == pytest.approx(expected_100)
+
+    # Simulate path using this AMM fallback ladder
+    now = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
+    path = CandidatePath(
+        ts=now,
+        target_canonical_id="tron-tok",
+        target_symbol="TTOK",
+        route_type="DEX_CEX",
+        path_signature="DEX(sunswap)->CEX(binance)",
+        path_summary="DEX(sunswap)->CEX(binance)",
+        legs=[
+            PathLegSpec(
+                step=0,
+                kind="DEX_SWAP",
+                venue="sunswap",
+                chain_id="tron:mainnet",
+                pair_or_route="TTOK/USDT",
+                in_asset_id="usdt",
+                out_asset_id="tron-tok",
+                in_symbol="USDT",
+                out_symbol="TTOK",
+                in_contract="TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
+                out_contract=tok,
+                in_decimals=6,
+                out_decimals=6,
+                coarse_rate=2.0,
+                fee_rate=0.003,
+                estimated_gas_usd=0.50,
+                pool_liquidity_usd=20_000.0,
+            ),
+        ],
+        hop_count=1,
+        leg_count=1,
+        estimated_total_duration_s=60,
+        coarse_net_spread_pct=0.35,
+        raw_spread_pct=0.36,
+        entry_venue="sunswap:tron:mainnet",
+        exit_venue="binance",
+    )
+    sim = simulate_multihop_path(
+        100.0,
+        path,
+        ResolvedEdgeData(dex_ladders={("tron:mainnet", "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t", tok): ladder}),
+    )
+    assert sim.leg_results[0].guard_note == "amm_reserve_estimate"
+
+    capacity = CapacityProfile(
+        optimal_size_usd=500.0,
+        max_viable_size_usd=500.0,
+        max_single_profit_usd=150.0,
+        simulations=[
+            SpreadSimulation(
+                capital_usd=500.0,
+                feasible=True,
+                net_profit_usd=150.0,
+                net_spread_pct=0.30,
+            )
+        ],
+    )
+    stability = StabilityMetrics(
+        observed_minutes_60m=10,
+        consecutive_duration_min=5,
+        decay_slope_10m=0.0,
+        bilateral_turnover_15m_usd=(10_000.0, 10_000.0),
+        low_sell_turnover_warning=False,
+    )
+    score, _breakdown, tier, risk_profile, _proj = score_and_classify_candidate(
+        path=path,
+        capacity=capacity,
+        stability=stability,
+        security=None,
+        trigger_net_spread_pct=0.30,
+        wallet_status_verified=True,
+        estimated_total_duration_s=60,
+        max_leg_price_impact_pct=0.01,
+        dex_pool_liquidity_usd=20_000.0,
+        chain_public_mempool=False,
+        dislocation_flags=[],
+        thresholds=ThresholdsConfig(),
+        used_amm_fallback=True,
+    )
+    assert score > 85.0
+    assert "AMM_RESERVE_ESTIMATE" in risk_profile.execution_risk_flags
+    assert "verify_live_dex_quote_before_execution" in risk_profile.downstream_checks
+    assert tier == "TIER_B_AI_AUDIT_FIRST"
+
+
+@pytest.mark.asyncio
+async def test_cex_orderbook_and_vol15m_run_concurrently() -> None:
+    class _SlowExchange:
+        async def fetch_order_book(self, symbol: str, limit: int = 50) -> dict[str, Any]:
+            await asyncio.sleep(0.15)
+            return {"bids": [[10.0, 100.0]], "asks": [[10.1, 100.0]]}
+
+        async def fetch_trades(self, symbol: str, since: int | None = None, limit: int = 200) -> list[dict[str, Any]]:
+            await asyncio.sleep(0.15)
+            return [
+                {
+                    "timestamp": int(time.time() * 1000),
+                    "price": 10.0,
+                    "amount": 50.0,
+                }
+            ]
+
+    cfg = CEXVenueConfig(id="binance", ccxt_id="binance", rate_limit_rps=100.0)
+    collector = CEXCollector(cfg, exchange_client=_SlowExchange(), max_retries=0)
+    try:
+        t0 = time.perf_counter()
+        usd_book, raw_book, vol15m = await collector.fetch_raw_orderbook_and_vol15m(
+            "TOK/USDT",
+            quote_usd_rate=1.0,
+            now_ts=datetime.now(timezone.utc),
+        )
+        elapsed = time.perf_counter() - t0
+    finally:
+        await collector.close()
+
+    assert usd_book is not None and raw_book is not None
+    assert vol15m == pytest.approx(500.0)
+    assert elapsed < 0.25

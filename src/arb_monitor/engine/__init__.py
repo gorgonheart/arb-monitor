@@ -2,7 +2,11 @@
 
 from arb_monitor.engine.capacity_calc import compute_capacity_profile
 from arb_monitor.engine.coarse_scanner import scan_coarse_candidates
-from arb_monitor.engine.edge_cache import GoPlusTTLCache, Stage2EdgeCache
+from arb_monitor.engine.edge_cache import (
+    GoPlusTTLCache,
+    Stage2EdgeCache,
+    build_amm_reserve_fallback_ladder,
+)
 from arb_monitor.engine.multihop_sim import (
     ResolvedEdgeData,
     simulate_multihop_ladder,
@@ -34,6 +38,7 @@ __all__ = [
     "GoPlusTTLCache",
     "ResolvedEdgeData",
     "Stage2EdgeCache",
+    "build_amm_reserve_fallback_ladder",
     "build_execution_candidate_packet",
     "compute_capacity_profile",
     "compute_stability_metrics",

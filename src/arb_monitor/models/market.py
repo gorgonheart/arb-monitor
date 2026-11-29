@@ -93,6 +93,7 @@ class DexQuoteLadder(BaseModel):
     side: Literal["BUY", "SELL"]
     tiers: list[DexQuoteTier]
     quote_includes_dex_fee: bool = True
+    is_amm_fallback: bool = False
 
     def quote_for_input(self, amount_in: float) -> DexQuoteTier | None:
         """Estimate DEX output for a given input size via exact match or linear interpolation."""
