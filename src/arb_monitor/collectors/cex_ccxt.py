@@ -178,6 +178,7 @@ class CEXCollector(AbstractBaseCollector):
 
         payload = await self.fetch_currencies_guarded()
         if not isinstance(payload, dict) and not is_hybrid_enriched:
+            self._wallet_cache_ts = time.monotonic()
             return
 
         updated: dict[tuple[str, str | None], tuple[bool | None, bool | None]] = {}
@@ -282,7 +283,7 @@ class CEXCollector(AbstractBaseCollector):
         if updated or isinstance(payload, dict):
             self._wallet_cache = updated
             self._wallet_network_states = updated_states
-            self._wallet_cache_ts = time.monotonic()
+        self._wallet_cache_ts = time.monotonic()
 
     def get_wallet_network_states(self) -> dict[tuple[str, str | None], WalletNetworkState]:
         """Return cached per-(currency, chain_id) wallet availability and fee states."""

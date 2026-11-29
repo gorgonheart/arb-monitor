@@ -45,9 +45,19 @@ def test_hydrate_cex_credentials_pure_helper_with_explicit_environ() -> None:
 
 def test_gitignore_protects_local_settings_and_env() -> None:
     gi = Path(".gitignore").read_text(encoding="utf-8")
+    assert "config/settings.yaml" in gi
     assert "config/settings.local.yaml" in gi
     assert ".env" in gi
     assert "reports/" in gi
+
+
+def test_settings_example_has_live_probe_timeout_and_jupiter_v1_defaults() -> None:
+    settings = AppSettings.from_yaml(Path("config/settings.example.yaml"))
+    by_id = {c.id: c for c in settings.cexs}
+    assert settings.scheduler.stage0_lifi_timeout_s == 180.0
+    assert settings.scheduler.stage0_coingecko_timeout_s == 90.0
+    assert settings.aggregators.jupiter_base_url == "https://lite-api.jup.ag/swap/v1"
+    assert by_id["hyperliquid"].timeout_s == 50.0
 
 
 def _quote(

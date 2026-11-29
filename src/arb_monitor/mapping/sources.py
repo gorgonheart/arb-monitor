@@ -5,6 +5,7 @@ import asyncio
 from typing import Any
 
 import httpx
+import structlog
 from pydantic import BaseModel, Field, field_validator
 
 from arb_monitor.mapping.chain_normalizer import ChainRegistry, normalize_contract_address
@@ -305,30 +306,13 @@ async def fetch_coingecko_exchange_tickers(
     return results
 
 
-async def fetch_lifi_tokens(
-    client: httpx.AsyncClient,
+def _parse_lifi_tokens_payload(
+    payload: Any,
+    lifi_to_caip2: dict[str, str],
     chain_registry: ChainRegistry,
-    enabled_chains: Sequence[str],
-    base_url: str = "https://li.quest/v1",
+    enabled_set: set[str],
 ) -> list[RawLifiToken]:
-    """Fetch verified on-chain tokens from LI.FI /v1/tokens for enabled chains."""
-    lifi_to_caip2: dict[str, str] = {}
-    chain_params: list[str] = []
-    enabled_set = set(enabled_chains)
-
-    for caip2_id in enabled_chains:
-        info = chain_registry.get_chain(caip2_id)
-        if info is None:
-            continue
-        lifi_key = str(info.lifi_chain_id)
-        lifi_to_caip2[lifi_key.upper()] = caip2_id
-        chain_params.append(lifi_key)
-
-    url = f"{base_url.rstrip('/')}/tokens"
-    params = {"chains": ",".join(chain_params)} if chain_params else {}
-    response = await client.get(url, params=params)
-    response.raise_for_status()
-    payload = response.json()
+    """Parse a LI.FI /v1/tokens JSON payload into normalized RawLifiToken rows."""
     tokens_by_chain = payload.get("tokens") if isinstance(payload, dict) else None
     if not isinstance(tokens_by_chain, dict):
         return []
@@ -362,5 +346,87 @@ async def fetch_lifi_tokens(
                     coin_key=tok.get("coinKey"),
                 )
             )
-
     return results
+
+
+async def fetch_lifi_tokens(
+    client: httpx.AsyncClient,
+    chain_registry: ChainRegistry,
+    enabled_chains: Sequence[str],
+    base_url: str = "https://li.quest/v1",
+    *,
+    per_chain: bool = False,
+    per_chain_timeout_s: float | None = None,
+) -> list[RawLifiToken]:
+    """Fetch verified on-chain tokens from LI.FI /v1/tokens for enabled chains."""
+    lifi_to_caip2: dict[str, str] = {}
+    chain_params: list[str] = []
+    chain_pairs: list[tuple[str, str]] = []
+    enabled_set = set(enabled_chains)
+
+    for caip2_id in enabled_chains:
+        info = chain_registry.get_chain(caip2_id)
+        if info is None:
+            continue
+        lifi_key = str(info.lifi_chain_id)
+        lifi_to_caip2[lifi_key.upper()] = caip2_id
+        chain_params.append(lifi_key)
+        chain_pairs.append((caip2_id, lifi_key))
+
+    url = f"{base_url.rstrip('/')}/tokens"
+    if per_chain and len(chain_pairs) > 1:
+        logger = structlog.get_logger().bind(component="mapping_sources")
+
+        async def _fetch_chain(lifi_key: str) -> list[RawLifiToken]:
+            coro = client.get(url, params={"chains": lifi_key})
+            response = (
+                await asyncio.wait_for(coro, timeout=per_chain_timeout_s)
+                if per_chain_timeout_s is not None
+                else await coro
+            )
+            response.raise_for_status()
+            return _parse_lifi_tokens_payload(
+                response.json(),
+                lifi_to_caip2,
+                chain_registry,
+                enabled_set,
+            )
+
+        outcomes = await asyncio.gather(
+            *(_fetch_chain(lifi_key) for _, lifi_key in chain_pairs),
+            return_exceptions=True,
+        )
+        merged: list[RawLifiToken] = []
+        success_count = 0
+        first_exc: BaseException | None = None
+        for (caip2_id, lifi_key), outcome in zip(chain_pairs, outcomes, strict=True):
+            if isinstance(outcome, BaseException):
+                if first_exc is None:
+                    first_exc = outcome
+                logger.warning(
+                    "stage0_lifi_chain_failed",
+                    chain_id=caip2_id,
+                    lifi_chain_id=lifi_key,
+                    error=str(outcome),
+                )
+            else:
+                success_count += 1
+                merged.extend(outcome)
+        if success_count == 0 and first_exc is not None:
+            raise first_exc
+        return merged
+
+    params = {"chains": ",".join(chain_params)} if chain_params else {}
+    coro = client.get(url, params=params)
+    response = (
+        await asyncio.wait_for(coro, timeout=per_chain_timeout_s)
+        if (per_chain and per_chain_timeout_s is not None)
+        else await coro
+    )
+    response.raise_for_status()
+    return _parse_lifi_tokens_payload(
+        response.json(),
+        lifi_to_caip2,
+        chain_registry,
+        enabled_set,
+    )

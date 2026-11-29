@@ -432,3 +432,46 @@ def test_multihop_sim_treats_usdd_as_usd_stable_for_cex_book_and_tax_exemption()
     assert sim.leg_results[0].fee_usd == pytest.approx(0.10)
     # USDD output must NOT be taxed by buy_tax=0.10 when treated as USD stablecoin
     assert sim.leg_results[1].out_amount == pytest.approx(125.0)
+
+
+def test_dex_quote_collector_defaults_to_jupiter_swap_v1_and_high_pool_limits() -> None:
+    collector = DexQuoteCollector()
+    assert collector.jupiter_base_url == "https://lite-api.jup.ag/swap/v1"
+    assert collector.max_connections == 200
+    assert collector.max_keepalive_connections == 40
+    client = collector.create_httpx_client()
+    try:
+        pool = client._transport._pool
+        assert pool._max_connections == 200
+        assert pool._max_keepalive_connections == 40
+        assert client.timeout.pool is not None
+        assert client.timeout.pool >= 30.0
+    finally:
+        asyncio.run(client.aclose())
+
+
+@pytest.mark.asyncio
+async def test_cex_wallet_refresh_failure_backs_off_instead_of_retrying_every_cycle() -> None:
+    class _SlowCurrenciesExchange:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def fetch_currencies(self) -> dict[str, Any]:
+            self.calls += 1
+            raise asyncio.TimeoutError("slow currencies endpoint")
+
+    exchange = _SlowCurrenciesExchange()
+    cfg = CEXVenueConfig(id="hyperliquid", ccxt_id="hyperliquid", rate_limit_rps=100.0)
+    collector = CEXCollector(
+        cfg,
+        exchange_client=exchange,
+        max_retries=0,
+        wallet_refresh_s=300.0,
+    )
+    try:
+        await collector._maybe_refresh_wallet_status()
+        await collector._maybe_refresh_wallet_status()
+    finally:
+        await collector.close()
+
+    assert exchange.calls == 1

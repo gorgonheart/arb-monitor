@@ -368,7 +368,7 @@ async def test_stage2_5000_tier_succeeds_when_stage2_buy_price_beats_stage1_ref_
 
     def _dex_quote_handler(request: httpx.Request) -> httpx.Response:
         params = request.url.params
-        if request.url.host == "quote-api.jup.ag":
+        if request.url.host in {"lite-api.jup.ag", "quote-api.jup.ag"}:
             in_mint = params.get("inputMint", "")
             amt_raw = int(params.get("amount", "0"))
             if in_mint == SOL_CHAIN.quote_token.address:
@@ -636,7 +636,7 @@ async def test_crosschain_dual_goplus_merge_and_unavailable_audit_flag(tmp_path:
     settings.thresholds.min_duration_minutes = 1
 
     def _dex_quote_handler(request: httpx.Request) -> httpx.Response:
-        if request.url.host == "quote-api.jup.ag":
+        if request.url.host in {"lite-api.jup.ag", "quote-api.jup.ag"}:
             amt_raw = int(request.url.params.get("amount", "0"))
             return httpx.Response(200, json={"outAmount": str(amt_raw), "prioritizationFeeUsd": 0.05})
         amt_raw = int(request.url.params.get("fromAmount", "0"))

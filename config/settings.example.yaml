@@ -41,7 +41,7 @@ cexs:
     default_deposit_s: 60
     default_withdraw_s: 90
     rate_limit_rps: 5.0
-    timeout_s: 20.0
+    timeout_s: 50.0
 
   - id: "aster"
     ccxt_id: "aster"
@@ -193,11 +193,14 @@ scheduler:
   max_discovery_chains_per_cycle: 3
   graph_thread_offload_min_quotes: 500
   failed_discovery_retry_minutes: 10.0
+  stage0_lifi_timeout_s: 180.0
+  stage0_coingecko_timeout_s: 90.0
 
 aggregators:
   coingecko_api_key: null
   trongrid_api_key: null
   enable_kyberswap: true
+  jupiter_base_url: "https://lite-api.jup.ag/swap/v1"
 
 console:
   enabled: false

@@ -6,6 +6,7 @@ data/
 reports/*
 !reports/*.md
 config/settings.local.yaml
+config/settings.yaml
 .env
 __pycache__/
 *.pyc

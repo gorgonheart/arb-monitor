@@ -479,6 +479,7 @@ class MonitorPipeline:
             proxy=proxies.get("dexscreener") or default_proxy,
         )
         dex_quote = DexQuoteCollector(
+            jupiter_base_url=settings.aggregators.jupiter_base_url,
             zerox_api_key=settings.aggregators.zerox_api_key,
             oneinch_api_key=settings.aggregators.oneinch_api_key,
             lifi_api_key=settings.aggregators.lifi_api_key,
@@ -549,9 +550,17 @@ class MonitorPipeline:
         cg_exchange_tickers: list[RawCoinGeckoExchangeTicker] = []
         venue_pairs: dict[str, dict[str, list[str]]] = {}
 
+        cg_timeout = self.settings.scheduler.stage0_coingecko_timeout_s
+        lifi_timeout = self.settings.scheduler.stage0_lifi_timeout_s
         async with (
-            httpx.AsyncClient(proxy=cg_proxy, timeout=30.0) as cg_client,
-            httpx.AsyncClient(proxy=lifi_proxy, timeout=30.0) as lifi_client,
+            httpx.AsyncClient(
+                proxy=cg_proxy,
+                timeout=httpx.Timeout(connect=15.0, read=cg_timeout, write=30.0, pool=30.0),
+            ) as cg_client,
+            httpx.AsyncClient(
+                proxy=lifi_proxy,
+                timeout=httpx.Timeout(connect=15.0, read=lifi_timeout, write=30.0, pool=30.0),
+            ) as lifi_client,
         ):
             async def _fetch_cg_task() -> None:
                 nonlocal cg_coins
@@ -559,7 +568,7 @@ class MonitorPipeline:
                 try:
                     cg_coins = await asyncio.wait_for(
                         fetch_coingecko_coins_list(cg_client, api_key=cg_api_key),
-                        timeout=30.0,
+                        timeout=cg_timeout,
                     )
                 except Exception as exc:
                     self._logger.warning("stage0_coingecko_coins_failed", error=str(exc))
@@ -607,8 +616,10 @@ class MonitorPipeline:
                             lifi_client,
                             self.chain_registry,
                             self.settings.enabled_chains,
+                            per_chain=True,
+                            per_chain_timeout_s=lifi_timeout,
                         ),
-                        timeout=30.0,
+                        timeout=lifi_timeout,
                     )
                 except Exception as exc:
                     self._logger.warning("stage0_lifi_tokens_failed", error=str(exc))
@@ -3629,7 +3640,7 @@ class FixturePipelineFactory:
             if request.url.host == "aggregator-api.kyberswap.com":
                 return httpx.Response(404, json={"error": "offline_fixture_skip_kyber"})
             params = request.url.params
-            if request.url.host == "quote-api.jup.ag":
+            if request.url.host in {"lite-api.jup.ag", "quote-api.jup.ag"}:
                 in_mint = params.get("inputMint", "")
                 out_mint = params.get("outputMint", "")
                 amount_raw = int(params.get("amount", "0"))

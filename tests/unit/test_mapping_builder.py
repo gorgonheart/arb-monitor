@@ -530,3 +530,47 @@ async def test_ccxt_parser_http_fetchers_and_parquet_roundtrip(
     empty_df = save_mapping_parquet([], empty_path)
     assert empty_df.height == 0
     assert load_mapping_parquet(empty_path) == []
+
+
+@pytest.mark.asyncio
+async def test_fetch_lifi_tokens_per_chain_parallel_isolates_failing_chain(
+    chain_registry: ChainRegistry,
+) -> None:
+    with respx.mock(assert_all_called=True) as mock_http:
+        mock_http.get(
+            "https://li.quest/v1/tokens",
+            params={"chains": "1"},
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "tokens": {
+                        "1": [
+                            {
+                                "address": "0x6982508145454Ce325dDbE47a25d4ec3d2311933",
+                                "symbol": "PEPE",
+                                "decimals": 18,
+                                "name": "Pepe",
+                                "coinKey": "PEPE",
+                            }
+                        ]
+                    }
+                },
+            )
+        )
+        mock_http.get(
+            "https://li.quest/v1/tokens",
+            params={"chains": "728126428"},
+        ).mock(return_value=httpx.Response(503, json={"error": "tron upstream unavailable"}))
+
+        async with httpx.AsyncClient() as client:
+            lifi_tokens = await fetch_lifi_tokens(
+                client,
+                chain_registry=chain_registry,
+                enabled_chains=["eip155:1", "tron:mainnet"],
+                per_chain=True,
+            )
+
+    assert len(lifi_tokens) == 1
+    assert lifi_tokens[0].chain_id == "eip155:1"
+    assert lifi_tokens[0].symbol == "PEPE"

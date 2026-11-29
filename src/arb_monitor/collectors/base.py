@@ -131,6 +131,8 @@ class AbstractBaseCollector:
         retry_wait_max_s: float = 1.5,
         client: httpx.AsyncClient | None = None,
         owns_client: bool | None = None,
+        max_connections: int = 100,
+        max_keepalive_connections: int = 20,
     ) -> None:
         self.name = name
         self.rate_limit_rps = max(0.1, rate_limit_rps)
@@ -141,6 +143,8 @@ class AbstractBaseCollector:
         self.retry_wait_max_s = max(self.retry_wait_min_s, retry_wait_max_s)
         self._failure_threshold = failure_threshold
         self._recovery_timeout_s = recovery_timeout_s
+        self.max_connections = max(1, max_connections)
+        self.max_keepalive_connections = max(0, max_keepalive_connections)
 
         self._limiter = self._make_limiter()
         self.circuit_breaker = CircuitBreaker(
@@ -203,10 +207,15 @@ class AbstractBaseCollector:
         self.reset_transport_error_flag()
 
     def create_httpx_client(self, headers: dict[str, str] | None = None) -> httpx.AsyncClient:
-        """Create an httpx.AsyncClient configured with the collector proxy and timeout."""
+        """Create an httpx.AsyncClient configured with proxy, pool limits, and timeout."""
         return httpx.AsyncClient(
             proxy=self.proxy,
-            timeout=self.timeout_s,
+            timeout=httpx.Timeout(self.timeout_s, pool=max(30.0, self.timeout_s * 3.0)),
+            limits=httpx.Limits(
+                max_connections=self.max_connections,
+                max_keepalive_connections=self.max_keepalive_connections,
+                keepalive_expiry=30.0,
+            ),
             headers=headers,
             verify=_get_shared_ssl_context(),
         )

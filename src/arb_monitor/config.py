@@ -151,6 +151,8 @@ class SchedulerConfig(BaseModel):
     max_discovery_chains_per_cycle: int = 3
     graph_thread_offload_min_quotes: int = 500
     failed_discovery_retry_minutes: float = 10.0
+    stage0_lifi_timeout_s: float = 180.0
+    stage0_coingecko_timeout_s: float = 90.0
 
 
 class ConsoleConfig(BaseModel):
@@ -162,7 +164,7 @@ class ConsoleConfig(BaseModel):
 
 
 class AggregatorsConfig(BaseModel):
-    """Optional API keys for DEX aggregators and cross-chain bridge APIs."""
+    """Optional API keys and endpoints for DEX aggregators and cross-chain bridge APIs."""
 
     zerox_api_key: str | None = None
     oneinch_api_key: str | None = None
@@ -170,6 +172,7 @@ class AggregatorsConfig(BaseModel):
     coingecko_api_key: str | None = None
     trongrid_api_key: str | None = None
     enable_kyberswap: bool = True
+    jupiter_base_url: str = "https://lite-api.jup.ag/swap/v1"
 
 
 class OpsHealthConfig(BaseModel):

@@ -21,6 +21,7 @@ KYBERSWAP_SLUGS: dict[str, str] = {
 }
 SUNSWAP_V2_ROUTER = "TKzxdSv2FZKQrEqkKVgp5DcwEXBEKMg2Ax"
 TRON_WTRX = "TNUC9Qb1rRpS5CbWLmNMxXBjyFoydXjWFR"
+DEFAULT_JUPITER_BASE_URL = "https://lite-api.jup.ag/swap/v1"
 
 
 def _parse_int_amount(val: Any) -> int | None:
@@ -39,7 +40,7 @@ class DexQuoteCollector(AbstractBaseCollector):
     def __init__(
         self,
         *,
-        jupiter_base_url: str = "https://quote-api.jup.ag/v6",
+        jupiter_base_url: str = DEFAULT_JUPITER_BASE_URL,
         kyberswap_base_url: str = "https://aggregator-api.kyberswap.com",
         trongrid_base_url: str = "https://api.trongrid.io",
         zerox_base_url: str = "https://api.0x.org",
@@ -61,6 +62,8 @@ class DexQuoteCollector(AbstractBaseCollector):
         retry_wait_max_s: float = 1.5,
         client: httpx.AsyncClient | None = None,
         owns_client: bool | None = None,
+        max_connections: int = 200,
+        max_keepalive_connections: int = 40,
     ) -> None:
         super().__init__(
             name="dex_quote",
@@ -74,6 +77,8 @@ class DexQuoteCollector(AbstractBaseCollector):
             retry_wait_max_s=retry_wait_max_s,
             client=client,
             owns_client=owns_client,
+            max_connections=max_connections,
+            max_keepalive_connections=max_keepalive_connections,
         )
         self.jupiter_base_url = jupiter_base_url.rstrip("/")
         self.kyberswap_base_url = kyberswap_base_url.rstrip("/")
