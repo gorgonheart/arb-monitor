@@ -197,7 +197,7 @@ A 7h27m live shadow run (`data/m1_24h`, `16:35–00:01` UTC+8 / `08:35Z–16:01Z
 - Add `KYBERSWAP_SLUGS: dict[str, str] = {"eip155:1": "ethereum", "eip155:56": "bsc", "eip155:42161": "arbitrum", "eip155:8453": "base"}` and `SUNSWAP_V2_ROUTER = "TKzxdSv2FZKQrEqkKVgp5DcwEXBEKMg2Ax"`, `TRON_WTRX = "TNUC9Qb1rRpS5CbWLmNMxXBjyFoydXjWFR"`.
 - Add `enable_kyberswap: bool = False` keyword parameter to `DexQuoteCollector.__init__` (`MonitorPipeline.from_settings()` passes `enable_kyberswap=settings.aggregators.enable_kyberswap`, while `FixturePipelineFactory` leaves `False`).
 - Route all HTTP requests in `DexQuoteCollector` through **provider-and-chain** `partition_key=f"{provider}:{chain_info.chain_id}"` *(Author Call: isolating `kyberswap:eip155:1` from `lifi:eip155:1` ensures that if KyberSwap hits a 429/5xx/timeout across 3 concurrent anchor tiers, only `kyberswap:{chain_id}` opens while the immediate fallback to `lifi:{chain_id}` executes unimpeded)*:
-  1. **`solana:mainnet`** (`partition_key="jupiter:solana:mainnet"`): Jupiter v6 `/quote` (existing).
+  1. **`solana:mainnet`** (`partition_key="jupiter:solana:mainnet"`): Jupiter Swap v1 `/quote` (updated from deprecated v6 in Section 8.1).
   2. **`tron:mainnet`** (`partition_key="trongrid:tron:mainnet"`):
      - Call `POST {trongrid_base_url}/wallet/triggerconstantcontract` (`contract_address=SUNSWAP_V2_ROUTER`, `function_selector="getAmountsOut(uint256,address[])"`, `visible=True`) via a guarded `_post_json` helper, encoding `from_amount_raw` and Base58-decoded 20-byte hex path `[from_token, to_token]`, plus `[from_token, TRON_WTRX, to_token]` when neither endpoint is `TRON_WTRX` (concurrently via `gather`), returning `(max_out_raw, 0.50)`.
   3. **EVM chains (`eip155:*`)**:
@@ -236,7 +236,7 @@ A 7h27m live shadow run (`data/m1_24h`, `16:35–00:01` UTC+8 / `08:35Z–16:01Z
   - `routes` contains `(canonical_id, buy_venue, sell_venue, optimal_size_usd)`.
   - Opens **one** `_open_table_connection("coarse_quotes", ...)` for `min_dt = (now_utc - timedelta(hours=2)).date()`.
   - Queries `observed_buckets` once, queries minute-bucketed `eff_buy` / `eff_sell` for `canonical_id IN (...) AND venue_key IN (...)` over `[now_utc - 60m, now_utc]` once, and queries 15m `latest_vol_15m` once, then computes `compute_stability_metrics(...)` in Python for each requested `(canonical_id, buy_venue, sell_venue)` key (guaranteed bit-identical to `query_route_stability()`).
-- `MonitorPipeline.run_cycle()` calls `query_route_stability_batch()` once across all `candidate_paths` instead of calling `query_route_stability()` inside the per-path loop.
+- `MonitorPipeline.run_cycle()` calls `query_route_stability_batch_list()` once across all `candidate_paths` instead of calling `query_route_stability()` inside the per-path loop.
 
 ---
 
@@ -266,6 +266,8 @@ A 7h27m live shadow run (`data/m1_24h`, `16:35–00:01` UTC+8 / `08:35Z–16:01Z
 | `tests/integration/test_end_to_end_pipeline.py` & `test_phase2_multihop_pipeline.py` | Load `config/settings.example.yaml` into `FixturePipelineFactory.build()` expecting recorded `okx`/`gate`/`mexc` bundle venues to replay | Preserved automatically via `FixturePipelineFactory.build()` enabling venues present in `bundle["stage0"]["cex_currencies"]` and mocking KyberSwap `404` fallback to recorded LI.FI fixtures. |
 | `tests/unit/test_collectors_and_storage.py` | Tests `429` + timeout tripping `CircuitBreaker` | Preserved (`429` and timeouts still trip breaker; add new test proving `400`/`404` domain responses do NOT trip breaker). |
 | `tests/unit/test_whitelist_and_runtime_fixes.py` | Tests cold-start discovery of all reachable tokens and 30m refresh on 2 chains (`8453`, `42161`) | Preserved (`<= 3` chains refresh together, and cold start refreshes all chains). |
+| `tests/unit/test_multihop_graph_and_sim.py` & `FixturePipelineFactory` | Mocked legacy `https://quote-api.jup.ag/v6/quote` | Update default test mock to `https://lite-api.jup.ag/swap/v1/quote` and accept both hosts in `FixturePipelineFactory._dex_quote_handler` (Section 8.1). |
+| `tests/unit/test_mapping_builder.py` | Mocks single-shot `GET https://li.quest/v1/tokens?chains=1,1151111081099710` | Preserved automatically by defaulting `fetch_lifi_tokens(..., per_chain: bool = False)` and opting into `per_chain=True` inside `MonitorPipeline._fetch_live_mappings()` (Section 8.2). |
 
 ---
 
@@ -277,55 +279,79 @@ A 7h27m live shadow run (`data/m1_24h`, `16:35–00:01` UTC+8 / `08:35Z–16:01Z
 
 ---
 
-## 7. Independent Review Audit & Pre-24h Closure (`471ad44` Review)
+## 7. Independent Review Audit & Pre-24h Closure (`471ad44` Review — Completed in `24415ce`)
 
 > **Audit Date**: `2026-11-29`
-> **Audited Commit**: `471ad44` (Tasks 1–6 implemented across `2da3981`, `af52206`, `3bb7688`, `f1b4738`, `205b055`, `9ea0c97`, `be16b1e`, `1f5ced0`, `471ad44`)
+> **Audited Commit**: `471ad44` -> **Closed in Commit**: `24415ce` (`156 passed, 0 failed`)
 
-All 6 core tasks and 5 Review Focus contracts are implemented and verified. Before starting the clean 24h+ M1 shadow run, the independent audit identified **3 P1 correctness/resilience gaps** and **3 P2 operational refinements** to close in a single hardening pass (Task 7 in the implementation plan):
+All 6 items from the `471ad44` review (`7.1`–`7.6`) were implemented and verified in `24415ce`:
+- **7.1 (P1-1)**: `DuckDBRepository.query_route_stability_batch_list()` positional 1:1 batch stability + `MonitorPipeline.run_cycle()` alignment.
+- **7.2 (P1-2 & P2-2b)**: Sticky `had_transport_error_since_reset`, proxy `502`/`504` transport detection, `ccxt.NetworkError` capture, and `ConnectivityGuard.last_wait_recovered` deadline-safe `run_loop()` exit.
+- **7.3 (P1-3)**: `"USDD"` added to `multihop_sim.py:_USD_STABLE_SYMBOLS` and `pipeline.py:_USD_STABLES`.
+- **7.4 (P2-1)**: Optional `AggregatorsConfig.trongrid_api_key` -> `TRON-PRO-API-KEY` header in `DexQuoteCollector`.
+- **7.5 (P2-2a)**: `SchedulerConfig.failed_discovery_retry_minutes = 10.0` cooldown for failing chains in staggered discovery.
+- **7.6 (P2-3)**: `README.md` synced.
 
-### 7.1 P1-1 — Per-Route Indexed Batch Stability (`storage/repository.py`, `pipeline.py`)
-- **Finding**: `path_graph.py` retains up to 2 distinct paths sharing the same `(target_canonical_id, entry_venue, exit_venue)` with different simulated `capacity.optimal_size_usd` (e.g., `$5,000` vs `$0.0` infeasible). `DuckDBRepository.query_route_stability_batch()` keys its output dict solely by `(cid, buy_v, sell_v)`, allowing a later path with `optimal_size_usd == 0.0` to overwrite an earlier high-capital path and silently erase `low_sell_turnover_warning=True` (`LOW_SELL_TURNOVER`), risking false `TIER_A_TRIAL_EXEC` promotion.
+---
+
+## 8. Live 5-Cycle Probe Findings & Blocker Fixes (`24415ce` Probe Post-Mortem)
+
+> **Probe Date**: `2026-11-29`
+> **Baseline**: Commit `24415ce`
+> **Empirical Results**: Two 5-cycle 7-chain direct-network probes (Probe A: `0.12 / 4 / 6 / 300`; Probe B: `0.02 / 3 / 5 / 180`) confirmed 7-chain reachability (Binance `1,293` verified mappings incl. `ETH/BNB/SOL/TRX/HyperEVM`; `321` active DEX tokens incl. Tron & `146` HyperEVM quotes; `26` SunSwap V2 quotes with zero TronGrid 403/429; `0/5` collector errors), but surfaced **5 concrete live blockers** that must be fixed before starting the 26h shadow run (Task 8 in the implementation plan):
+
+### 8.1 Blocker 1 — Dead Jupiter v6 Endpoint (`collectors/dex_quote.py`, `pipeline.py`)
+- **Empirical Evidence**: `https://quote-api.jup.ag/v6` is decommissioned (`27× httpx.ConnectError` + open breaker -> `0` live Solana quotes). Live verification confirms `https://lite-api.jup.ag/swap/v1/quote` returns HTTP `200` in `~3.7s` with the same `outAmount` response schema.
 - **Contract**:
-  - Add `DuckDBRepository.query_route_stability_batch_list(self, routes: Sequence[tuple[str, str, str, float]], now_ts: datetime, *, coarse_threshold_pct: float = 0.15, max_cycle_gap_s: float = 300.0) -> list[StabilityMetrics]` returning one `StabilityMetrics` per input tuple in exact input order using **one** DuckDB connection.
-  - Keep `query_route_stability_batch(...) -> dict[tuple[str, str, str], StabilityMetrics]` as a thin backward-compatible wrapper delegating to `query_route_stability_batch_list(...)`.
-  - Update `MonitorPipeline.run_cycle()` to prefer `query_route_stability_batch_list()` and pair each `pre_sim_items[i]` with `stability_list[i]` by position (falling back cleanly to `query_route_stability_batch()` / `query_route_stability()` for lightweight mocks).
+  - Update `DexQuoteCollector.__init__` default `jupiter_base_url: str = "https://lite-api.jup.ag/swap/v1"` (export `DEFAULT_JUPITER_BASE_URL = "https://lite-api.jup.ag/swap/v1"`).
+  - Add optional `AggregatorsConfig.jupiter_base_url: str = "https://lite-api.jup.ag/swap/v1"` (wired in `MonitorPipeline.from_settings()`).
+  - Update `FixturePipelineFactory._dex_quote_handler` in `pipeline.py` to accept `request.url.host in {"lite-api.jup.ag", "quote-api.jup.ag"}`.
+  - Update `tests/unit/test_multihop_graph_and_sim.py` (`test_dex_quote_collector_fetch_pair_ladder`) to mock `https://lite-api.jup.ag/swap/v1/quote`.
 
-### 7.2 P1-2 & P2-2b — Sticky Cycle Transport Flag, Proxy `502`/`504` Detection & Deadline-Aware Pause Exit (`collectors/base.py`, `ops/connectivity.py`, `pipeline.py`)
-- **Finding**:
-  1. `AbstractBaseCollector.last_error_was_transport` is overwritten by every concurrent call (e.g., 7 concurrent `DexScreenerCollector` chain chunks), so a trailing non-transport response or `404` can clear an earlier `httpx.ConnectError` within the same Stage 1 cycle.
-  2. When a local HTTP proxy (`proxies.default`) stays up while upstream internet drops, the proxy commonly returns HTTP `502` / `504` (`CollectorHttpError`), which previously set `last_error_was_transport = False` and bypassed `ConnectivityGuard`.
-  3. `MonitorPipeline.run_loop()` unconditionally logged `network_connectivity_restored` and started a fresh cycle even when `ConnectivityGuard.wait_until_online(stop_deadline_mono=deadline)` exited because `deadline` expired.
+### 8.2 Blockers 2 & 3 — Stage 0 LI.FI (`/v1/tokens`, 6.5MB / 114s) & CoinGecko (`/coins/list`, 1.42MB / 16.6s+) Timeouts (`mapping/sources.py`, `config.py`, `pipeline.py`)
+- **Empirical Evidence**:
+  - Single-shot `GET https://li.quest/v1/tokens?chains=1,1151111081099710,56,728126428,42161,8453,999` returns `25,303` tokens across all 7 chains (Tron `1,246`, HyperEVM `3,749`), but takes `114.2s` — whereas per-chain parallel requests finish in `~61s` (`eip155:1` alone is `2.4MB / 60.9s`). Hardcoded `timeout=30.0` at `pipeline.py:611` silently dropped the entire LI.FI token universe on every startup.
+  - `GET https://api.coingecko.com/api/v3/coins/list?include_platform=true` (`1.42MB`) takes `16.6s` solo and exceeds hardcoded `timeout=30.0` (`pipeline.py:562`) under Stage 0 concurrency (`stage0_coingecko_coins_failed`).
 - **Contract**:
-  - Add `_is_connectivity_transport_error(exc: BaseException, *, has_proxy: bool = False) -> bool` in `collectors/base.py`: returns `True` for `(asyncio.TimeoutError, httpx.TransportError, ccxt.NetworkError, OSError)` OR when `has_proxy is True` and `exc` is `CollectorHttpError` / `httpx.HTTPStatusError` with `status_code in {502, 504}`.
-  - Add sticky cycle flag `AbstractBaseCollector.had_transport_error_since_reset: bool = False` plus `reset_transport_error_flag() -> None` (also cleared inside `reset_breakers()`). `_call_with_partition_guards` sets both `last_error_was_transport = True` and `had_transport_error_since_reset = True` when `_is_connectivity_transport_error(...)` triggers, while a subsequent non-transport/4xx/success call only updates `last_error_was_transport` and never clears `had_transport_error_since_reset`.
-  - In `MonitorPipeline._collect_stage1_quotes()`, call `reset_transport_error_flag()` at cycle start, include `ccxt.NetworkError` in the `gather` exception branch, and mark a source as transport-failed when `had_transport_error_since_reset or last_error_was_transport` is `True`.
-  - Add `ConnectivityGuard.last_wait_recovered: bool = False` (preserving `wait_until_online(...) -> float` return type): set `True` iff a probe URL returned online, and `False` on `stop_deadline_mono` expiry or empty probe list. In `run_loop()`, if `not getattr(self.connectivity_guard, "last_wait_recovered", True)`, log `network_offline_pause_deadline_reached` and `break` instead of logging `network_connectivity_restored`.
+  - Extend `SchedulerConfig` (`config.py` + `config/settings.example.yaml`):
+    - `stage0_lifi_timeout_s: float = 180.0`
+    - `stage0_coingecko_timeout_s: float = 90.0`
+  - Extend `fetch_lifi_tokens` (`src/arb_monitor/mapping/sources.py`):
+    ```python
+    async def fetch_lifi_tokens(
+        client: httpx.AsyncClient,
+        chain_registry: ChainRegistry,
+        enabled_chains: Sequence[str],
+        base_url: str = "https://li.quest/v1",
+        *,
+        per_chain: bool = False,
+        per_chain_timeout_s: float | None = None,
+    ) -> list[RawLifiToken]:
+    ```
+    - Default `per_chain=False` preserves 100% compatibility with existing `respx.mock` tests (`tests/unit/test_mapping_builder.py`).
+    - When `per_chain=True` and `len(chain_params) > 1`, issue one `GET {base_url}/tokens?chains={lifi_key}` per chain concurrently via `asyncio.gather(..., return_exceptions=True)` (wrapping each chain call in `asyncio.wait_for(..., timeout=per_chain_timeout_s)` when provided). If an individual chain fails or times out, log a warning and merge tokens from all succeeding chains (raising only if **every** chain fails).
+  - In `MonitorPipeline._fetch_live_mappings()`:
+    - Construct Stage 0 `httpx.AsyncClient`s with `httpx.Timeout(connect=15.0, read=budget_s, write=30.0, pool=30.0)` and align `asyncio.wait_for(..., timeout=budget_s)` to `stage0_lifi_timeout_s` (`180.0s`) and `stage0_coingecko_timeout_s` (`90.0s`).
+    - Call `fetch_lifi_tokens(..., per_chain=True, per_chain_timeout_s=stage0_lifi_timeout_s)`.
 
-### 7.3 P1-3 — `USDD` Stablecoin Alignment in Stage 2 Simulator (`engine/multihop_sim.py`, `pipeline.py`)
-- **Finding**: `path_graph.py` added `"USDD"` to `_USD_ANCHOR_SYMBOLS`, but `engine/multihop_sim.py` (`_USD_STABLE_SYMBOLS`) and `pipeline.py` (`_USD_STABLES`) omitted `"USDD"`.
-- **Contract**: Include `"USDD"` in `multihop_sim.py:_USD_STABLE_SYMBOLS` and `pipeline.py:_USD_STABLES` so `*/USDD` CEX legs and Tron `USDD` DEX legs use USD orderbooks, fee accounting, and stablecoin tax exemptions identically to `USDT`/`USDC`/`DAI`.
-
-### 7.4 P2-1 — Optional TronGrid API Key Support (`config.py`, `config/settings.example.yaml`, `collectors/dex_quote.py`, `pipeline.py`)
+### 8.3 Blocker 4 — `dex_quote` HTTP Connection Pool Saturation (`collectors/base.py`, `collectors/dex_quote.py`, `pipeline.py`)
+- **Empirical Evidence**: `AbstractBaseCollector.create_httpx_client()` did not configure `httpx.Limits` (default `max_connections=100, max_keepalive_connections=20`, `pool` timeout `= timeout_s = 10s`). Under Probe B's 10-path Stage 2 fan-out, `kyberswap_quote` and `lifi_samechain_quote` each hit `24× httpx.PoolTimeout` despite both endpoints returning HTTP `200` in `~3.5s` via direct `curl`, inflating Probe B p95 to `~190s` and causing `0` live KyberSwap hits.
 - **Contract**:
-  - Add `AggregatorsConfig.trongrid_api_key: str | None = None` (hydrated via `ARB_MONITOR__AGGREGATORS__TRONGRID_API_KEY`; add `trongrid_api_key: null` to `config/settings.example.yaml`).
-  - Add optional `trongrid_api_key: str | None = None` to `DexQuoteCollector.__init__`, wire it in `MonitorPipeline.from_settings()`, and pass `headers={"TRON-PRO-API-KEY": self.trongrid_api_key}` in `_query_sunswap_v2_path()` when set (omitting the header when `None`, and never logging the key).
+  - Extend `AbstractBaseCollector.__init__` with `max_connections: int = 100` and `max_keepalive_connections: int = 20`.
+  - Update `AbstractBaseCollector.create_httpx_client()` to pass:
+    - `limits=httpx.Limits(max_connections=self.max_connections, max_keepalive_connections=self.max_keepalive_connections, keepalive_expiry=30.0)`
+    - `timeout=httpx.Timeout(self.timeout_s, pool=max(30.0, self.timeout_s * 3.0))`
+  - Default `DexQuoteCollector.__init__` to `max_connections: int = 200`, `max_keepalive_connections: int = 40` (forwarded to `super().__init__`).
 
-### 7.5 P2-2a — Failed-Chain Staggered Discovery Cooldown (`config.py`, `config/settings.example.yaml`, `pipeline.py`)
-- **Finding**: Commit `1f5ced0` preserves a failing chain's active whitelist and leaves `_dex_whitelist_refreshed_at_by_chain[cid]` unadvanced. However, if a chain fails repeatedly on DexScreener, it immediately qualifies as `due` on every 60s cycle thereafter, forcing `is_discovery = True` every cycle and starving regular-cycle telemetry samples.
+### 8.4 Blocker 5 — Hyperliquid `20s` Timeout & 5-Minute Retry Storm (`config/settings.example.yaml`, `collectors/cex_ccxt.py`)
+- **Empirical Evidence**:
+  - `hyperliquid`'s `spotMetaAndAssetCtxs` payload (`367KB`) takes `37.8s` live, consistently exceeding `timeout_s: 20.0` in `config/settings.example.yaml` (`preflight` timed out at `20s`).
+  - Every 5-minute refresh cycle (Probe A cycles 3 & 5: `92.1s` / `90.5s` vs. `20.3s` / `21.4s` normal cycles) spent `~65s` burning `3 attempts × 20s` timeout retries on `hyperliquid` `load_markets()` / `fetch_currencies()`.
+  - Furthermore, when `CEXCollector._maybe_refresh_wallet_status()` fails on timeout, `self._wallet_cache_ts` remained `None` / stale, causing repeated `3 × timeout_s` stalls on consecutive cycles.
 - **Contract**:
-  - Add `SchedulerConfig.failed_discovery_retry_minutes: float = 10.0` (and add to `config/settings.example.yaml`).
-  - Track `self._dex_discovery_retry_after_by_chain: dict[str, datetime] = {}` on `MonitorPipeline` (cleared when mapping signature changes).
-  - In `_update_dex_active_whitelist()`, for any `cid in (discovery_chains & self._last_failed_dex_chains)`, set `_dex_discovery_retry_after_by_chain[cid] = now_ts + timedelta(minutes=max(0.0, retry_minutes))` while leaving `_dex_whitelist_refreshed_at_by_chain[cid]` unchanged; for any `cid in effective_discovery`, clear `_dex_discovery_retry_after_by_chain.pop(cid, None)`.
-  - In `_select_stage1_dex_mappings()`, skip a chain from `due_candidates` while `now_ts < self._dex_discovery_retry_after_by_chain[cid]`, so regular active-whitelist polling continues uninterrupted during the cooldown window.
+  - Raise `hyperliquid.timeout_s` in `config/settings.example.yaml` from `20.0` to `50.0` (`> 37.8s` observed payload time).
+  - In `CEXCollector._maybe_refresh_wallet_status()`, record `self._wallet_cache_ts = time.monotonic()` even when `fetch_currencies()` returns `None` / non-dict (after retries are exhausted) so a slow or failing venue backs off for `wallet_refresh_s` (`300s`) instead of stalling every 60s cycle.
 
-### 7.6 P2-3 — `README.md` Sync
-- Remove the stale HyperEVM sentence stating `"eip155:999"` is optional and needs manual enabling in `enabled_chains` (it is enabled by default in `config/settings.example.yaml`), and document optional `ARB_MONITOR__AGGREGATORS__TRONGRID_API_KEY`.
-
-### 7.7 Post-Closure Live Verification Gate
-1. **5-Cycle Live Probe (`data/m1_7chain_probe`)**: Sync local `config/settings.yaml`, run `--strict --required-venues binance` preflight, and execute 5 live cycles verifying:
-   - LI.FI `/v1/tokens` accepts the 7-chain batch (including `728126428` Tron & `999` HyperEVM) and Binance native gas coins (`ETH`, `BNB`, `SOL`, `TRX`) map cleanly;
-   - Graph CPU `< 0.5s` and regular cycles land in `~15–35s`;
-   - KyberSwap EVM & TronGrid SunSwap V2 hit rates (confirming whether a free `TRON-PRO-API-KEY` is needed);
-   - Controlled 30s network/proxy disconnect triggers `network_offline_pause_entered` -> `network_connectivity_restored` with `0` recorded error cycles.
-2. **Clean 24h+ M1 Shadow Run**: Launch into a fresh data directory and grade via `arb_monitor.diagnostics.report --hours 36 --max-regular-p95-s 120 --required-cex-venues binance`.
+### 8.5 Repo Hygiene & Live Calibration Guidance (`.gitignore`, `tests/unit/test_m1_credentials_and_noise_filter.py`)
+- Add `config/settings.yaml` to `.gitignore` alongside `config/settings.local.yaml` (pinned in `test_gitignore_protects_local_settings_and_env`).
+- Preserve `config/settings.example.yaml` threshold defaults (`multihop_coarse_spread_pct: 0.12`, `max_transform_hops: 4`, `max_total_legs: 6`, `max_cycle_gap_s: 300.0`) for full unit-test compatibility; document the live-calibrated overrides for git-ignored `config/settings.yaml` (`multihop_coarse_spread_pct: 0.02`, `max_transform_hops: 3`, `max_total_legs: 5`, keeping `max_cycle_gap_s: 300.0`).
