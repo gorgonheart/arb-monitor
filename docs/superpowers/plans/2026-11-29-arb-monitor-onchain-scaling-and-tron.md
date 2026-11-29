@@ -242,6 +242,12 @@ After Task 8 is merged and pushed (confirming no stale `HTTP_PROXY`/`HTTPS_PROXY
    ```
 4. **Clean 26h M1 Shadow Run & Calibration Report**:
    ```powershell
-   $env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.main --config config/settings.yaml --data-dir data/m1_24h_v3 --max-duration-hours 26
+   # NOTE: the CLI flag is `--max-duration-s` (seconds). There is no `--max-duration-hours`;
+   # passing it aborts with `unrecognized arguments` and exit code 2 before any cycle runs.
+   # Proxy env vars must ALL be cleared including lower-case ones (httpx resolves them via
+   # urllib.request.getproxies(), which lower-cases key names) — a bare name in Remove-Item
+   # is treated as a file path and silently skipped.
+   Remove-Item Env:HTTP_PROXY,Env:HTTPS_PROXY,Env:ALL_PROXY,Env:http_proxy,Env:https_proxy,Env:all_proxy -ErrorAction SilentlyContinue
+   $env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.main --config config/settings.yaml --data-dir data/m1_24h_v3 --max-duration-s 93600
    $env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.diagnostics.report --data-dir data/m1_24h_v3 --hours 36 --max-regular-p95-s 120 --required-cex-venues binance --min-cex-verified-ratio 0.0 --max-error-cycle-ratio 0.02 --output reports/m1_shadow_report.md
    ```
