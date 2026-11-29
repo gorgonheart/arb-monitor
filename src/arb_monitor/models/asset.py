@@ -30,6 +30,7 @@ class ChainInfo(BaseModel):
     estimated_deposit_s: int = 90
     estimated_swap_s: int = 10
     mev_public_mempool: bool = False
+    native_gas_symbol: str | None = None
 
 
 class VenueAssetMapping(BaseModel):

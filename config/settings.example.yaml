@@ -10,7 +10,7 @@ cexs:
   - id: "okx"
     ccxt_id: "okx"
     coingecko_exchange_id: "okex"
-    enabled: true
+    enabled: false
     taker_fee: 0.001
     rate_limit_rps: 5.0
     timeout_s: 20.0
@@ -18,7 +18,7 @@ cexs:
   - id: "gate"
     ccxt_id: "gateio"
     coingecko_exchange_id: "gate"
-    enabled: true
+    enabled: false
     taker_fee: 0.002
     rate_limit_rps: 5.0
     timeout_s: 30.0
@@ -26,7 +26,7 @@ cexs:
   - id: "mexc"
     ccxt_id: "mexc"
     coingecko_exchange_id: "mxc"
-    enabled: true
+    enabled: false
     taker_fee: 0.001
     rate_limit_rps: 5.0
     timeout_s: 20.0
@@ -69,10 +69,13 @@ cexs:
     timeout_s: 20.0
 
 enabled_chains:
+  - "eip155:1"
   - "solana:mainnet"
-  - "eip155:8453"
-  - "eip155:42161"
   - "eip155:56"
+  - "tron:mainnet"
+  - "eip155:42161"
+  - "eip155:8453"
+  - "eip155:999"
 
 proxies:
   default: null
@@ -138,10 +141,15 @@ thresholds:
     - "ARB"
     - "AVAX"
     - "POL"
+    - "TRX"
+    - "WTRX"
   enable_dynamic_hubs: true
   hub_min_volume_24h_usd: 5000000.0
   hub_min_dex_liquidity_usd: 500000.0
   max_dynamic_hubs: 20
+  amm_fallback_chains:
+    - "tron:mainnet"
+  amm_fallback_haircut_bps: 50
 
 storage:
   data_dir: "data"
@@ -182,9 +190,12 @@ scheduler:
   incremental_mapping_refresh_s: 300.0
   coingecko_max_ticker_pages: 10
   goplus_cache_ttl_s: 3600.0
+  max_discovery_chains_per_cycle: 3
+  graph_thread_offload_min_quotes: 500
 
 aggregators:
   coingecko_api_key: null
+  enable_kyberswap: true
 
 console:
   enabled: false
@@ -197,3 +208,9 @@ ops:
   dex_outage_cycle_threshold: 3
   required_cex_venues:
     - "binance"
+  network_probe_urls:
+    - "https://api.binance.com/api/v3/ping"
+    - "https://api.dexscreener.com/tokens/v1/solana/So11111111111111111111111111111111111111112"
+  offline_backoff_initial_s: 5.0
+  offline_backoff_max_s: 30.0
+  offline_min_failing_sources: 2

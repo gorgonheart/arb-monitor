@@ -83,12 +83,16 @@ class ThresholdsConfig(BaseModel):
             "ARB",
             "AVAX",
             "POL",
+            "TRX",
+            "WTRX",
         ]
     )
     enable_dynamic_hubs: bool = True
     hub_min_volume_24h_usd: float = 5_000_000.0
     hub_min_dex_liquidity_usd: float = 500_000.0
     max_dynamic_hubs: int = 20
+    amm_fallback_chains: list[str] = Field(default_factory=lambda: ["tron:mainnet"])
+    amm_fallback_haircut_bps: int = 50
 
 
 class StorageConfig(BaseModel):
@@ -144,6 +148,8 @@ class SchedulerConfig(BaseModel):
     incremental_mapping_refresh_s: float = 300.0
     coingecko_max_ticker_pages: int = 10
     goplus_cache_ttl_s: float = 3600.0
+    max_discovery_chains_per_cycle: int = 3
+    graph_thread_offload_min_quotes: int = 500
 
 
 class ConsoleConfig(BaseModel):
@@ -161,6 +167,7 @@ class AggregatorsConfig(BaseModel):
     oneinch_api_key: str | None = None
     lifi_api_key: str | None = None
     coingecko_api_key: str | None = None
+    enable_kyberswap: bool = True
 
 
 class OpsHealthConfig(BaseModel):
@@ -170,6 +177,15 @@ class OpsHealthConfig(BaseModel):
     alert_cooldown_minutes: float = 15.0
     dex_outage_cycle_threshold: int = 3
     required_cex_venues: list[str] = Field(default_factory=lambda: ["binance"])
+    network_probe_urls: list[str] = Field(
+        default_factory=lambda: [
+            "https://api.binance.com/api/v3/ping",
+            "https://api.dexscreener.com/tokens/v1/solana/So11111111111111111111111111111111111111112",
+        ]
+    )
+    offline_backoff_initial_s: float = 5.0
+    offline_backoff_max_s: float = 30.0
+    offline_min_failing_sources: int = 2
 
 
 class AppSettings(BaseSettings):

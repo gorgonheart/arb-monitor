@@ -95,8 +95,12 @@ class GoPlusSecurityCollector(AbstractBaseCollector):
     ) -> SecurityReport | None:
         """Fetch token security report for an EVM or Solana token contract."""
         is_solana = chain_id == "solana:mainnet" or goplus_chain_id.strip().lower() == "solana"
+        is_tron = chain_id.startswith("tron:") or goplus_chain_id.strip().lower() == "tron"
         if is_solana:
             url = f"{self.base_url}/api/v1/solana/token_security"
+            lookup_addr = contract_address.strip()
+        elif is_tron:
+            url = f"{self.base_url}/api/v1/token_security/{goplus_chain_id.strip()}"
             lookup_addr = contract_address.strip()
         else:
             url = f"{self.base_url}/api/v1/token_security/{goplus_chain_id.strip()}"

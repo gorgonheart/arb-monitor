@@ -1,6 +1,7 @@
 chains:
   "eip155:1":
     name: "Ethereum"
+    native_gas_symbol: "ETH"
     aliases:
       - "ETH"
       - "ERC20"
@@ -56,6 +57,7 @@ chains:
 
   "eip155:56":
     name: "BNB Smart Chain"
+    native_gas_symbol: "BNB"
     aliases:
       - "BSC"
       - "BEP20"
@@ -108,6 +110,7 @@ chains:
 
   "eip155:42161":
     name: "Arbitrum One"
+    native_gas_symbol: "ETH"
     aliases:
       - "ARBITRUM"
       - "ARBONE"
@@ -160,6 +163,7 @@ chains:
 
   "eip155:8453":
     name: "Base"
+    native_gas_symbol: "ETH"
     aliases:
       - "BASE"
       - "BASE-MAINNET"
@@ -205,6 +209,7 @@ chains:
 
   "solana:mainnet":
     name: "Solana"
+    native_gas_symbol: "SOL"
     aliases:
       - "SOL"
       - "SOLANA"
@@ -247,6 +252,7 @@ chains:
 
   "eip155:999":
     name: "HyperEVM"
+    native_gas_symbol: "HYPE"
     aliases:
       - "HYPEREVM"
       - "HYPERLIQUID"
@@ -278,3 +284,48 @@ chains:
         symbol: "WHYPE"
         address: "0x5555555555555555555555555555555555555555"
         decimals: 18
+
+  "tron:mainnet":
+    name: "Tron"
+    native_gas_symbol: "TRX"
+    aliases:
+      - "TRON"
+      - "TRX"
+      - "TRC20"
+      - "TRX-TRC20"
+      - "TRON-MAINNET"
+      - "TRON MAINNET"
+      - "TRN"
+    dexscreener_id: "tron"
+    geckoterminal_id: "tron"
+    goplus_chain_id: "tron"
+    lifi_chain_id: 728126428
+    estimated_withdraw_s: 60
+    estimated_deposit_s: 60
+    estimated_swap_s: 6
+    mev_public_mempool: false
+    quote_token:
+      symbol: "USDT"
+      address: "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
+      decimals: 6
+    hub_tokens:
+      USDT:
+        symbol: "USDT"
+        address: "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
+        decimals: 6
+      USDC:
+        symbol: "USDC"
+        address: "TEkxiTehnzSmSe2XqrBj4w32RUN966rdz8"
+        decimals: 6
+      USDD:
+        symbol: "USDD"
+        address: "TPYmHEhy5n8TCEfYGqW2rPxsghSfzghPDn"
+        decimals: 18
+      TRX:
+        symbol: "TRX"
+        address: "TNUC9Qb1rRpS5CbWLmNMxXBjyFoydXjWFR"
+        decimals: 6
+      WTRX:
+        symbol: "WTRX"
+        address: "TNUC9Qb1rRpS5CbWLmNMxXBjyFoydXjWFR"
+        decimals: 6

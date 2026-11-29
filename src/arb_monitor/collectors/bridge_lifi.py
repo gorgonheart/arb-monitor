@@ -13,7 +13,9 @@ from arb_monitor.models.market import BridgeQuoteLadder, BridgeQuoteTier
 
 _DEFAULT_EVM_PLACEHOLDER = "0x1111111111111111111111111111111111111111"
 _DEFAULT_SOLANA_PLACEHOLDER = "GThUX1Atko4tqhN2NaiTazWSeFWMuiUvfFnyJyUghFMJ"
+_DEFAULT_TRON_PLACEHOLDER = "T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb"
 _SOLANA_LIFI_CHAIN_ID = "1151111081099710"
+_TRON_LIFI_CHAIN_ID = "728126428"
 
 
 def _is_solana_chain(
@@ -25,6 +27,20 @@ def _is_solana_chain(
     return cid.startswith("solana:") or cid == _SOLANA_LIFI_CHAIN_ID or lid == _SOLANA_LIFI_CHAIN_ID
 
 
+def _is_tron_chain(
+    chain_id: str | int | None,
+    lifi_chain_id: int | str | None = None,
+) -> bool:
+    cid = str(chain_id or "").strip().lower()
+    lid = str(lifi_chain_id or "").strip()
+    return (
+        cid.startswith("tron:")
+        or cid == _TRON_LIFI_CHAIN_ID
+        or lid == _TRON_LIFI_CHAIN_ID
+        or lid.upper() == "TRN"
+    )
+
+
 def _default_address_for_chain(
     chain_id: str | int | None,
     lifi_chain_id: int | str | None = None,
@@ -32,6 +48,8 @@ def _default_address_for_chain(
 ) -> str:
     if _is_solana_chain(chain_id, lifi_chain_id):
         return _DEFAULT_SOLANA_PLACEHOLDER
+    if _is_tron_chain(chain_id, lifi_chain_id):
+        return _DEFAULT_TRON_PLACEHOLDER
     return evm_fallback
 
 

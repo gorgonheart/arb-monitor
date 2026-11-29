@@ -39,6 +39,18 @@ _MAPPING_PARQUET_SCHEMA: dict[str, pl.DataType] = {
     "coingecko_id": pl.Utf8,
 }
 
+_NATIVE_ADDRESS_SENTINELS = frozenset(
+    {
+        "",
+        "0x0",
+        "0x0000000000000000000000000000000000000000",
+        "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "so1",
+        "bnb",
+        "trx",
+    }
+)
+
 
 class AssetMappingBuilder:
     """Builds contract-verified VenueAssetMapping records without ticker-only joins."""
@@ -92,6 +104,29 @@ class AssetMappingBuilder:
         lifi_symbol = lifi_tok.symbol.strip().upper() if lifi_tok and lifi_tok.symbol else None
         return f"caip19:{chain_id}/{contract_address}", None, lifi_symbol
 
+    def _resolve_cex_contract_and_decimals(
+        self,
+        net: RawCEXCurrencyNetwork,
+        chain_id: str,
+    ) -> tuple[str | None, int]:
+        """Resolve explicit contract or strictly map chain native_gas_symbol to wrapped hub."""
+        raw_addr = (net.contract_address or "").strip()
+        if raw_addr.lower() not in _NATIVE_ADDRESS_SENTINELS:
+            return raw_addr, net.decimals
+        chain_info = self.chain_registry.get_chain(chain_id)
+        if chain_info is not None and chain_info.native_gas_symbol:
+            native_sym = chain_info.native_gas_symbol.strip().upper()
+            if net.currency_code.strip().upper() == native_sym:
+                hub_tok = chain_info.hub_tokens.get(native_sym)
+                if hub_tok is None:
+                    for k, v in chain_info.hub_tokens.items():
+                        if k.strip().upper() == native_sym:
+                            hub_tok = v
+                            break
+                if hub_tok is not None:
+                    return hub_tok.address, hub_tok.decimals
+        return None, net.decimals
+
     def build_mappings(
         self,
         cex_networks: Sequence[RawCEXCurrencyNetwork],
@@ -139,15 +174,14 @@ class AssetMappingBuilder:
                 continue
             assert norm_chain is not None
             key = (net.venue_name, net.currency_code.strip().upper(), norm_chain)
-            if not net.contract_address or not net.contract_address.strip():
+            resolved_addr, _ = self._resolve_cex_contract_and_decimals(net, norm_chain)
+            if resolved_addr is None:
                 wallet_backfill_by_key.setdefault(key, net)
             else:
                 wallet_backfill_by_key[key] = net
 
-        # 1. Verified CEX network entries with explicit contract addresses
+        # 1. Verified CEX network entries with explicit contract addresses (or native gas hub)
         for net in cex_networks:
-            if not net.contract_address or not net.contract_address.strip():
-                continue
             chain_id = self.chain_registry.normalize_chain(
                 net.chain_id
             ) or self.chain_registry.normalize_chain(net.raw_network)
@@ -155,7 +189,13 @@ class AssetMappingBuilder:
                 continue
             assert chain_id is not None
 
-            norm_addr = normalize_contract_address(chain_id, net.contract_address)
+            resolved_addr, resolved_decimals = self._resolve_cex_contract_and_decimals(
+                net, chain_id
+            )
+            if resolved_addr is None:
+                continue
+
+            norm_addr = normalize_contract_address(chain_id, resolved_addr)
             canonical_id, coingecko_id, underlying_symbol = self._resolve_canonical_identity(
                 chain_id, norm_addr, contract_to_cg, lifi_by_contract
             )
@@ -179,7 +219,7 @@ class AssetMappingBuilder:
                 unit_multiplier=unit_multiplier,
                 chain_id=chain_id,
                 contract_address=norm_addr,
-                decimals=net.decimals,
+                decimals=resolved_decimals,
                 deposit_enabled=net.deposit_enabled,
                 withdraw_enabled=net.withdraw_enabled,
                 withdraw_fee_tokens=float(net.withdraw_fee) * mult_float,

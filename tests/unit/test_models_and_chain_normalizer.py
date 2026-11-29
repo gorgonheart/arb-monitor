@@ -273,18 +273,23 @@ def test_dex_and_bridge_quote_ladder_interpolation():
 def test_settings_example_loads_initial_4_cexs_and_4_chains(monkeypatch):
     settings = AppSettings.from_yaml(Path("config/settings.example.yaml"))
     cex_ids = [c.id for c in settings.cexs if c.enabled and c.venue_class == "CEX"]
+    all_cex_ids = [c.id for c in settings.cexs if c.venue_class == "CEX"]
     hybrid_ids = [c.id for c in settings.cexs if c.enabled and c.venue_class == "HYBRID_DEX"]
-    assert cex_ids == ["binance", "okx", "gate", "mexc"]
+    assert cex_ids == ["binance"]
+    assert all_cex_ids == ["binance", "okx", "gate", "mexc"]
     assert hybrid_ids == ["hyperliquid", "aster", "backpack"]
     gate_cfg = next(c for c in settings.cexs if c.id == "gate")
     assert gate_cfg.ccxt_id == "gateio"
     assert gate_cfg.coingecko_exchange_id == "gate"
     assert gate_cfg.taker_fee == pytest.approx(0.002)
     assert settings.enabled_chains == [
+        "eip155:1",
         "solana:mainnet",
-        "eip155:8453",
-        "eip155:42161",
         "eip155:56",
+        "tron:mainnet",
+        "eip155:42161",
+        "eip155:8453",
+        "eip155:999",
     ]
     assert settings.thresholds.coarse_spread_pct == pytest.approx(0.15)
     assert settings.thresholds.net_spread_pct == pytest.approx(0.20)

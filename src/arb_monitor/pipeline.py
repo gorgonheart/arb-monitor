@@ -3407,17 +3407,26 @@ class FixturePipelineFactory:
                 return httpx.Response(200, json={"result": {}})
             return httpx.Response(200, json={"result": {addr: entry}})
 
+        bundle_cex_ids = set(bundle.get("stage0", {}).get("cex_currencies", {}).keys())
+        updated_cexs = [
+            cex_cfg.model_copy(update={"enabled": True})
+            if (cex_cfg.enabled or cex_cfg.id in bundle_cex_ids)
+            else cex_cfg
+            for cex_cfg in settings.cexs
+        ]
+        effective_settings = settings.model_copy(update={"cexs": updated_cexs})
+
         cex_collectors = [
             CEXCollector(
                 cfg=cex_cfg,
-                wallet_refresh_s=settings.scheduler.wallet_refresh_s,
+                wallet_refresh_s=effective_settings.scheduler.wallet_refresh_s,
                 exchange_client=_ReplayExchangeClient(cex_cfg.id, bundle, _get_frame_idx),
                 chain_registry=chain_registry,
                 max_retries=0,
                 retry_wait_min_s=0.0,
                 retry_wait_max_s=0.0,
             )
-            for cex_cfg in settings.cexs
+            for cex_cfg in effective_settings.cexs
             if cex_cfg.enabled
         ]
 
@@ -3471,7 +3480,7 @@ class FixturePipelineFactory:
 
         _ = base_ts
         return MonitorPipeline(
-            settings=settings,
+            settings=effective_settings,
             chain_registry=chain_registry,
             cex_collectors=cex_collectors,
             dex_screener=dex_screener,

@@ -21,7 +21,18 @@ def test_settings_example_loads_cex_and_hybrid_dex_venues() -> None:
     traditional_cex = [c for c in settings.cexs if c.enabled and c.venue_class == "CEX"]
     hybrid_dex = [c for c in settings.cexs if c.enabled and c.venue_class == "HYBRID_DEX"]
 
-    assert [c.id for c in traditional_cex] == ["binance", "okx", "gate", "mexc"]
+    assert [c.id for c in traditional_cex] == ["binance"]
+    disabled_cex = [c.id for c in settings.cexs if not c.enabled and c.venue_class == "CEX"]
+    assert disabled_cex == ["okx", "gate", "mexc"]
+    assert settings.enabled_chains == [
+        "eip155:1",
+        "solana:mainnet",
+        "eip155:56",
+        "tron:mainnet",
+        "eip155:42161",
+        "eip155:8453",
+        "eip155:999",
+    ]
     assert [c.id for c in hybrid_dex] == ["hyperliquid", "aster", "backpack"]
 
     for venue in hybrid_dex:
