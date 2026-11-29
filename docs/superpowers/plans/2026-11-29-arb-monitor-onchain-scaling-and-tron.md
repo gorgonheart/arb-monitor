@@ -249,5 +249,5 @@ After Task 8 is merged and pushed (confirming no stale `HTTP_PROXY`/`HTTPS_PROXY
    # is treated as a file path and silently skipped.
    Remove-Item Env:HTTP_PROXY,Env:HTTPS_PROXY,Env:ALL_PROXY,Env:http_proxy,Env:https_proxy,Env:all_proxy -ErrorAction SilentlyContinue
    $env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.main --config config/settings.yaml --data-dir data/m1_24h_v3 --max-duration-s 93600
-   $env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.diagnostics.report --data-dir data/m1_24h_v3 --hours 36 --max-regular-p95-s 120 --required-cex-venues binance --min-cex-verified-ratio 0.0 --max-error-cycle-ratio 0.02 --output reports/m1_shadow_report.md
+   $env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.diagnostics.report --data-dir data/m1_24h_v3 --hours 27 --max-regular-p95-s 120 --required-cex-venues binance --min-cex-verified-ratio 0.0 --max-error-cycle-ratio 0.02 --output reports/m1_shadow_report.md
    ```

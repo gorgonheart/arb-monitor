@@ -25,6 +25,14 @@ DEFAULT_REQUIRED_CEX_VENUES: tuple[str, ...] = ("binance",)
 MIN_CEX_VERIFIED_RATIO = 0.0
 MIN_VERIFIED_CEXS = 1
 MAX_ERROR_CYCLE_RATIO = 0.02
+# Calibration basis: only tiers that could ever be handed off are eligible to steer
+# tier_a_min_score / tier_a_min_profit_usd. QUARANTINED packets are trap evidence
+# (unit-mismatch / split-suspect pairs quoting absurd spreads) and REJECTED packets are
+# already filtered; letting either into the quantiles silently inflates the "expected"
+# profit and produces a recommendation to loosen the very gates that quarantined them.
+ACTIONABLE_HANDOFF_TIERS: frozenset[str] = frozenset(
+    {"TIER_A_TRIAL_EXEC", "TIER_B_AI_AUDIT_FIRST", "WATCHLIST"}
+)
 
 
 class M1ExitGateStatus(BaseModel):
@@ -68,6 +76,8 @@ class ShadowRunReport(BaseModel):
     ai_verdict_counts: dict[str, int] = Field(default_factory=dict)
     score_quantiles: dict[str, float] = Field(default_factory=dict)
     profit_quantiles_usd: dict[str, float] = Field(default_factory=dict)
+    actionable_packet_count: int = 0
+    quarantined_packet_count: int = 0
     top_candidates: list[dict[str, Any]] = Field(default_factory=list)
     calibration_recommendations: list[str] = Field(default_factory=list)
     exit_gate: M1ExitGateStatus
@@ -308,8 +318,8 @@ def generate_shadow_run_report(
     hard_reject_counter: Counter[str] = Counter()
     dislocation_counter: Counter[str] = Counter()
     ai_verdict_counter: Counter[str] = Counter()
-    non_rejected_scores: list[float] = []
-    non_rejected_profits: list[float] = []
+    actionable_scores: list[float] = []
+    actionable_profits: list[float] = []
     parsed_packets: list[ExecutionCandidatePacket] = []
 
     for row in packet_rows:
@@ -327,9 +337,9 @@ def generate_shadow_run_report(
             hard_reject_counter[reason] += 1
         for flag in pkt.risk_profile.dislocation_flags:
             dislocation_counter[flag] += 1
-        if pkt.handoff_tier != "REJECTED":
-            non_rejected_scores.append(float(pkt.actionability_score))
-            non_rejected_profits.append(float(pkt.expected_net_profit_usd))
+        if pkt.handoff_tier in ACTIONABLE_HANDOFF_TIERS:
+            actionable_scores.append(float(pkt.actionability_score))
+            actionable_profits.append(float(pkt.expected_net_profit_usd))
 
     if not parsed_packets:
         anom_df = repo.query_verified_anomalies(limit=100000)
@@ -337,9 +347,17 @@ def generate_shadow_run_report(
             verdict = str(row.get("ai_verdict") or "SKIPPED")
             ai_verdict_counter[verdict] += 1
 
+    actionable_packet_count = len(actionable_scores)
+    quarantined_packet_count = int(tier_counter.get("QUARANTINED", 0))
     ranked_candidates = sorted(
         (p for p in parsed_packets if p.handoff_tier != "REJECTED"),
-        key=lambda p: (-p.actionability_score, -p.expected_net_profit_usd),
+        # Actionable tiers rank first so a quarantined trap can never crowd the table
+        # that reviewers read as "the candidates this run actually produced".
+        key=lambda p: (
+            0 if p.handoff_tier in ACTIONABLE_HANDOFF_TIERS else 1,
+            -p.actionability_score,
+            -p.expected_net_profit_usd,
+        ),
     )[:10]
     top_candidates = [
         {
@@ -359,8 +377,8 @@ def generate_shadow_run_report(
         for p in ranked_candidates
     ]
 
-    score_quantiles = _compute_quantiles(non_rejected_scores)
-    profit_quantiles_usd = _compute_quantiles(non_rejected_profits)
+    score_quantiles = _compute_quantiles(actionable_scores)
+    profit_quantiles_usd = _compute_quantiles(actionable_profits)
 
     span_hours_ok = total_cycles > 0 and observed_span_hours >= MIN_SHADOW_HOURS
     regular_cycle_p95_ok = total_cycles > 0 and regular_cycle_p95_s < max_regular_p95_s
@@ -452,17 +470,24 @@ def generate_shadow_run_report(
                 f"Configure read-only ARB_MONITOR_CEX_{{VENUE}}_API_KEY/API_SECRET env vars for "
                 f"{', '.join(req_venues)} and verify via preflight CLI."
             )
-        if score_quantiles:
+        if actionable_packet_count == 0 and quarantined_packet_count > 0:
+            recommendations.append(
+                f"Zero actionable candidates: all {quarantined_packet_count} non-rejected packets were "
+                "QUARANTINED (inspect CORP_ACTION_SPLIT_SUSPECT / TOKENIZED_STOCK_UNIT_MISMATCH flags and "
+                "the quarantined symbols before anything else) — tier_a_min_score / tier_a_min_profit_usd "
+                "calibration is withheld so tier gates are not fitted to trap spreads."
+            )
+        elif score_quantiles:
             p75_score = score_quantiles.get("p75", 0.0)
             p75_profit = profit_quantiles_usd.get("p75", 0.0)
             if tier_counter.get("TIER_A_TRIAL_EXEC", 0) == 0:
                 recommendations.append(
-                    f"Zero TIER_A candidates observed; non-rejected p75 score={p75_score:.1f} "
+                    f"Zero TIER_A candidates observed; actionable p75 score={p75_score:.1f} "
                     f"and p75 profit=${p75_profit:.2f} — consider tuning tier_a_min_score / tier_a_min_profit_usd."
                 )
             else:
                 recommendations.append(
-                    f"Calibrate tier_a_min_score (observed p50={score_quantiles.get('p50', 0.0):.1f}, "
+                    f"Calibrate tier_a_min_score (actionable p50={score_quantiles.get('p50', 0.0):.1f}, "
                     f"p75={p75_score:.1f}) and tier_a_min_profit_usd (p75=${p75_profit:.2f}) "
                     "against M3 paper-execution drift."
                 )
@@ -497,6 +522,8 @@ def generate_shadow_run_report(
         ai_verdict_counts=dict(ai_verdict_counter),
         score_quantiles=score_quantiles,
         profit_quantiles_usd=profit_quantiles_usd,
+        actionable_packet_count=actionable_packet_count,
+        quarantined_packet_count=quarantined_packet_count,
         top_candidates=top_candidates,
         calibration_recommendations=recommendations,
         exit_gate=M1ExitGateStatus(
@@ -581,9 +608,14 @@ def render_shadow_report_markdown(report: ShadowRunReport) -> str:
     )
 
     lines.extend(["", "## 4. Top Multi-Hop Candidates & Score/Profit Quantiles", ""])
-    lines.append(f"- **Score Quantiles (non-rejected)**: `{json.dumps(report.score_quantiles)}`")
     lines.append(
-        f"- **Expected Net Profit Quantiles USD (non-rejected)**: `{json.dumps(report.profit_quantiles_usd)}`"
+        f"- **Calibration Basis**: `{report.actionable_packet_count}` actionable packet(s)"
+        f" (TIER_A / TIER_B / WATCHLIST); `{report.quarantined_packet_count}` quarantined trap packet(s)"
+        " excluded from all quantiles below."
+    )
+    lines.append(f"- **Score Quantiles (actionable)**: `{json.dumps(report.score_quantiles)}`")
+    lines.append(
+        f"- **Expected Net Profit Quantiles USD (actionable)**: `{json.dumps(report.profit_quantiles_usd)}`"
     )
     lines.append("")
     if report.top_candidates:
@@ -602,7 +634,7 @@ def render_shadow_report_markdown(report: ShadowRunReport) -> str:
                 f"{cand['estimated_total_duration_s']} | {cand['ai_verdict']} |"
             )
     else:
-        lines.append("_No non-rejected candidates recorded in window._")
+        lines.append("_No actionable candidates recorded in window._")
 
     lines.extend(
         [

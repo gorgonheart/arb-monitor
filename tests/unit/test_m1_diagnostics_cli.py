@@ -305,6 +305,114 @@ def _seed_venue_mapping(
 
 
 @pytest.mark.asyncio
+async def test_report_calibration_quantiles_exclude_quarantined_traps(tmp_path: Path) -> None:
+    """QUARANTINED packets are trap evidence, never calibration input.
+
+    Regression guard for the 60min preflight run: SNDK.US/SNDKB unit-mismatch traps
+    (score 97.6, net profit $6832) dominated the score/profit quantiles and produced a
+    bogus "tune tier_a_min_score" recommendation for the 26h report.
+    """
+    await _seed_telemetry_cycles(tmp_path, num_cycles=3)
+    sink = BufferedParquetSink(base_dir=tmp_path, max_rows=5000, flush_interval_s=300.0)
+    t_last = datetime(2026, 11, 27, 2, 0, tzinfo=timezone.utc)
+    await sink.enqueue_candidate_packets(
+        [
+            _make_packet(
+                cid="w1",
+                ts=t_last,
+                rank=1,
+                tier="WATCHLIST",
+                score=70.0,
+                profit_usd=30.0,
+            ),
+            _make_packet(
+                cid="q1",
+                ts=t_last,
+                rank=2,
+                tier="QUARANTINED",
+                score=97.6,
+                profit_usd=6832.71,
+                ai_verdict="SKIPPED",
+                dislocation_flags=["CORP_ACTION_SPLIT_SUSPECT", "TOKENIZED_STOCK_UNIT_MISMATCH"],
+            ),
+            _make_packet(
+                cid="r1",
+                ts=t_last,
+                rank=3,
+                tier="REJECTED",
+                score=10.0,
+                profit_usd=5.0,
+                ai_verdict="TRAP",
+                hard_reject_reasons=["insufficient_liquidity"],
+            ),
+        ]
+    )
+    await sink.flush_all()
+
+    report = generate_shadow_run_report(tmp_path, hours=72.0)
+
+    assert report.actionable_packet_count == 1
+    assert report.quarantined_packet_count == 1
+    assert report.score_quantiles["p50"] == pytest.approx(70.0)
+    assert report.profit_quantiles_usd["p50"] == pytest.approx(30.0)
+    assert max(report.profit_quantiles_usd.values()) < 6832.71
+    assert report.top_candidates[0]["handoff_tier"] == "WATCHLIST"
+
+    md = render_shadow_report_markdown(report)
+    assert "actionable" in md.lower()
+    assert "quarantined" in md.lower()
+
+
+@pytest.mark.asyncio
+async def test_report_withholds_tier_tuning_when_every_candidate_is_quarantined(
+    tmp_path: Path,
+) -> None:
+    """With zero actionable candidates the report must refuse to tune tier gates on traps."""
+    await _seed_telemetry_cycles(tmp_path, num_cycles=3)
+    sink = BufferedParquetSink(base_dir=tmp_path, max_rows=5000, flush_interval_s=300.0)
+    t_last = datetime(2026, 11, 27, 2, 0, tzinfo=timezone.utc)
+    await sink.enqueue_candidate_packets(
+        [
+            _make_packet(
+                cid="q1",
+                ts=t_last,
+                rank=1,
+                tier="QUARANTINED",
+                score=97.61,
+                profit_usd=6832.71,
+                ai_verdict="SKIPPED",
+                dislocation_flags=["CORP_ACTION_SPLIT_SUSPECT"],
+            ),
+            _make_packet(
+                cid="q2",
+                ts=t_last,
+                rank=2,
+                tier="QUARANTINED",
+                score=88.25,
+                profit_usd=33694.17,
+                ai_verdict="SKIPPED",
+                dislocation_flags=["TOKENIZED_STOCK_UNIT_MISMATCH"],
+            ),
+        ]
+    )
+    await sink.flush_all()
+
+    report = generate_shadow_run_report(tmp_path, hours=72.0)
+
+    assert report.actionable_packet_count == 0
+    assert report.quarantined_packet_count == 2
+    assert report.score_quantiles == {}
+    assert report.profit_quantiles_usd == {}
+
+    joined = " ".join(report.calibration_recommendations)
+    # No recommendation may *propose* tuning the gates; only an explicit withholding notice.
+    assert "consider tuning" not in joined
+    assert "Calibrate tier_a_min_score" not in joined
+    assert "withheld" in joined.lower()
+    assert "quarantined" in joined.lower()
+
+
+@pytest.mark.asyncio
 async def test_binance_first_m1_gate_passes_at_38s_p95_without_3_cexs_or_80pct(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
