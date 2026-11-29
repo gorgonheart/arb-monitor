@@ -274,3 +274,58 @@ A 7h27m live shadow run (`data/m1_24h`, `16:35–00:01` UTC+8 / `08:35Z–16:01Z
 - Exact log key naming for `ConnectivityGuard` backoff iterations and per-chain discovery rotation logs.
 - Internal helper decomposition between `collectors/dex_quote.py` and a dedicated `collectors/tron_sunswap.py` (or keeping Tron ABI helpers inside `dex_quote.py` / `mapping/chain_normalizer.py`), provided `DexQuoteCollector`'s public methods (`fetch_pair_ladder`, `fetch_buy_ladder`, `fetch_sell_ladder`) remain unchanged.
 - Exact tuning of the conservative safety margin (`0.98` multiplier) on the general multi-hop `usd_gain_ratio` upper bound in `path_graph.py`, provided tests prove zero valid `>= min_coarse_net_spread_pct` paths are ever pruned compared to an unpruned reference search.
+
+---
+
+## 7. Independent Review Audit & Pre-24h Closure (`471ad44` Review)
+
+> **Audit Date**: `2026-11-29`
+> **Audited Commit**: `471ad44` (Tasks 1–6 implemented across `2da3981`, `af52206`, `3bb7688`, `f1b4738`, `205b055`, `9ea0c97`, `be16b1e`, `1f5ced0`, `471ad44`)
+
+All 6 core tasks and 5 Review Focus contracts are implemented and verified. Before starting the clean 24h+ M1 shadow run, the independent audit identified **3 P1 correctness/resilience gaps** and **3 P2 operational refinements** to close in a single hardening pass (Task 7 in the implementation plan):
+
+### 7.1 P1-1 — Per-Route Indexed Batch Stability (`storage/repository.py`, `pipeline.py`)
+- **Finding**: `path_graph.py` retains up to 2 distinct paths sharing the same `(target_canonical_id, entry_venue, exit_venue)` with different simulated `capacity.optimal_size_usd` (e.g., `$5,000` vs `$0.0` infeasible). `DuckDBRepository.query_route_stability_batch()` keys its output dict solely by `(cid, buy_v, sell_v)`, allowing a later path with `optimal_size_usd == 0.0` to overwrite an earlier high-capital path and silently erase `low_sell_turnover_warning=True` (`LOW_SELL_TURNOVER`), risking false `TIER_A_TRIAL_EXEC` promotion.
+- **Contract**:
+  - Add `DuckDBRepository.query_route_stability_batch_list(self, routes: Sequence[tuple[str, str, str, float]], now_ts: datetime, *, coarse_threshold_pct: float = 0.15, max_cycle_gap_s: float = 300.0) -> list[StabilityMetrics]` returning one `StabilityMetrics` per input tuple in exact input order using **one** DuckDB connection.
+  - Keep `query_route_stability_batch(...) -> dict[tuple[str, str, str], StabilityMetrics]` as a thin backward-compatible wrapper delegating to `query_route_stability_batch_list(...)`.
+  - Update `MonitorPipeline.run_cycle()` to prefer `query_route_stability_batch_list()` and pair each `pre_sim_items[i]` with `stability_list[i]` by position (falling back cleanly to `query_route_stability_batch()` / `query_route_stability()` for lightweight mocks).
+
+### 7.2 P1-2 & P2-2b — Sticky Cycle Transport Flag, Proxy `502`/`504` Detection & Deadline-Aware Pause Exit (`collectors/base.py`, `ops/connectivity.py`, `pipeline.py`)
+- **Finding**:
+  1. `AbstractBaseCollector.last_error_was_transport` is overwritten by every concurrent call (e.g., 7 concurrent `DexScreenerCollector` chain chunks), so a trailing non-transport response or `404` can clear an earlier `httpx.ConnectError` within the same Stage 1 cycle.
+  2. When a local HTTP proxy (`proxies.default`) stays up while upstream internet drops, the proxy commonly returns HTTP `502` / `504` (`CollectorHttpError`), which previously set `last_error_was_transport = False` and bypassed `ConnectivityGuard`.
+  3. `MonitorPipeline.run_loop()` unconditionally logged `network_connectivity_restored` and started a fresh cycle even when `ConnectivityGuard.wait_until_online(stop_deadline_mono=deadline)` exited because `deadline` expired.
+- **Contract**:
+  - Add `_is_connectivity_transport_error(exc: BaseException, *, has_proxy: bool = False) -> bool` in `collectors/base.py`: returns `True` for `(asyncio.TimeoutError, httpx.TransportError, ccxt.NetworkError, OSError)` OR when `has_proxy is True` and `exc` is `CollectorHttpError` / `httpx.HTTPStatusError` with `status_code in {502, 504}`.
+  - Add sticky cycle flag `AbstractBaseCollector.had_transport_error_since_reset: bool = False` plus `reset_transport_error_flag() -> None` (also cleared inside `reset_breakers()`). `_call_with_partition_guards` sets both `last_error_was_transport = True` and `had_transport_error_since_reset = True` when `_is_connectivity_transport_error(...)` triggers, while a subsequent non-transport/4xx/success call only updates `last_error_was_transport` and never clears `had_transport_error_since_reset`.
+  - In `MonitorPipeline._collect_stage1_quotes()`, call `reset_transport_error_flag()` at cycle start, include `ccxt.NetworkError` in the `gather` exception branch, and mark a source as transport-failed when `had_transport_error_since_reset or last_error_was_transport` is `True`.
+  - Add `ConnectivityGuard.last_wait_recovered: bool = False` (preserving `wait_until_online(...) -> float` return type): set `True` iff a probe URL returned online, and `False` on `stop_deadline_mono` expiry or empty probe list. In `run_loop()`, if `not getattr(self.connectivity_guard, "last_wait_recovered", True)`, log `network_offline_pause_deadline_reached` and `break` instead of logging `network_connectivity_restored`.
+
+### 7.3 P1-3 — `USDD` Stablecoin Alignment in Stage 2 Simulator (`engine/multihop_sim.py`, `pipeline.py`)
+- **Finding**: `path_graph.py` added `"USDD"` to `_USD_ANCHOR_SYMBOLS`, but `engine/multihop_sim.py` (`_USD_STABLE_SYMBOLS`) and `pipeline.py` (`_USD_STABLES`) omitted `"USDD"`.
+- **Contract**: Include `"USDD"` in `multihop_sim.py:_USD_STABLE_SYMBOLS` and `pipeline.py:_USD_STABLES` so `*/USDD` CEX legs and Tron `USDD` DEX legs use USD orderbooks, fee accounting, and stablecoin tax exemptions identically to `USDT`/`USDC`/`DAI`.
+
+### 7.4 P2-1 — Optional TronGrid API Key Support (`config.py`, `config/settings.example.yaml`, `collectors/dex_quote.py`, `pipeline.py`)
+- **Contract**:
+  - Add `AggregatorsConfig.trongrid_api_key: str | None = None` (hydrated via `ARB_MONITOR__AGGREGATORS__TRONGRID_API_KEY`; add `trongrid_api_key: null` to `config/settings.example.yaml`).
+  - Add optional `trongrid_api_key: str | None = None` to `DexQuoteCollector.__init__`, wire it in `MonitorPipeline.from_settings()`, and pass `headers={"TRON-PRO-API-KEY": self.trongrid_api_key}` in `_query_sunswap_v2_path()` when set (omitting the header when `None`, and never logging the key).
+
+### 7.5 P2-2a — Failed-Chain Staggered Discovery Cooldown (`config.py`, `config/settings.example.yaml`, `pipeline.py`)
+- **Finding**: Commit `1f5ced0` preserves a failing chain's active whitelist and leaves `_dex_whitelist_refreshed_at_by_chain[cid]` unadvanced. However, if a chain fails repeatedly on DexScreener, it immediately qualifies as `due` on every 60s cycle thereafter, forcing `is_discovery = True` every cycle and starving regular-cycle telemetry samples.
+- **Contract**:
+  - Add `SchedulerConfig.failed_discovery_retry_minutes: float = 10.0` (and add to `config/settings.example.yaml`).
+  - Track `self._dex_discovery_retry_after_by_chain: dict[str, datetime] = {}` on `MonitorPipeline` (cleared when mapping signature changes).
+  - In `_update_dex_active_whitelist()`, for any `cid in (discovery_chains & self._last_failed_dex_chains)`, set `_dex_discovery_retry_after_by_chain[cid] = now_ts + timedelta(minutes=max(0.0, retry_minutes))` while leaving `_dex_whitelist_refreshed_at_by_chain[cid]` unchanged; for any `cid in effective_discovery`, clear `_dex_discovery_retry_after_by_chain.pop(cid, None)`.
+  - In `_select_stage1_dex_mappings()`, skip a chain from `due_candidates` while `now_ts < self._dex_discovery_retry_after_by_chain[cid]`, so regular active-whitelist polling continues uninterrupted during the cooldown window.
+
+### 7.6 P2-3 — `README.md` Sync
+- Remove the stale HyperEVM sentence stating `"eip155:999"` is optional and needs manual enabling in `enabled_chains` (it is enabled by default in `config/settings.example.yaml`), and document optional `ARB_MONITOR__AGGREGATORS__TRONGRID_API_KEY`.
+
+### 7.7 Post-Closure Live Verification Gate
+1. **5-Cycle Live Probe (`data/m1_7chain_probe`)**: Sync local `config/settings.yaml`, run `--strict --required-venues binance` preflight, and execute 5 live cycles verifying:
+   - LI.FI `/v1/tokens` accepts the 7-chain batch (including `728126428` Tron & `999` HyperEVM) and Binance native gas coins (`ETH`, `BNB`, `SOL`, `TRX`) map cleanly;
+   - Graph CPU `< 0.5s` and regular cycles land in `~15–35s`;
+   - KyberSwap EVM & TronGrid SunSwap V2 hit rates (confirming whether a free `TRON-PRO-API-KEY` is needed);
+   - Controlled 30s network/proxy disconnect triggers `network_offline_pause_entered` -> `network_connectivity_restored` with `0` recorded error cycles.
+2. **Clean 24h+ M1 Shadow Run**: Launch into a fresh data directory and grade via `arb_monitor.diagnostics.report --hours 36 --max-regular-p95-s 120 --required-cex-venues binance`.

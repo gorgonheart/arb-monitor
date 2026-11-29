@@ -1,11 +1,11 @@
 # Phase 3 On-Chain Scaling, Tron Integration & Network-Resilient Runtime Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
-> **Execution Split:** `agy-b` CLI (`--model gemini-4-hydrogen-high`) executes Tasks 1–6 via strict TDD in `conda alpha311`; an independent review session performs code review and final verification.
+> **Execution Split:** `agy-b` CLI (`--model gemini-4-hydrogen-high`) executed Tasks 1–6 via strict TDD in `conda alpha311` (completed through `471ad44`); independent review verified Tasks 1–6 and queued **Task 7** (Pre-24h Review Closure Fixes) for `agy-b` execution before live 5-cycle probe & 24h shadow run.
 
 **Goal:** Pivot traditional CEX polling to `binance`-only while retaining all 3 `HYBRID_DEX` orderbook venues and expanding active chains to 7 (`ETH`, `SOL`, `BSC`, `TRON`, `Arbitrum`, `Base`, `HyperEVM`), eliminating super-linear graph/collector/DuckDB bottlenecks (`< 0.5s` graph CPU, `120s` regular-cycle p95 gate with `15+` node headroom) and adding automatic network-disconnect pause/recovery.
 
-**Architecture:** Preserves the single-process `asyncio` pipeline, read-only boundary, and all Hive Parquet/REST schemas. Adds `O(1)` mapping indexes and USD-normalized branch-and-bound DFS pruning in `path_graph.py`, `(provider, chain_id)` partitioned rate-limiters/breakers with 4xx false-trip immunity in `collectors/`, keyless KyberSwap EVM + TronGrid SunSwap V2 + `TIER_B`-capped AMM fallback quoting, single-pass `query_route_stability_batch()` in DuckDB, and `ConnectivityGuard` auto-pause on global transport outages.
+**Architecture:** Preserves the single-process `asyncio` pipeline, read-only boundary, and all Hive Parquet/REST schemas. Adds `O(1)` mapping indexes and USD-normalized branch-and-bound DFS pruning in `path_graph.py`, `(provider, chain_id)` partitioned rate-limiters/breakers with 4xx false-trip immunity in `collectors/`, keyless KyberSwap EVM + TronGrid SunSwap V2 + `TIER_B`-capped AMM fallback quoting, single-pass `query_route_stability_batch_list()` in DuckDB, and `ConnectivityGuard` auto-pause on global transport/proxy outages.
 
 **Tech Stack:** Python `3.11.11` (`C:/Users/Administrator/miniconda3/envs/alpha311/python.exe`), `pydantic 2.11`, `pydantic-settings`, `polars 1.36`, `pyarrow 17.0`, `duckdb`, `ccxt`, `httpx`, `fastapi`, `rich`, `structlog`, `pytest`, `pytest-asyncio`, `respx` (pre-installed in `alpha311` — zero `pip install`).
 
@@ -34,6 +34,7 @@
 3. **KyberSwap Outage Across Concurrent Ladder Tiers Must Not Block LI.FI Fallback** — When 3 concurrent anchor requests hit HTTP `429`/`503` on KyberSwap, only `dex_quote:kyberswap:{chain_id}` may trip while the immediate fallback to `lifi:{chain_id}` in the same call MUST still succeed; and HTTP `400`/`404` (`"no route"`) MUST NOT trip either breaker (pinned in Tasks 2 & 3).
 4. **AMM Reserve Fallback Must Never Leak Into `TIER_A_TRIAL_EXEC`** — High-score, verified-wallet, persistent paths using `is_amm_fallback=True` ladders MUST receive `AMM_RESERVE_ESTIMATE` in `risk_profile.execution_risk_flags` and cap at `TIER_B_AI_AUDIT_FIRST` (never `TIER_A_TRIAL_EXEC`), and tiers draining `>= 50%` of one-sided pool reserve MUST be rejected (pinned in Task 3).
 5. **Single-Collector Outage vs. Global Network Disconnect** — When `dexscreener` returns `0` quotes due to transport failure while `binance` returns valid quotes (`total_quotes > 0`), `ConnectivityGuard` MUST NOT pause the pipeline (normal `DEX_COVERAGE_OUTAGE` alerting applies); only `total_quotes == 0` with `>= 2` transport-failing sources enters silent offline pause without incrementing `error_cycles` (pinned in Task 6).
+6. **Same-Route Multi-Path Stability Key Isolation & Proxy Disconnect Resilience (Added in Independent Review)** — Two candidate paths sharing `(canonical_id, buy_venue, sell_venue)` with different `optimal_size_usd` (e.g. `$5,000` vs `$0.0`) MUST NOT overwrite each other's `low_sell_turnover_warning`; concurrent collector calls MUST NOT wipe out a cycle's transport-failure signal; proxy `502`/`504` disconnects MUST trigger `ConnectivityGuard`; and `wait_until_online()` deadline expiry MUST exit cleanly without falsely logging `network_connectivity_restored` (pinned in Task 7).
 
 ---
 
@@ -49,7 +50,7 @@
 - **Modify**: `src/arb_monitor/ops/__init__.py`, `src/arb_monitor/ops/health.py`
 - **Modify**: `src/arb_monitor/pipeline.py`, `src/arb_monitor/diagnostics/report.py`
 - **Modify**: `README.md`, `docs/superpowers/specs/2026-11-27-arb-monitor-phase3-roadmap-and-m1-design.md`
-- **Modify Existing Tests**: `tests/unit/test_hybrid_dex_config_and_networks.py`, `tests/unit/test_m1_diagnostics_cli.py`
+- **Modify Existing Tests**: `tests/unit/test_hybrid_dex_config_and_networks.py`, `tests/unit/test_m1_diagnostics_cli.py`, `tests/unit/test_duckdb_batch_stability.py`, `tests/unit/test_connectivity_guard_and_pause.py`, `tests/unit/test_collector_partitions_and_whitelist_stability.py`, `tests/unit/test_multisource_dex_quotes_and_amm_fallback.py`
 - **Create New Tests**:
   - `tests/unit/test_tron_and_native_gas_mapping.py`
   - `tests/unit/test_collector_partitions_and_whitelist_stability.py`
@@ -60,7 +61,7 @@
 
 ---
 
-### Task 1: 7-Chain & Binance-Only Topology, Tron Normalization & Native Gas Hub Mapping
+### Task 1: 7-Chain & Binance-Only Topology, Tron Normalization & Native Gas Hub Mapping *(Completed in `2da3981`)*
 
 **Files:**
 - Modify: `src/arb_monitor/models/asset.py`, `config/chain_registry.yaml`, `src/arb_monitor/config.py`, `config/settings.example.yaml`
@@ -69,456 +70,236 @@
 - Modify Test: `tests/unit/test_hybrid_dex_config_and_networks.py`
 - Create Test: `tests/unit/test_tron_and_native_gas_mapping.py`
 
-**Interfaces:**
-- Consumes: Existing `ChainInfo`, `AppSettings`, `ChainRegistry`, `AssetMappingBuilder`, `GoPlusSecurityCollector`, `LifiBridgeCollector`, and `FixturePipelineFactory`.
-- Produces in `models/asset.py`: `ChainInfo.native_gas_symbol: str | None = None`
-- Produces in `config.py`:
-  - `AggregatorsConfig.enable_kyberswap: bool = True`
-  - `ThresholdsConfig.amm_fallback_chains: list[str] = Field(default_factory=lambda: ["tron:mainnet"])`
-  - `ThresholdsConfig.amm_fallback_haircut_bps: int = 50`
-  - `ThresholdsConfig.core_hub_symbols` includes `"TRX"` and `"WTRX"`
-  - `SchedulerConfig.max_discovery_chains_per_cycle: int = 3`
-  - `SchedulerConfig.graph_thread_offload_min_quotes: int = 500`
-  - `OpsHealthConfig.network_probe_urls: list[str]`, `offline_backoff_initial_s: float = 5.0`, `offline_backoff_max_s: float = 30.0`, `offline_min_failing_sources: int = 2`
-- Produces in `mapping/chain_normalizer.py`:
-  - `tron_base58_to_evm_hex(address: str) -> str | None`
-  - `tron_hex41_to_base58(address: str) -> str | None`
-  - `normalize_contract_address(chain_id: str, address: str) -> str`
-
-- [ ] **Step 1: Write failing tests in `tests/unit/test_hybrid_dex_config_and_networks.py` and `tests/unit/test_tron_and_native_gas_mapping.py`**
-
-```python
-# In tests/unit/test_hybrid_dex_config_and_networks.py: update test_settings_example_loads_cex_and_hybrid_dex_venues
-assert [c.id for c in traditional_cex] == ["binance"]
-disabled_cex = [c.id for c in settings.cexs if not c.enabled and c.venue_class == "CEX"]
-assert disabled_cex == ["okx", "gate", "mexc"]
-assert settings.enabled_chains == [
-    "eip155:1", "solana:mainnet", "eip155:56", "tron:mainnet",
-    "eip155:42161", "eip155:8453", "eip155:999",
-]
-
-# In tests/unit/test_tron_and_native_gas_mapping.py:
-def test_tron_registry_base58_hex41_roundtrip_and_invalid_checksum():
-    reg = ChainRegistry.from_yaml(Path("config/chain_registry.yaml"))
-    assert reg.normalize_chain("TRC20") == "tron:mainnet"
-    assert reg.normalize_chain("TRX") == "tron:mainnet"
-    assert reg.get_chain("tron:mainnet").lifi_chain_id == 728126428
-    assert reg.get_chain("tron:mainnet").native_gas_symbol == "TRX"
-    usdt_b58 = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
-    usdt_hex20 = "a614f803b6fd780986a42c78ec9c7f77e6ded13c"
-    assert tron_base58_to_evm_hex(usdt_b58) == usdt_hex20
-    assert tron_base58_to_evm_hex("TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6X") is None
-    assert tron_hex41_to_base58(f"41{usdt_hex20}") == usdt_b58
-    assert normalize_contract_address("tron:mainnet", f"0x41{usdt_hex20.upper()}") == usdt_b58
-    assert normalize_contract_address("tron:mainnet", f" {usdt_b58} ") == usdt_b58
-
-def test_native_gas_symbol_resolves_to_wrapped_hub_while_contractless_erc20_rejects():
-    reg = ChainRegistry.from_yaml(Path("config/chain_registry.yaml"))
-    builder = AssetMappingBuilder(reg, enabled_chains=["tron:mainnet", "eip155:1", "solana:mainnet"])
-    mappings = builder.build_mappings(
-        cex_networks=[
-            RawCEXCurrencyNetwork(venue_name="binance", currency_code="TRX", raw_network="TRC20", chain_id="tron:mainnet", contract_address=None, withdraw_fee=1.0, min_withdraw=15.0),
-            RawCEXCurrencyNetwork(venue_name="binance", currency_code="ETH", raw_network="ERC20", chain_id="eip155:1", contract_address="0x0000000000000000000000000000000000000000", withdraw_fee=0.001, min_withdraw=0.01),
-            RawCEXCurrencyNetwork(venue_name="backpack", currency_code="SOL", raw_network="SOL", chain_id="solana:mainnet", contract_address="So1", withdraw_fee=0.005, min_withdraw=0.05),
-            RawCEXCurrencyNetwork(venue_name="binance", currency_code="PEPE", raw_network="TRC20", chain_id="tron:mainnet", contract_address=None),
-        ],
-        cg_coins=[], lifi_tokens=[],
-    )
-    cex_rows = {(m.venue_name, m.venue_symbol, m.chain_id): m for m in mappings if m.venue_type == "CEX"}
-    assert cex_rows[("binance", "TRX", "tron:mainnet")].contract_address == "TNUC9Qb1rRpS5CbWLmNMxXBjyFoydXjWFR"
-    assert cex_rows[("binance", "TRX", "tron:mainnet")].decimals == 6
-    assert cex_rows[("binance", "ETH", "eip155:1")].contract_address == "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
-    assert cex_rows[("backpack", "SOL", "solana:mainnet")].contract_address == "So11111111111111111111111111111111111111112"
-    assert ("binance", "PEPE", "tron:mainnet") not in cex_rows
-
-@pytest.mark.asyncio
-async def test_goplus_and_lifi_bridge_preserve_tron_base58_addresses():
-    # Assert GoPlus calls /api/v1/token_security/tron?contract_addresses=TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t (exact case)
-    # Assert LifiBridgeCollector uses fromAddress/toAddress == "T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb" when chain is tron:mainnet (728126428)
-```
-
-- [ ] **Step 2: Run pytest to verify RED failure**
-
-Run:
-```powershell
-$env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest tests/unit/test_hybrid_dex_config_and_networks.py tests/unit/test_tron_and_native_gas_mapping.py -q -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest
-```
-Expected: FAIL (`ImportError: cannot import name 'tron_base58_to_evm_hex'` and config venue/chain list mismatch).
-
-- [ ] **Step 3: Implement Tron registry, config fields, Base58Check/hex41 normalizers, Stage 0 native-gas hub binding, GoPlus/LI.FI Tron address handling, and `FixturePipelineFactory` bundle venue preservation**
-
-- In `mapping/builder.py`, treat `None`, `""`, `"0x0"`, `"0x0000000000000000000000000000000000000000"`, `"0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"`, `"so1"`, `"bnb"`, `"trx"` (case-insensitive) as native sentinels; resolve strictly when `chain_info.native_gas_symbol` matches `net.currency_code.strip().upper()`.
-- In `pipeline.py:FixturePipelineFactory.build`, construct `cex_collectors` for `cex_cfg` where `cex_cfg.enabled or cex_cfg.id in bundle.get("stage0", {}).get("cex_currencies", {})` (with `cex_cfg.model_copy(update={"enabled": True})`, and pass an adjusted `settings` copy with those bundle CEXs enabled into `MonitorPipeline`) so `--dry-run` integration tests continue replaying `okx`/`gate`/`mexc` fixtures seamlessly.
-
-- [ ] **Step 4: Run pytest on mapping, config, and integration replay tests to verify GREEN**
-
-Run:
-```powershell
-$env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest tests/unit/test_hybrid_dex_config_and_networks.py tests/unit/test_tron_and_native_gas_mapping.py tests/unit/test_mapping_builder.py tests/unit/test_models_and_chain_normalizer.py tests/integration/test_end_to_end_pipeline.py tests/integration/test_phase2_multihop_pipeline.py -q -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest
-```
-Expected: PASS.
-
-- [ ] **Step 5: Commit**
-
-```bash
-git add src/arb_monitor/models/asset.py config/chain_registry.yaml src/arb_monitor/config.py config/settings.example.yaml src/arb_monitor/mapping/chain_normalizer.py src/arb_monitor/mapping/builder.py src/arb_monitor/collectors/security_goplus.py src/arb_monitor/collectors/bridge_lifi.py src/arb_monitor/pipeline.py tests/unit/test_hybrid_dex_config_and_networks.py tests/unit/test_tron_and_native_gas_mapping.py
-git commit -m "feat(chains): add Tron support, native gas hub mapping, and Binance-only live CEX topology"
-```
+- [x] **Step 1: Write failing tests in `tests/unit/test_hybrid_dex_config_and_networks.py` and `tests/unit/test_tron_and_native_gas_mapping.py`**
+- [x] **Step 2: Run pytest to verify RED failure**
+- [x] **Step 3: Implement Tron registry, config fields, Base58Check/hex41 normalizers, Stage 0 native-gas hub binding, GoPlus/LI.FI Tron address handling, and `FixturePipelineFactory` bundle venue preservation**
+- [x] **Step 4: Run pytest on mapping, config, and integration replay tests to verify GREEN**
+- [x] **Step 5: Commit (`2da3981`)**
 
 ---
 
-### Task 2: Collector 4xx Breaker Immunity, Per-Partition Guards, Whitelist Anti-Thrash & Staggered Discovery
+### Task 2: Collector 4xx Breaker Immunity, Per-Partition Guards, Whitelist Anti-Thrash & Staggered Discovery *(Completed in `af52206`, `1f5ced0`)*
 
 **Files:**
 - Modify: `src/arb_monitor/collectors/base.py`, `src/arb_monitor/collectors/dex_screener.py`, `src/arb_monitor/ops/health.py`, `src/arb_monitor/pipeline.py`
 - Create Test: `tests/unit/test_collector_partitions_and_whitelist_stability.py`
 
-**Interfaces:**
-- Consumes from Task 1: `SchedulerConfig.max_discovery_chains_per_cycle: int`
-- Produces in `collectors/base.py`:
-  - `CircuitBreaker.reset(self) -> None`
-  - `_should_record_breaker_failure(exc: BaseException) -> bool` (`False` for HTTP `400 <= status_code < 500` when `status_code != 429`; `True` otherwise)
-  - `AbstractBaseCollector.last_error_was_transport: bool`
-  - `AbstractBaseCollector._call_with_partition_guards(self, partition_key: str | None, op_name: str, coro_factory: Callable[[], Awaitable[T]]) -> T | None`
-  - `AbstractBaseCollector._get_json(..., partition_key: str | None = None)` and `AbstractBaseCollector._post_json(self, op_name: str, url: str, *, json_body: dict[str, Any], headers: dict[str, str] | None = None, partition_key: str | None = None) -> Any | None`
-  - `AbstractBaseCollector.get_open_partitions(self) -> list[str]`
-  - `AbstractBaseCollector.reset_breakers(self) -> None` (resets `self.circuit_breaker` and all `_partition_breakers`)
-
-- [ ] **Step 1: Write failing tests in `tests/unit/test_collector_partitions_and_whitelist_stability.py`**
-
-```python
-@pytest.mark.asyncio
-async def test_http_400_and_404_do_not_trip_circuit_breaker_while_429_and_503_do():
-    # 10 consecutive 404s and 400s return None with circuit_breaker.is_open is False
-    # 3 consecutive 503s open circuit_breaker; reset_breakers() closes it immediately
-
-@pytest.mark.asyncio
-async def test_dexscreener_per_chain_breaker_isolates_failing_chain():
-    # Chain eip155:56 returns 503 x3 -> get_open_partitions() == ["dexscreener:eip155:56"]
-    # Subsequent call on solana:mainnet still succeeds and returns CoarseQuotes
-    # HealthMonitor marks COLLECTOR_CIRCUIT_OPEN:dexscreener:eip155:56 as CRITICAL
-
-@pytest.mark.asyncio
-async def test_incremental_sync_remembers_unmapped_cex_bases_without_wiping_whitelist():
-    # Seed active _dex_active_whitelist; CEX load_markets returns unmapped UNMAPPED1/USDT across three 5m passes
-    # First pass records UNMAPPED1; passes 2 and 3 MUST keep _dex_active_whitelist intact (not None)
-    # Introducing genuinely unseen BRANDNEW2/USDT on pass 4 DOES reset _dex_active_whitelist to None once
-
-@pytest.mark.asyncio
-async def test_staggered_discovery_rotates_at_most_max_discovery_chains_after_cold_start():
-    # Enable 5 chains with max_discovery_chains_per_cycle=2, dex_whitelist_refresh_minutes=30
-    # Cold start (t0) discovers all 5 chains; at t0+31m only 2 oldest chains run full reachable discovery while 3 chains poll active whitelist; by t0+33m all 5 chains have refreshed
-```
-
-- [ ] **Step 2: Run pytest to verify RED failure**
-
-Run:
-```powershell
-$env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest tests/unit/test_collector_partitions_and_whitelist_stability.py -q -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest
-```
-Expected: FAIL (`AttributeError: 'DexScreenerCollector' object has no attribute 'get_open_partitions'`).
-
-- [ ] **Step 3: Implement 4xx breaker filter, partitioned limiters/breakers, `_post_json`, `HealthMonitor` `dexscreener:*` criticality, `_known_cex_spot_bases` memory, and per-chain staggered discovery in `pipeline.py`**
-
-- In `base.py`, set `self.last_error_was_transport = isinstance(exc, (asyncio.TimeoutError, httpx.TransportError, ccxt.NetworkError))` on failure and `False` on success (or HTTP response received).
-- In `ops/health.py:119`, treat `name.lower() == "dexscreener" or name.lower().startswith("dexscreener:") or name.lower() in required_lower` as `CRITICAL`.
-- In `pipeline.py`, collect `col.get_open_partitions()` (falling back to `[name]` if `cb.is_open` on mocks without `get_open_partitions`) when building `open_breakers`.
-
-- [ ] **Step 4: Run pytest to verify GREEN**
-
-Run:
-```powershell
-$env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest tests/unit/test_collector_partitions_and_whitelist_stability.py tests/unit/test_collectors_and_storage.py tests/unit/test_whitelist_and_runtime_fixes.py tests/unit/test_ops_health_alerts.py -q -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest
-```
-Expected: PASS.
-
-- [ ] **Step 5: Commit**
-
-```bash
-git add src/arb_monitor/collectors/base.py src/arb_monitor/collectors/dex_screener.py src/arb_monitor/ops/health.py src/arb_monitor/pipeline.py tests/unit/test_collector_partitions_and_whitelist_stability.py
-git commit -m "fix(collectors): isolate per-chain breakers, ignore 4xx domain misses, and stop 5m whitelist thrash"
-```
+- [x] **Step 1: Write failing tests in `tests/unit/test_collector_partitions_and_whitelist_stability.py`**
+- [x] **Step 2: Run pytest to verify RED failure**
+- [x] **Step 3: Implement 4xx breaker filter, partitioned limiters/breakers, `_post_json`, `HealthMonitor` `dexscreener:*` criticality, `_known_cex_spot_bases` memory, and per-chain staggered discovery in `pipeline.py`**
+- [x] **Step 4: Run pytest to verify GREEN**
+- [x] **Step 5: Commit (`af52206`, plus failing-chain whitelist preservation in `1f5ced0`)**
 
 ---
 
-### Task 3: Multi-Source Stage 2 Quoting (KyberSwap EVM, TronGrid SunSwap V2, `TIER_B`-Capped AMM Fallback & Concurrent CEX Depth)
+### Task 3: Multi-Source Stage 2 Quoting (KyberSwap EVM, TronGrid SunSwap V2, `TIER_B`-Capped AMM Fallback & Concurrent CEX Depth) *(Completed in `3bb7688`)*
 
 **Files:**
 - Modify: `src/arb_monitor/models/market.py`, `src/arb_monitor/collectors/dex_quote.py`, `src/arb_monitor/collectors/cex_ccxt.py`
 - Modify: `src/arb_monitor/engine/edge_cache.py`, `src/arb_monitor/engine/multihop_sim.py`, `src/arb_monitor/engine/scoring.py`, `src/arb_monitor/engine/__init__.py`, `src/arb_monitor/pipeline.py`
 - Create Test: `tests/unit/test_multisource_dex_quotes_and_amm_fallback.py`
 
-**Interfaces:**
-- Consumes from Task 1: `tron_base58_to_evm_hex(address: str) -> str | None`, `AggregatorsConfig.enable_kyberswap: bool`, `ThresholdsConfig.amm_fallback_chains: list[str]`, `ThresholdsConfig.amm_fallback_haircut_bps: int`
-- Consumes from Task 2: `AbstractBaseCollector._get_json(..., partition_key: str | None = None)`, `AbstractBaseCollector._post_json(op_name: str, url: str, *, json_body: dict[str, Any], headers: dict[str, str] | None = None, partition_key: str | None = None) -> Any | None`, `AbstractBaseCollector.get_open_partitions() -> list[str]`
-- Produces in `models/market.py`: `DexQuoteLadder.is_amm_fallback: bool = False`
-- Produces in `collectors/dex_quote.py`:
-  - `KYBERSWAP_SLUGS = {"eip155:1": "ethereum", "eip155:56": "bsc", "eip155:42161": "arbitrum", "eip155:8453": "base"}`
-  - `SUNSWAP_V2_ROUTER = "TKzxdSv2FZKQrEqkKVgp5DcwEXBEKMg2Ax"`, `TRON_WTRX = "TNUC9Qb1rRpS5CbWLmNMxXBjyFoydXjWFR"`
-  - `DexQuoteCollector.__init__(..., kyberswap_base_url: str = "https://aggregator-api.kyberswap.com", trongrid_base_url: str = "https://api.trongrid.io", enable_kyberswap: bool = False)`
-- Produces in `engine/edge_cache.py` (re-exported in `engine/__init__.py`):
-  - `build_amm_reserve_fallback_ladder(*, chain_id: str, token_address: str, side: Literal["BUY", "SELL"], anchor_inputs: Sequence[float], spot_rate_out_per_in: float, in_token_usd: float, pool_liquidity_usd: float, estimated_gas_usd: float, haircut_bps: int = 50) -> DexQuoteLadder | None`
-- Produces in `engine/scoring.py`:
-  - `score_and_classify_candidate(..., used_amm_fallback: bool = False)`
-
-- [ ] **Step 1: Write failing tests in `tests/unit/test_multisource_dex_quotes_and_amm_fallback.py`**
-
-```python
-@pytest.mark.asyncio
-async def test_kyberswap_primary_and_isolated_breaker_fallback_to_lifi():
-    # With enable_kyberswap=True on eip155:1, 3 concurrent tiers hit 503 on KyberSwap:
-    # get_open_partitions() == ["dex_quote:kyberswap:eip155:1"], AND all 3 tiers still succeed via li.quest fallback!
-
-@pytest.mark.asyncio
-async def test_trongrid_sunswap_v2_direct_and_wtrx_two_hop_quote():
-    # Mock https://api.trongrid.io/wallet/triggerconstantcontract:
-    # Direct [USDT, TOK] reverts/empty, 2-hop [USDT, WTRX, TOK] returns ABI dynamic uint256[] with final out=250_000_000
-    # Assert ladder tiers decode exact token amount and gas_cost_usd == pytest.approx(0.50)
-
-def test_amm_reserve_fallback_drains_guard_and_blocks_tier_a_promotion():
-    # Pool liquidity $20,000 ($10,000 per side): $100 and $500 tiers succeed with slippage + 50bps haircut;
-    # $5,000 tier (50% of $10k reserve) is excluded by >=50% drain guard;
-    # Candidate with score > 85, verified wallet, duration=5m, profit > $100 using is_amm_fallback=True
-    # MUST get "AMM_RESERVE_ESTIMATE" in risk_profile.execution_risk_flags and classify as "TIER_B_AI_AUDIT_FIRST" (NOT TIER_A)
-
-@pytest.mark.asyncio
-async def test_cex_orderbook_and_vol15m_run_concurrently():
-    # Both fetch_order_book and fetch_trades sleep 0.15s; total elapsed wall-clock < 0.25s
-```
-
-- [ ] **Step 2: Run pytest to verify RED failure**
-
-Run:
-```powershell
-$env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest tests/unit/test_multisource_dex_quotes_and_amm_fallback.py -q -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest
-```
-Expected: FAIL (`TypeError: DexQuoteCollector.__init__() got an unexpected keyword argument 'enable_kyberswap'`).
-
-- [ ] **Step 3: Implement multi-source `DexQuoteCollector`, SunSwap V2 ABI codec, `build_amm_reserve_fallback_ladder`, `AMM_RESERVE_ESTIMATE` tier cap, and concurrent `CEXCollector.fetch_raw_orderbook_and_vol15m`**
-
-- ABI encoding for `getAmountsOut(uint256,address[])`:
-  - `parameter = f"{from_amount_raw:064x}{64:064x}{len(path_hex):064x}" + "".join(h.rjust(64, "0") for h in path_hex)` where each `h` is the 40-char output of `tron_base58_to_evm_hex(addr)`.
-  - Decode `constant_result[0]`: require `result.result is True` and `len(hex_res) >= 128`; `arr_len = int(hex_res[64:128], 16)`; require `arr_len >= 2` and `len(hex_res) >= (2 + arr_len) * 64`; `out_raw = int(hex_res[(1 + arr_len) * 64 : (2 + arr_len) * 64], 16)`.
-- Constant-product fallback formula in `build_amm_reserve_fallback_ladder`:
-  - `reserve_in_usd = 0.5 * pool_liquidity_usd`; for `amt_in > 0`, `dx_usd = amt_in * in_token_usd`; skip tier if `dx_usd >= 0.5 * reserve_in_usd`; `impact = reserve_in_usd / (reserve_in_usd + dx_usd)`; `out = amt_in * spot_rate_out_per_in * impact * (1.0 - haircut_bps / 10_000.0)`.
-- Wire `enable_kyberswap=settings.aggregators.enable_kyberswap` in `MonitorPipeline.from_settings()`, synthesize fallback ladders in `MonitorPipeline._prefetch_edge_cache()` when `res is None and leg.chain_id in set(thresholds.amm_fallback_chains) and (leg.pool_liquidity_usd or 0.0) >= thresholds.min_dex_liquidity_usd`, and pass `used_amm_fallback` into `score_and_classify_candidate()`.
-
-- [ ] **Step 4: Run pytest to verify GREEN**
-
-Run:
-```powershell
-$env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest tests/unit/test_multisource_dex_quotes_and_amm_fallback.py tests/unit/test_collectors_and_storage.py tests/unit/test_cycle_stability_and_scoring.py tests/unit/test_multihop_graph_and_sim.py -q -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest
-```
-Expected: PASS.
-
-- [ ] **Step 5: Commit**
-
-```bash
-git add src/arb_monitor/models/market.py src/arb_monitor/collectors/dex_quote.py src/arb_monitor/collectors/cex_ccxt.py src/arb_monitor/engine/edge_cache.py src/arb_monitor/engine/multihop_sim.py src/arb_monitor/engine/scoring.py src/arb_monitor/engine/__init__.py src/arb_monitor/pipeline.py tests/unit/test_multisource_dex_quotes_and_amm_fallback.py
-git commit -m "feat(stage2): add KyberSwap EVM, TronGrid SunSwap V2, TIER_B-capped AMM fallback, and concurrent CEX depth"
-```
+- [x] **Step 1: Write failing tests in `tests/unit/test_multisource_dex_quotes_and_amm_fallback.py`**
+- [x] **Step 2: Run pytest to verify RED failure**
+- [x] **Step 3: Implement multi-source `DexQuoteCollector`, SunSwap V2 ABI codec, `build_amm_reserve_fallback_ladder`, `AMM_RESERVE_ESTIMATE` tier cap, and concurrent `CEXCollector.fetch_raw_orderbook_and_vol15m`**
+- [x] **Step 4: Run pytest to verify GREEN**
+- [x] **Step 5: Commit (`3bb7688`)**
 
 ---
 
-### Task 4: `O(1)` Indexed & Branch-and-Bound Multi-Hop Path Graph + Thread Offload
+### Task 4: `O(1)` Indexed & Branch-and-Bound Multi-Hop Path Graph + Thread Offload *(Completed in `f1b4738`, `205b055`)*
 
 **Files:**
 - Modify: `src/arb_monitor/engine/path_graph.py`, `src/arb_monitor/pipeline.py`
 - Create Test: `tests/unit/test_path_graph_scaling_and_equivalence.py`
 
-**Interfaces:**
-- Consumes from Task 1: `SchedulerConfig.graph_thread_offload_min_quotes: int`
-- Preserves exact signature of `discover_multihop_paths(...) -> list[CandidatePath]` in `engine/path_graph.py`.
-- Adds internal `discover_multihop_paths(..., _enable_branch_and_bound: bool = True)` keyword (default `True`) so unit tests can assert 100% path-set equivalence between `_enable_branch_and_bound=True` and `_enable_branch_and_bound=False` on identical graphs.
-
-- [ ] **Step 1: Write failing benchmark & equivalence tests in `tests/unit/test_path_graph_scaling_and_equivalence.py`**
-
-```python
-def test_branch_and_bound_matches_unpruned_across_triangular_samechain_and_crosschain():
-    # Build mixed graph covering: (a) intra-Binance triangular USDT->TOK1->BNB->USDT,
-    # (b) same-chain Raydium->Orca DEX-DEX, (c) 4-hop Binance->SOL->DEX->Bridge->Tron->USDT,
-    # (d) 80 noisy unprofitable multi-chain tokens
-    pruned = discover_multihop_paths(..., max_paths=50, _enable_branch_and_bound=True)
-    unpruned = discover_multihop_paths(..., max_paths=50, _enable_branch_and_bound=False)
-    assert [p.path_signature for p in pruned] == [p.path_signature for p in unpruned]
-
-def test_7chain_3500_quotes_15000_mappings_completes_under_one_second():
-    # Generate deterministic synthetic 7-chain universe: 15,000 mappings, 3,500 CoarseQuotes, max_transform_hops=4, max_total_legs=6
-    t0 = time.perf_counter()
-    paths = discover_multihop_paths(...)
-    elapsed = time.perf_counter() - t0
-    assert elapsed < 1.0  # Was > 90s–267s before O(1) indexing + branch-and-bound
-    assert len(paths) >= 1
-```
-
-- [ ] **Step 2: Run pytest to verify RED failure**
-
-Run:
-```powershell
-$env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest tests/unit/test_path_graph_scaling_and_equivalence.py -q -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest
-```
-Expected: FAIL (`TypeError: unexpected keyword argument '_enable_branch_and_bound'` / timeout > 1.0s).
-
-- [ ] **Step 3: Implement `O(1)` mapping indexes, best-pool per-DEX deduplication, `< 2` channel leaf pre-pruning, branch-and-bound DFS, and `asyncio.to_thread` offload**
-
-- Add `"USDD"` to `_USD_ANCHOR_SYMBOLS`.
-- Pre-build `contract_by_cid_chain: dict[tuple[str, str], tuple[str, int]]` once in `discover_multihop_paths()` and cache `(_cex_map_index, _dex_map_index)` on `MonitorPipeline` keyed by `(id(self.mappings), len(self.mappings))`.
-- Deduplicate DEX quotes in `_dedup_quotes()` by `(q.canonical_id, "DEX", q.venue_name, q.chain_id or "")` (highest `liquidity_usd`).
-- Pre-prune non-hub `canonical_id`s with `< 2` distinct trade/transfer channels (counting distinct deduplicated CEX pairs, distinct `(venue_name, chain_id)` DEX quotes, verified `(venue_name, chain_id)` CEX transfer mappings, and `>= 2` chain DEX deployments).
-- In `_dfs(...)`:
-  1. Mutate `non_hub_targets` in place (`added_cid` push/pop).
-  2. Always prune when `new_hop_count == max_transform_hops and edge.dst != _ANCHOR_NODE`.
-  3. When `_enable_branch_and_bound` is `True`: maintain `running_amt` from `ref_capital_usd = 500.0` (`amt * edge.coarse_rate` on transforms/bridges, `max(0.0, amt - edge.fixed_fee_tokens)` on withdraws; return early if `running_amt <= 0`). Precompute `max_any_exit_usd_per_token[cid]` (maximum `edge.coarse_rate` across all edges `(loc, cid) -> _ANCHOR_NODE` for that `cid`) and `usd_gain_ratio` (`edge.coarse_rate * ref_usd[dst] / ref_usd[src]`, where `ref_usd` is keyed strictly by `canonical_id` — `ref_usd_by_cid[cid]`, with `_ANCHOR_NODE = 1.0` — so zero-hop `ONCHAIN_WITHDRAW` / `ONCHAIN_DEPOSIT` edges always have `usd_gain_ratio == 1.0`) plus `max_tx_gain = max(1.0, max(e.usd_gain_ratio for transform/bridge edges))`. At `new_hop_count == max_transform_hops - 1` (`edge.dst != _ANCHOR_NODE`), prune if `running_amt * max_any_exit_usd_per_token.get(next_cid, 0.0) < 500.0 * (1.0 + min_coarse_net_spread_pct) - 1e-6`. For `rem_hops = max_transform_hops - new_hop_count >= 2`, prune if `(running_amt * ref_usd_by_cid[next_cid]) * (max_tx_gain ** rem_hops) < 500.0 * (1.0 + min_coarse_net_spread_pct) * 0.98`.
-- In `MonitorPipeline.run_cycle()`, offload `discover_multihop_paths` via `await asyncio.to_thread(...)` when `len(coarse_quotes) >= self.settings.scheduler.graph_thread_offload_min_quotes`.
-
-- [ ] **Step 4: Run pytest to verify GREEN**
-
-Run:
-```powershell
-$env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest tests/unit/test_path_graph_scaling_and_equivalence.py tests/unit/test_multihop_graph_and_sim.py tests/unit/test_hybrid_dex_collector_and_graph.py tests/unit/test_stage1_quota_and_reject_attribution.py -q -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest
-```
-Expected: PASS (with the 3,500-quote / 15,000-mapping test finishing well under `1.0s`).
-
-- [ ] **Step 5: Commit**
-
-```bash
-git add src/arb_monitor/engine/path_graph.py src/arb_monitor/pipeline.py tests/unit/test_path_graph_scaling_and_equivalence.py
-git commit -m "perf(graph): add O(1) mapping indexes, branch-and-bound DFS pruning, and thread offload"
-```
+- [x] **Step 1: Write failing benchmark & equivalence tests in `tests/unit/test_path_graph_scaling_and_equivalence.py`**
+- [x] **Step 2: Run pytest to verify RED failure**
+- [x] **Step 3: Implement `O(1)` mapping indexes, best-pool per-DEX deduplication, `< 2` channel leaf pre-pruning, branch-and-bound DFS, and `asyncio.to_thread` offload**
+- [x] **Step 4: Run pytest to verify GREEN**
+- [x] **Step 5: Commit (`f1b4738`, plus cached address normalization & per-token suffix gain bound in `205b055`)**
 
 ---
 
-### Task 5: Single-Pass Batched DuckDB Route Stability (`query_route_stability_batch`)
+### Task 5: Single-Pass Batched DuckDB Route Stability (`query_route_stability_batch`) *(Completed in `9ea0c97`)*
 
 **Files:**
 - Modify: `src/arb_monitor/storage/repository.py`, `src/arb_monitor/pipeline.py`
 - Create Test: `tests/unit/test_duckdb_batch_stability.py`
 
-**Interfaces:**
-- Consumes: Existing `DuckDBRepository._open_table_connection(...)` and `compute_stability_metrics(...)`
-- Produces in `storage/repository.py`:
-  - `DuckDBRepository.query_route_stability_batch(self, routes: Sequence[tuple[str, str, str, float]], now_ts: datetime, *, coarse_threshold_pct: float = 0.15, max_cycle_gap_s: float = 300.0) -> dict[tuple[str, str, str], StabilityMetrics]`
-
-- [ ] **Step 1: Write failing tests in `tests/unit/test_duckdb_batch_stability.py`**
-
-```python
-@pytest.mark.asyncio
-async def test_query_route_stability_batch_opens_one_connection_and_matches_single_queries(tmp_path: Path, monkeypatch):
-    # Seed flushed Parquet + buffered coarse_quotes for 4 routes (persistent, decaying, gapped, missing)
-    # Spy on DuckDBRepository._open_table_connection call count
-    batch_res = repo.query_route_stability_batch(routes, now_ts=NOW, coarse_threshold_pct=0.15, max_cycle_gap_s=300.0)
-    assert open_calls == 1
-    for cid, buy_v, sell_v, opt_usd in routes:
-        single = repo.query_route_stability(cid, buy_v, sell_v, NOW, opt_usd, coarse_threshold_pct=0.15, max_cycle_gap_s=300.0)
-        assert batch_res[(cid, buy_v, sell_v)] == single
-```
-
-- [ ] **Step 2: Run pytest to verify RED failure**
-
-Run:
-```powershell
-$env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest tests/unit/test_duckdb_batch_stability.py -q -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest
-```
-Expected: FAIL (`AttributeError: 'DuckDBRepository' object has no attribute 'query_route_stability_batch'`).
-
-- [ ] **Step 3: Implement `query_route_stability_batch` in `storage/repository.py` and wire into `MonitorPipeline.run_cycle()`**
-
-- Handle empty `routes` immediately returning `{}`.
-- Query `observed_buckets` once, minute-bucketed `(canonical_id, venue_key, bucket_ts, eff_buy, eff_sell)` once for `canonical_id IN (...) AND venue_key IN (...)` over `[now_utc - 60m, now_utc]`, and `latest_vol_15m` once over `[now_utc - 15m, now_utc]`; assemble per-route `spread_series` in Python where both `buy_venue` and `sell_venue` share `bucket_ts` and `eff_buy > 0`, then invoke `compute_stability_metrics(...)`.
-- In `MonitorPipeline.run_cycle()`, pre-simulate all `candidate_paths` first, batch-query stability for all `(target_canonical_id, buy_vkey, sell_vkey, capacity.optimal_size_usd)` in one call, and consume the resulting `StabilityMetrics` map in the scoring loop.
-
-- [ ] **Step 4: Run pytest to verify GREEN**
-
-Run:
-```powershell
-$env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest tests/unit/test_duckdb_batch_stability.py tests/unit/test_collectors_and_storage.py tests/unit/test_duckdb_partition_pruning_and_compaction.py -q -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest
-```
-Expected: PASS.
-
-- [ ] **Step 5: Commit**
-
-```bash
-git add src/arb_monitor/storage/repository.py src/arb_monitor/pipeline.py tests/unit/test_duckdb_batch_stability.py
-git commit -m "perf(storage): batch Stage 2 DuckDB route stability into one connection per cycle"
-```
+- [x] **Step 1: Write failing tests in `tests/unit/test_duckdb_batch_stability.py`**
+- [x] **Step 2: Run pytest to verify RED failure**
+- [x] **Step 3: Implement `query_route_stability_batch` in `storage/repository.py` and wire into `MonitorPipeline.run_cycle()`**
+- [x] **Step 4: Run pytest to verify GREEN**
+- [x] **Step 5: Commit (`9ea0c97`)**
 
 ---
 
-### Task 6: Network Connectivity Guard Auto-Pause, `120s` Latency Gate & Documentation Sync
+### Task 6: Network Connectivity Guard Auto-Pause, `120s` Latency Gate & Documentation Sync *(Completed in `be16b1e`, `471ad44`)*
 
 **Files:**
 - Create: `src/arb_monitor/ops/connectivity.py`
 - Modify: `src/arb_monitor/ops/__init__.py`, `src/arb_monitor/pipeline.py`, `src/arb_monitor/diagnostics/report.py`
 - Modify: `README.md`, `docs/superpowers/specs/2026-11-27-arb-monitor-phase3-roadmap-and-m1-design.md`
-- Modify Test: `tests/unit/test_m1_diagnostics_cli.py`
+- Modify Test: `tests/unit/test_m1_diagnostics_cli.py`, `tests/unit/test_cli_runtime_windows.py`
 - Create Test: `tests/unit/test_connectivity_guard_and_pause.py`
 
-**Interfaces:**
-- Consumes from Task 1: `OpsHealthConfig.network_probe_urls`, `offline_backoff_initial_s`, `offline_backoff_max_s`, `offline_min_failing_sources`
-- Consumes from Task 2: `AbstractBaseCollector.last_error_was_transport: bool`, `AbstractBaseCollector.reset_breakers() -> None`
-- Produces in `ops/connectivity.py` (exported in `ops/__init__.py`):
-  - `is_global_network_outage(*, total_quotes: int, transport_failed_sources: Sequence[str], min_failing_sources: int = 2) -> bool`
-  - `class ConnectivityGuard`:
-    - `__init__(self, config: OpsHealthConfig, *, proxy: str | None = None, probe_fn: Callable[[str], Awaitable[bool]] | None = None, sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep)`
-    - `async def wait_until_online(self, *, stop_deadline_mono: float | None = None) -> float`
-- Produces in `pipeline.py`:
-  - `CycleSummary.offline_paused: bool = False`
-  - `MonitorPipeline.reset_all_breakers(self) -> None` (invokes `reset_breakers()` across `cex_collectors`, `dex_screener`, `dex_quote`, `bridge_collector`, and `goplus_collector`)
-- Produces in `diagnostics/report.py`:
-  - `MAX_REGULAR_CYCLE_P95_S = 120.0`
+- [x] **Step 1: Write failing tests in `tests/unit/test_m1_diagnostics_cli.py` and `tests/unit/test_connectivity_guard_and_pause.py`**
+- [x] **Step 2: Run pytest to verify RED failure**
+- [x] **Step 3: Implement `ConnectivityGuard`, wire offline pause/resume into `MonitorPipeline`, update `MAX_REGULAR_CYCLE_P95_S = 120.0`, and sync `README.md` + roadmap docs**
+- [x] **Step 4: Run full test suite & CLI smoke checks to verify 100% GREEN**
+- [x] **Step 5: Commit (`be16b1e`, plus strict keyless preflight test `.env` isolation in `471ad44`)**
 
-- [ ] **Step 1: Write failing tests in `tests/unit/test_m1_diagnostics_cli.py` and `tests/unit/test_connectivity_guard_and_pause.py`**
+---
+
+### Task 7: Pre-24h Review Closure Fixes (P1/P2 Hardening Before Live Shadow Run)
+
+> **Spec Reference:** Section 7 (`7.1`–`7.6`) of [2026-11-29-arb-monitor-onchain-scaling-and-tron-design.md](../specs/2026-11-29-arb-monitor-onchain-scaling-and-tron-design.md).
+
+**Files:**
+- Modify: `src/arb_monitor/storage/repository.py`
+- Modify: `src/arb_monitor/collectors/base.py`, `src/arb_monitor/collectors/dex_quote.py`
+- Modify: `src/arb_monitor/ops/connectivity.py`
+- Modify: `src/arb_monitor/engine/multihop_sim.py`
+- Modify: `src/arb_monitor/config.py`, `config/settings.example.yaml`
+- Modify: `src/arb_monitor/pipeline.py`
+- Modify: `README.md`
+- Modify Tests:
+  - `tests/unit/test_duckdb_batch_stability.py`
+  - `tests/unit/test_connectivity_guard_and_pause.py`
+  - `tests/unit/test_collector_partitions_and_whitelist_stability.py`
+  - `tests/unit/test_multisource_dex_quotes_and_amm_fallback.py`
+
+**Interfaces:**
+- Produces in `storage/repository.py`:
+  - `DuckDBRepository.query_route_stability_batch_list(self, routes: Sequence[tuple[str, str, str, float]], now_ts: datetime, *, coarse_threshold_pct: float = 0.15, max_cycle_gap_s: float = 300.0) -> list[StabilityMetrics]` (exact positional correspondence with `routes`; opens **1** DuckDB connection; `query_route_stability_batch` delegates to it).
+- Produces in `collectors/base.py`:
+  - `_is_connectivity_transport_error(exc: BaseException, *, has_proxy: bool = False) -> bool` (`True` for `TimeoutError`, `httpx.TransportError`, `ccxt.NetworkError`, `OSError`, or when `has_proxy` is `True` and HTTP status is `502`/`504`).
+  - `AbstractBaseCollector.had_transport_error_since_reset: bool` (sticky within a cycle; NOT cleared by a trailing 4xx/500/success call; cleared only by `reset_transport_error_flag()` and `reset_breakers()`).
+  - `AbstractBaseCollector.reset_transport_error_flag(self) -> None`.
+- Produces in `ops/connectivity.py`:
+  - `ConnectivityGuard.last_wait_recovered: bool` (set `True` when a probe URL succeeds; `False` when `wait_until_online()` exits due to `stop_deadline_mono` or empty URLs).
+- Produces in `engine/multihop_sim.py` & `pipeline.py`:
+  - `"USDD"` included in `multihop_sim.py:_USD_STABLE_SYMBOLS` and `pipeline.py:_USD_STABLES`.
+- Produces in `config.py` & `config/settings.example.yaml`:
+  - `AggregatorsConfig.trongrid_api_key: str | None = None` (wired to `DexQuoteCollector(..., trongrid_api_key=...)` -> `TRON-PRO-API-KEY` header when set).
+  - `SchedulerConfig.failed_discovery_retry_minutes: float = 10.0` (cooldown before re-attempting discovery on a failing chain).
+
+- [ ] **Step 1: Write failing tests covering all P1 & P2 closure contracts**
 
 ```python
-# In tests/unit/test_m1_diagnostics_cli.py:
-assert report.regular_p95_limit_s == pytest.approx(120.0)
+# 1) tests/unit/test_duckdb_batch_stability.py (P1-1: same route key, distinct optimal_size_usd)
+@pytest.mark.asyncio
+async def test_query_route_stability_batch_list_preserves_distinct_optimal_sizes_for_same_route(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Seed 15m sell turnover = $1,000 for ("tok-dup", "binance", "raydium:solana:mainnet")
+    # Pass two entries for the SAME (cid, buy_v, sell_v): opt_usd=5000.0 followed by opt_usd=0.0
+    # Assert open_calls == 1, len(res) == 2
+    # Assert res[0].low_sell_turnover_warning is True (NOT overwritten by res[1]!)
+    # Assert res[1].low_sell_turnover_warning is False
 
-# In tests/unit/test_connectivity_guard_and_pause.py:
-def test_is_global_network_outage_distinguishes_dex_only_outage_from_full_disconnect():
-    assert is_global_network_outage(total_quotes=120, transport_failed_sources=["dexscreener", "hyperliquid"]) is False
-    assert is_global_network_outage(total_quotes=0, transport_failed_sources=["dexscreener"]) is False
-    assert is_global_network_outage(total_quotes=0, transport_failed_sources=["binance", "dexscreener"]) is True
+# 2) tests/unit/test_connectivity_guard_and_pause.py (P1-2 & P2-2b: sticky flag, proxy 502/504, deadline exit)
+@pytest.mark.asyncio
+async def test_sticky_transport_flag_survives_trailing_404_and_proxy_502_triggers_transport_flag() -> None:
+    # Collector with proxy="http://127.0.0.1:7890":
+    # (a) Call 1 raises httpx.ConnectError -> had_transport_error_since_reset is True
+    #     Call 2 returns HTTP 404 -> last_error_was_transport is False, BUT had_transport_error_since_reset REMAINS True!
+    #     reset_transport_error_flag() clears had_transport_error_since_reset to False
+    # (b) Call 3 returns HTTP 502 with proxy set -> had_transport_error_since_reset is True
+    # (c) Collector with proxy=None returning HTTP 502 -> had_transport_error_since_reset is False
 
 @pytest.mark.asyncio
-async def test_pipeline_offline_disconnect_pauses_without_recording_error_telemetry_and_resumes(tmp_path: Path):
-    # Cycle 1: online -> writes 1 telemetry row with collector_error_count == 0
-    # Attempt 2: both binance and dexscreener fail with httpx.ConnectError -> total_quotes == 0:
-    #   - CycleSummary.offline_paused is True
-    #   - ConnectivityGuard.wait_until_online probes twice (False, then True) with backoff
-    #   - Collector breakers are reset (not stuck open!)
-    # Cycle 2 (post-reconnect): online -> writes 2nd telemetry row with collector_error_count == 0
-    # Total flushed cycle_telemetry rows == 2, error_cycles == 0 (0.0% error ratio!)
+async def test_connectivity_guard_deadline_expiry_sets_last_wait_recovered_false_and_breaks_run_loop(
+    tmp_path: Path,
+) -> None:
+    # wait_until_online(stop_deadline_mono=already_expired) -> guard.last_wait_recovered is False
+    # run_loop(max_duration_s=0.01) when offline -> exits cleanly without extra cycle or false restore
+
+# 3) tests/unit/test_multisource_dex_quotes_and_amm_fallback.py (P1-3 & P2-1: USDD stable + TronGrid API key)
+@pytest.mark.asyncio
+async def test_trongrid_sunswap_sends_api_key_header_when_configured_and_omits_when_none() -> None:
+    # Verify TRON-PRO-API-KEY header sent iff trongrid_api_key is set
+
+def test_multihop_sim_treats_usdd_as_usd_stable_for_cex_book_and_tax_exemption() -> None:
+    # Simulate CEX_SPOT_BUY on TOK/USDD using cex_books_usd (NOT cex_books_raw) and DEX_SWAP USDD->TOK
+    # Assert feasible is True, fee_usd > 0, and USDD is not taxed as non-stablecoin
+
+# 4) tests/unit/test_collector_partitions_and_whitelist_stability.py (P2-2a: failed discovery cooldown)
+@pytest.mark.asyncio
+async def test_failed_chain_discovery_enters_cooldown_without_forcing_every_cycle_discovery(
+    tmp_path: Path,
+) -> None:
+    # Configure failed_discovery_retry_minutes=10.0, dex_whitelist_refresh_minutes=30.0
+    # Cold start at t0 succeeds for ETH & BSC; at t0+31m BSC returns 503 while ETH succeeds
+    # At t0+32m (1m later, inside 10m cooldown): _select_stage1_dex_mappings returns is_discovery is False!
+    # At t0+42m (11m later, past 10m cooldown): BSC becomes due again (is_discovery is True) and refreshes cleanly
 ```
 
-- [ ] **Step 2: Run pytest to verify RED failure**
+- [ ] **Step 2: Run pytest on the 4 test files to verify RED failure**
 
 Run:
 ```powershell
-$env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest tests/unit/test_m1_diagnostics_cli.py tests/unit/test_connectivity_guard_and_pause.py -q -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest
+$env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest tests/unit/test_duckdb_batch_stability.py tests/unit/test_connectivity_guard_and_pause.py tests/unit/test_multisource_dex_quotes_and_amm_fallback.py tests/unit/test_collector_partitions_and_whitelist_stability.py -q -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest
 ```
-Expected: FAIL (`ModuleNotFoundError: No module named 'arb_monitor.ops.connectivity'` and `45.0 != 120.0`).
+Expected: FAIL (`AttributeError: 'DuckDBRepository' object has no attribute 'query_route_stability_batch_list'`, missing `had_transport_error_since_reset`, missing `trongrid_api_key`, `USDD` simulation failure, cooldown failure).
 
-- [ ] **Step 3: Implement `ConnectivityGuard`, wire offline pause/resume into `MonitorPipeline`, update `MAX_REGULAR_CYCLE_P95_S = 120.0`, and sync `README.md` + roadmap docs**
+- [ ] **Step 3: Implement all P1 & P2 closure fixes and sync `README.md`**
 
-- In `_collect_stage1_quotes()`, record source labels whose collector raised transport exceptions or set `last_error_was_transport is True` into `self._last_transport_failed_sources: list[str]`.
-- In `run_cycle()`, when `self._mapping_fetcher is None` (or `self._enable_connectivity_guard_in_tests` is `True`) and `is_global_network_outage(total_quotes=len(raw_coarse_quotes), transport_failed_sources=self._last_transport_failed_sources, min_failing_sources=self.settings.ops.offline_min_failing_sources)`:
-  - Call `self.reset_all_breakers()`, log `network_offline_pause_entered`, skip all `self.sink.enqueue_*` and `write_handoff_snapshot`, decrement `self._cycle_count -= 1`, and return `CycleSummary(ts=ts, coarse_quotes_count=0, raw_candidates_count=0, verified_records_count=0, ai_calls_count=0, alerts_dispatched=0, offline_paused=True)`.
-- In `run_loop()`, when `summary.offline_paused`: if `max_cycles == 1 and len(summaries) == 0` (single-shot `--once`), append and break; otherwise call `await self.connectivity_guard.wait_until_online(stop_deadline_mono=deadline)`, call `self.reset_all_breakers()`, log `network_connectivity_restored`, and `continue` without sleeping `poll_interval_s`.
-- Update `README.md` and `docs/superpowers/specs/2026-11-27-arb-monitor-phase3-roadmap-and-m1-design.md` to reflect Binance-only `CEX` + 3 `HYBRID_DEX`s, 7 active chains including `ETH` & `Tron`, `120s` regular-cycle p95 gate, KyberSwap + SunSwap V2 quoting, and automatic network-disconnect pause/recovery.
+1. **`src/arb_monitor/storage/repository.py` & `src/arb_monitor/pipeline.py` (P1-1)**:
+   - Implement `query_route_stability_batch_list()` in `DuckDBRepository` returning `list[StabilityMetrics]` in exact input order using a single `_open_table_connection("coarse_quotes", ...)`.
+   - Have `query_route_stability_batch()` delegate to `query_route_stability_batch_list()` and build the `dict[tuple[str, str, str], StabilityMetrics]`.
+   - In `MonitorPipeline.run_cycle()`, prefer `query_route_stability_batch_list()` and index by loop position `idx`, preserving fallback to `query_route_stability_batch()` / `query_route_stability()` for custom test doubles.
+2. **`src/arb_monitor/collectors/base.py`, `src/arb_monitor/ops/connectivity.py`, `src/arb_monitor/pipeline.py` (P1-2 & P2-2b)**:
+   - Add `_is_connectivity_transport_error(exc, has_proxy=...)`, `had_transport_error_since_reset`, and `reset_transport_error_flag()` on `AbstractBaseCollector`; clear `had_transport_error_since_reset` in `reset_breakers()`.
+   - In `MonitorPipeline._collect_stage1_quotes()`, call `reset_transport_error_flag()` on all CEX collectors and `dex_screener` before polling, catch `ccxt.NetworkError` in the `gather` exception branch, and check `had_transport_error_since_reset or last_error_was_transport`.
+   - Add `self.last_wait_recovered: bool = False` on `ConnectivityGuard`; set `True` only when a probe returns `True`, `False` on deadline expiry or empty probe URLs. In `run_loop()`, break with `network_offline_pause_deadline_reached` when `not getattr(self.connectivity_guard, "last_wait_recovered", True)`.
+3. **`src/arb_monitor/engine/multihop_sim.py` & `src/arb_monitor/pipeline.py` (P1-3)**:
+   - Add `"USDD"` to `_USD_STABLE_SYMBOLS` in `multihop_sim.py` and `_USD_STABLES` in `pipeline.py`.
+4. **`src/arb_monitor/config.py`, `config/settings.example.yaml`, `src/arb_monitor/collectors/dex_quote.py`, `src/arb_monitor/pipeline.py` (P2-1)**:
+   - Add `AggregatorsConfig.trongrid_api_key: str | None = None` and `trongrid_api_key: null` in `config/settings.example.yaml`.
+   - Add `trongrid_api_key: str | None = None` to `DexQuoteCollector.__init__()`, pass from `MonitorPipeline.from_settings()`, and inject `headers={"TRON-PRO-API-KEY": self.trongrid_api_key}` in `_query_sunswap_v2_path()` only when non-empty.
+5. **`src/arb_monitor/config.py`, `config/settings.example.yaml`, `src/arb_monitor/pipeline.py` (P2-2a)**:
+   - Add `SchedulerConfig.failed_discovery_retry_minutes: float = 10.0` (and in `config/settings.example.yaml`).
+   - Add `self._dex_discovery_retry_after_by_chain: dict[str, datetime] = {}` on `MonitorPipeline` (cleared on mapping signature reset); set cooldown for failed chains in `_update_dex_active_whitelist()`, clear on successful refresh, and respect cooldown in `_select_stage1_dex_mappings()`.
+6. **`README.md` (P2-3)**:
+   - Remove the stale sentence claiming `eip155:999` (`HyperEVM`) requires manual addition to `enabled_chains`, and document optional `ARB_MONITOR__AGGREGATORS__TRONGRID_API_KEY`.
 
-- [ ] **Step 4: Run full test suite & CLI smoke checks to verify 100% GREEN**
+- [ ] **Step 4: Run full test suite & offline CLI smoke checks to verify 100% GREEN**
 
 Run:
 ```powershell
 $env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m pytest -q -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest
 $env:PYTHONPATH="E:/arbitrage/src"; $env:ARB_MONITOR_CEX_BINANCE_API_KEY="ro_smoke_key"; $env:ARB_MONITOR_CEX_BINANCE_API_SECRET="ro_smoke_secret"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.diagnostics.preflight --config config/settings.example.yaml --offline --json --strict --required-venues binance
-$env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.main --once --dry-run --fixture-bundle tests/fixtures/recorded_multihop_bundle.json --data-dir .tmp-pytest/plan_smoke
+$env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.main --once --dry-run --fixture-bundle tests/fixtures/recorded_multihop_bundle.json --data-dir .tmp-pytest/review_closure_smoke
 ```
 Expected: Full pytest suite passes with `0 failed, 0 skipped`; preflight exits `0`; offline multihop dry-run exits `0`.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add src/arb_monitor/ops/connectivity.py src/arb_monitor/ops/__init__.py src/arb_monitor/pipeline.py src/arb_monitor/diagnostics/report.py README.md docs/superpowers/specs/2026-11-27-arb-monitor-phase3-roadmap-and-m1-design.md tests/unit/test_m1_diagnostics_cli.py tests/unit/test_connectivity_guard_and_pause.py
-git commit -m "feat(ops): add network-disconnect auto-pause guard, align regular p95 gate to 120s, and sync docs"
+git add src/arb_monitor/storage/repository.py src/arb_monitor/collectors/base.py src/arb_monitor/collectors/dex_quote.py src/arb_monitor/ops/connectivity.py src/arb_monitor/engine/multihop_sim.py src/arb_monitor/config.py config/settings.example.yaml src/arb_monitor/pipeline.py README.md tests/unit/test_duckdb_batch_stability.py tests/unit/test_connectivity_guard_and_pause.py tests/unit/test_multisource_dex_quotes_and_amm_fallback.py tests/unit/test_collector_partitions_and_whitelist_stability.py
+git commit -m "fix(review): close P1/P2 audit findings for batch stability, proxy offline guard, USDD, and TronGrid key"
 ```
+
+---
+
+## Post-Task-7 Live Verification Runbook (Operator / Live Probe)
+
+After Task 7 is committed and pushed, execute the following live checks (do **not** commit runtime `data/` artifacts or `.env`):
+
+1. **Sync local `config/settings.yaml`** with `config/settings.example.yaml` (`okx`/`gate`/`mexc` disabled, 7 `enabled_chains`, `TRX`/`WTRX` core hubs, `enable_kyberswap: true`, `ops.network_probe_urls`, `failed_discovery_retry_minutes: 10.0`).
+2. **Online Strict Preflight**:
+   ```powershell
+   $env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.diagnostics.preflight --config config/settings.yaml --json --strict --required-venues binance
+   ```
+3. **5-Cycle 7-Chain Live Probe** (verify LI.FI 7-chain `/v1/tokens`, Binance native gas hub mappings, graph CPU `< 0.5s`, regular cycle `~15–35s`, KyberSwap & TronGrid hit rates):
+   ```powershell
+   $env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.main --config config/settings.yaml --data-dir data/m1_7chain_probe --max-cycles 5
+   ```
+4. **Clean 24h+ M1 Shadow Run & Calibration Report**:
+   ```powershell
+   $env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.main --config config/settings.yaml --data-dir data/m1_24h_v3 --max-duration-hours 26
+   $env:PYTHONPATH="E:/arbitrage/src"; & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.diagnostics.report --data-dir data/m1_24h_v3 --hours 36 --max-regular-p95-s 120 --required-cex-venues binance --min-cex-verified-ratio 0.0 --max-error-cycle-ratio 0.02 --output reports/m1_shadow_report.md
+   ```
