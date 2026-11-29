@@ -70,7 +70,9 @@ def test_duration_budget_and_relaxed_p95_flags_parse() -> None:
     assert relaxed.max_regular_p95_s == 120.0
 
 
-def test_preflight_json_stdout_is_parseable_and_strict_blocks_without_keys() -> None:
+def test_preflight_json_stdout_is_parseable_and_strict_blocks_without_keys(
+    tmp_path: Path,
+) -> None:
     proc = subprocess.run(
         [
             PYTHON,
@@ -84,7 +86,7 @@ def test_preflight_json_stdout_is_parseable_and_strict_blocks_without_keys() -> 
         ],
         capture_output=True,
         text=True,
-        cwd=REPO_ROOT,
+        cwd=tmp_path,
         env={"PYTHONPATH": str(REPO_ROOT / "src"), "SYSTEMROOT": "C:\\Windows"},
         timeout=180,
     )
