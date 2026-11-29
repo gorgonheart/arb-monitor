@@ -388,8 +388,11 @@ class MonitorPipeline:
         self._mapping_retry_after: datetime | None = None
         self._mapping_retry_budget = _MAPPING_RETRY_BUDGET
         self._last_incremental_refresh: datetime | None = None
+        self._known_cex_spot_bases: dict[str, set[str]] = {}
         self._dex_active_whitelist: set[tuple[str, str]] | None = None
         self._dex_whitelist_refreshed_at: datetime | None = None
+        self._dex_whitelist_refreshed_at_by_chain: dict[str, datetime] = {}
+        self._pending_discovery_chains: set[str] = set()
         self._dex_whitelist_mappings_sig: tuple[int, str | None, str | None] | None = None
         self._cycle_count = 0
         self._last_cycle_was_discovery = False
@@ -885,6 +888,7 @@ class MonitorPipeline:
                     for m in self.mappings
                     if m.venue_type == "CEX" and m.venue_name == venue_id
                 }
+                current_spot_bases: set[str] = set()
                 for sym, market in mkts.items():
                     if not isinstance(market, dict):
                         continue
@@ -898,8 +902,18 @@ class MonitorPipeline:
                         continue
                     base = str(market.get("base") or "").strip().upper()
                     quote = str(market.get("quote") or "").strip().upper()
-                    if base and quote in _DEFAULT_QUOTE_PRIORITY and base not in known_bases:
-                        new_listing_bases.setdefault(venue_id, set()).add(base)
+                    if base and quote in _DEFAULT_QUOTE_PRIORITY:
+                        current_spot_bases.add(base)
+
+                if venue_id not in self._known_cex_spot_bases:
+                    # Seed initial live spot snapshot so pre-existing unmapped bases never thrash whitelist.
+                    self._known_cex_spot_bases[venue_id] = known_bases | current_spot_bases
+                else:
+                    seen_bases = known_bases | self._known_cex_spot_bases[venue_id]
+                    unseen_bases = current_spot_bases - seen_bases
+                    if unseen_bases:
+                        new_listing_bases.setdefault(venue_id, set()).update(unseen_bases)
+                        self._known_cex_spot_bases[venue_id].update(unseen_bases)
 
         if new_listing_bases:
             self._logger.info(
@@ -1023,19 +1037,53 @@ class MonitorPipeline:
         if sig != self._dex_whitelist_mappings_sig:
             self._dex_active_whitelist = None
             self._dex_whitelist_refreshed_at = None
+            self._dex_whitelist_refreshed_at_by_chain = {}
             self._dex_whitelist_mappings_sig = sig
 
+        present_chains = {m.chain_id for m in reachable}
+        ordered_chains: list[str] = []
+        for raw_c in self.settings.enabled_chains:
+            norm_c = self.chain_registry.normalize_chain(raw_c) or raw_c
+            if norm_c in present_chains and norm_c not in ordered_chains:
+                ordered_chains.append(norm_c)
+        for cid in sorted(present_chains):
+            if cid not in ordered_chains:
+                ordered_chains.append(cid)
+
         refresh_minutes = self.settings.scheduler.dex_whitelist_refresh_minutes
-        due = (
-            self._dex_active_whitelist is None
-            or self._dex_whitelist_refreshed_at is None
-            or refresh_minutes <= 0.0
-            or (now_ts - self._dex_whitelist_refreshed_at) >= timedelta(minutes=refresh_minutes)
-        )
-        if due:
+        if self._dex_active_whitelist is None or self._dex_whitelist_refreshed_at is None:
+            self._pending_discovery_chains = set(ordered_chains)
             return reachable, True
 
+        if refresh_minutes <= 0.0:
+            self._pending_discovery_chains = set(ordered_chains)
+            return reachable, True
+
+        epoch = datetime.min.replace(tzinfo=timezone.utc)
+        due_candidates: list[tuple[datetime, int, str]] = []
+        for idx, cid in enumerate(ordered_chains):
+            last_ref = self._dex_whitelist_refreshed_at_by_chain.get(cid)
+            if last_ref is None or (now_ts - last_ref) >= timedelta(minutes=refresh_minutes):
+                due_candidates.append((last_ref or epoch, idx, cid))
+
         active_set = self._dex_active_whitelist or set()
+        if due_candidates:
+            due_candidates.sort(key=lambda item: (item[0], item[1]))
+            max_chains = max(1, self.settings.scheduler.max_discovery_chains_per_cycle)
+            discovery_chains = {cid for _, _, cid in due_candidates[:max_chains]}
+            self._pending_discovery_chains = discovery_chains
+            selected = [
+                m
+                for m in reachable
+                if (
+                    m.chain_id in discovery_chains
+                    or (m.chain_id, normalize_contract_address(m.chain_id, m.contract_address))
+                    in active_set
+                )
+            ]
+            return selected, True
+
+        self._pending_discovery_chains = set()
         selected = [
             m
             for m in reachable
@@ -1076,9 +1124,18 @@ class MonitorPipeline:
                 continue
             liquid_chains_by_canonical.setdefault(q.canonical_id, set()).add(q.chain_id)
 
+        discovery_chains = set(self._pending_discovery_chains)
+        if not discovery_chains:
+            discovery_chains = {m.chain_id for m in reachable_dex}
+
         cex_overlap_cids: set[str] = {cid for cid, _ in cex_overlap}
-        active: set[tuple[str, str]] = set()
+        prev_active = self._dex_active_whitelist or set()
+        active: set[tuple[str, str]] = {
+            item for item in prev_active if item[0] not in discovery_chains
+        }
         for m in reachable_dex:
+            if m.chain_id not in discovery_chains:
+                continue
             liq_chains = liquid_chains_by_canonical.get(m.canonical_id)
             if not liq_chains or m.chain_id not in liq_chains:
                 continue
@@ -1091,11 +1148,15 @@ class MonitorPipeline:
 
         self._dex_active_whitelist = active
         self._dex_whitelist_refreshed_at = now_ts
+        for cid in discovery_chains:
+            self._dex_whitelist_refreshed_at_by_chain[cid] = now_ts
+        self._pending_discovery_chains = set()
         self._logger.info(
             "stage1_dex_whitelist_updated",
             total_dex=sum(1 for m in self.mappings if m.venue_type == "DEX"),
             reachable_dex=len(reachable_dex),
             active_dex=len(active),
+            refreshed_chains=sorted(discovery_chains),
         )
 
     async def _collect_stage1_quotes(self, now_ts: datetime) -> list[CoarseQuote]:
@@ -2978,9 +3039,13 @@ class MonitorPipeline:
                 ("lifi_bridge", self.bridge_collector),
                 ("goplus", self.goplus_collector),
             ):
-                cb = getattr(col, "circuit_breaker", None)
-                if cb is not None and cb.is_open:
-                    open_breakers.append(name)
+                get_parts = getattr(col, "get_open_partitions", None)
+                if callable(get_parts):
+                    open_breakers.extend(get_parts())
+                else:
+                    cb = getattr(col, "circuit_breaker", None)
+                    if cb is not None and cb.is_open:
+                        open_breakers.append(name)
 
             present_cex_venues = {
                 m.venue_name for m in self.mappings if m.venue_type == "CEX"

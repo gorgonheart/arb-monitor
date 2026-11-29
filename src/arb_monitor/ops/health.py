@@ -116,7 +116,12 @@ class HealthMonitor:
         # 2. Circuit Breakers
         current_open = {b.strip() for b in open_breakers if b and b.strip()}
         for name in sorted(current_open):
-            is_critical = name.lower() == "dexscreener" or name.lower() in required_lower
+            lower_name = name.lower()
+            is_critical = (
+                lower_name == "dexscreener"
+                or lower_name.startswith("dexscreener:")
+                or lower_name in required_lower
+            )
             ev = self._maybe_emit(
                 code=f"COLLECTOR_CIRCUIT_OPEN:{name}",
                 severity="CRITICAL" if is_critical else "WARNING",

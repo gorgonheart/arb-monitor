@@ -103,6 +103,7 @@ class DexScreenerCollector(AbstractBaseCollector):
                 return await self._get_json(
                     "fetch_pool_quotes",
                     f"{self.base_url}/tokens/v1/{chain_info.dexscreener_id}/{','.join(chunk)}",
+                    partition_key=chain_info.chain_id,
                 )
 
         payloads = await asyncio.gather(*[_fetch_chunk(chunk) for chunk in chunks])
