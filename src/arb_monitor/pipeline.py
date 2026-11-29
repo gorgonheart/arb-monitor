@@ -385,6 +385,10 @@ class MonitorPipeline:
 
         self.mapping_path = Path(self.sink.base_dir) / "mapping" / "asset_mapping.parquet"
         self.mappings: list[VenueAssetMapping] = []
+        self._map_index_key: tuple[int, int] | None = None
+        self._cex_map_index: dict[tuple[str, str], list[VenueAssetMapping]] = {}
+        self._dex_map_index: dict[tuple[str, str], VenueAssetMapping] = {}
+        self._any_chain_map_index: dict[tuple[str, str], VenueAssetMapping] = {}
         self._last_mapping_refresh: datetime | None = None
         self._mapping_retry_after: datetime | None = None
         self._mapping_retry_budget = _MAPPING_RETRY_BUDGET
@@ -879,6 +883,7 @@ class MonitorPipeline:
                         updates["min_withdraw_tokens"] = st.min_withdraw_tokens * mult
                     self.mappings[idx] = m.model_copy(update=updates)
                     updated_any = True
+                    self._map_index_key = None
 
             if isinstance(mkts, dict):
                 known_bases = {
@@ -931,19 +936,32 @@ class MonitorPipeline:
         self._last_incremental_refresh = ts
         return updated_any
 
+    def _ensure_mapping_indexes(self) -> None:
+        key = (id(self.mappings), len(self.mappings))
+        if self._map_index_key == key:
+            return
+        cex_idx: dict[tuple[str, str], list[VenueAssetMapping]] = {}
+        dex_idx: dict[tuple[str, str], VenueAssetMapping] = {}
+        any_idx: dict[tuple[str, str], VenueAssetMapping] = {}
+        for m in self.mappings:
+            if m.venue_type == "CEX":
+                cex_idx.setdefault((m.canonical_id, m.venue_name), []).append(m)
+            elif m.venue_type == "DEX":
+                dex_idx.setdefault((m.canonical_id, m.chain_id), m)
+            any_idx.setdefault((m.canonical_id, m.chain_id), m)
+        self._cex_map_index = cex_idx
+        self._dex_map_index = dex_idx
+        self._any_chain_map_index = any_idx
+        self._map_index_key = key
+
     def _find_cex_mapping(
         self,
         canonical_id: str,
         venue_name: str,
         preferred_chain_id: str | None,
     ) -> VenueAssetMapping | None:
-        matches = [
-            m
-            for m in self.mappings
-            if m.canonical_id == canonical_id
-            and m.venue_type == "CEX"
-            and m.venue_name == venue_name
-        ]
+        self._ensure_mapping_indexes()
+        matches = self._cex_map_index.get((canonical_id, venue_name))
         if not matches:
             return None
         if preferred_chain_id:
@@ -959,13 +977,10 @@ class MonitorPipeline:
     ) -> VenueAssetMapping | None:
         if not chain_id:
             return None
-        for m in self.mappings:
-            if m.canonical_id == canonical_id and m.venue_type == "DEX" and m.chain_id == chain_id:
-                return m
-        for m in self.mappings:
-            if m.canonical_id == canonical_id and m.chain_id == chain_id:
-                return m
-        return None
+        self._ensure_mapping_indexes()
+        return self._dex_map_index.get((canonical_id, chain_id)) or self._any_chain_map_index.get(
+            (canonical_id, chain_id)
+        )
 
     def _mappings_signature(self) -> tuple[int, str | None, str | None]:
         if not self.mappings:
@@ -2496,25 +2511,37 @@ class MonitorPipeline:
             if cex_cfg.ccxt_id == "hyperliquid" or cex_cfg.id == "hyperliquid":
                 venue_transfer_timings[(cex_cfg.id, "eip155:999")] = (5, 5)
 
-        candidate_paths = discover_multihop_paths(
-            coarse_quotes,
-            self.mappings,
-            self.chain_registry,
-            cex_taker_fees=cex_taker_fees,
-            core_hub_symbols=thresholds.core_hub_symbols,
-            enable_dynamic_hubs=thresholds.enable_dynamic_hubs,
-            hub_min_volume_24h_usd=thresholds.hub_min_volume_24h_usd,
-            hub_min_dex_liquidity_usd=thresholds.hub_min_dex_liquidity_usd,
-            max_dynamic_hubs=thresholds.max_dynamic_hubs,
-            max_transform_hops=thresholds.max_transform_hops,
-            max_total_legs=thresholds.max_total_legs,
-            min_coarse_net_spread_pct=thresholds.multihop_coarse_spread_pct,
-            min_dex_liquidity_usd=thresholds.min_dex_liquidity_usd,
-            min_volume_24h_usd=thresholds.min_volume_24h_usd,
-            max_total_path_duration_s=thresholds.max_total_path_duration_s,
-            max_paths=thresholds.max_stage2_candidates_per_cycle,
-            venue_transfer_timings=venue_transfer_timings,
-        )
+        graph_kwargs: dict[str, Any] = {
+            "cex_taker_fees": cex_taker_fees,
+            "core_hub_symbols": thresholds.core_hub_symbols,
+            "enable_dynamic_hubs": thresholds.enable_dynamic_hubs,
+            "hub_min_volume_24h_usd": thresholds.hub_min_volume_24h_usd,
+            "hub_min_dex_liquidity_usd": thresholds.hub_min_dex_liquidity_usd,
+            "max_dynamic_hubs": thresholds.max_dynamic_hubs,
+            "max_transform_hops": thresholds.max_transform_hops,
+            "max_total_legs": thresholds.max_total_legs,
+            "min_coarse_net_spread_pct": thresholds.multihop_coarse_spread_pct,
+            "min_dex_liquidity_usd": thresholds.min_dex_liquidity_usd,
+            "min_volume_24h_usd": thresholds.min_volume_24h_usd,
+            "max_total_path_duration_s": thresholds.max_total_path_duration_s,
+            "max_paths": thresholds.max_stage2_candidates_per_cycle,
+            "venue_transfer_timings": venue_transfer_timings,
+        }
+        if len(coarse_quotes) >= self.settings.scheduler.graph_thread_offload_min_quotes:
+            candidate_paths = await asyncio.to_thread(
+                discover_multihop_paths,
+                coarse_quotes,
+                self.mappings,
+                self.chain_registry,
+                **graph_kwargs,
+            )
+        else:
+            candidate_paths = discover_multihop_paths(
+                coarse_quotes,
+                self.mappings,
+                self.chain_registry,
+                **graph_kwargs,
+            )
 
         raw_candidates = scan_coarse_candidates(
             coarse_quotes,

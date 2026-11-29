@@ -5,6 +5,7 @@ from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from statistics import median
 
 from arb_monitor.mapping.chain_normalizer import ChainRegistry, normalize_contract_address
 from arb_monitor.models.analysis import RouteType
@@ -12,7 +13,7 @@ from arb_monitor.models.asset import VenueAssetMapping
 from arb_monitor.models.market import CoarseQuote
 from arb_monitor.models.path import CandidatePath, LegKind, PathLegSpec
 
-_USD_ANCHOR_SYMBOLS = frozenset({"USDT", "USDC", "USD", "FDUSD", "DAI", "USDE"})
+_USD_ANCHOR_SYMBOLS = frozenset({"USDT", "USDC", "USD", "FDUSD", "DAI", "USDE", "USDD"})
 _TRANSFORM_KINDS = frozenset({"CEX_SPOT_BUY", "CEX_SPOT_SELL", "DEX_SWAP", "CROSSCHAIN_BRIDGE"})
 _ANCHOR_NODE = ("ANCHOR", "USD")
 
@@ -44,6 +45,7 @@ class _GraphEdge:
     wallet_status_verified: bool
     pool_liquidity_usd: float | None
     vol_15m_usd: float
+    usd_gain_ratio: float = 1.0
 
 
 def _ensure_utc(ts: datetime) -> datetime:
@@ -119,13 +121,10 @@ def _dedup_quotes(
             continue
         if q.venue_type == "DEX" and (q.liquidity_usd or 0.0) < min_dex_liquidity_usd:
             continue
-        key = (
-            q.canonical_id,
-            q.venue_type,
-            q.venue_name,
-            q.chain_id or "",
-            q.pool_or_pair,
-        )
+        if q.venue_type == "DEX":
+            key = (q.canonical_id, "DEX", q.venue_name, q.chain_id or "", "")
+        else:
+            key = (q.canonical_id, "CEX", q.venue_name, "", q.pool_or_pair)
         existing = best.get(key)
         if existing is None:
             best[key] = q
@@ -246,6 +245,7 @@ def discover_multihop_paths(
     max_paths: int = 25,
     max_paths_per_target: int = 3,
     venue_transfer_timings: dict[tuple[str, str | None], tuple[int, int]] | None = None,
+    _enable_branch_and_bound: bool = True,
 ) -> list[CandidatePath]:
     """Discover bounded USD-anchored multi-hop arbitrage cycles across CEX, DEX, and bridges."""
     clean_quotes = _dedup_quotes(
@@ -268,12 +268,58 @@ def discover_multihop_paths(
 
     latest_ts = max(_ensure_utc(q.ts) for q in clean_quotes)
 
-    # Index CEX quotes for hub lookup and wallet flags
+    # O(1) mapping indexes built in a single pass (DEX precedence matches _resolve_chain_contract)
+    contract_by_cid_chain: dict[tuple[str, str], tuple[str, int]] = {}
+    dex_contracts_by_cid_chain: dict[tuple[str, str], tuple[str, int]] = {}
+    for m in mappings:
+        if m.venue_type == "DEX" and m.contract_address.strip():
+            norm_addr = normalize_contract_address(m.chain_id, m.contract_address)
+            key = (m.canonical_id, m.chain_id)
+            contract_by_cid_chain.setdefault(key, (norm_addr, m.decimals))
+            dex_contracts_by_cid_chain[key] = (norm_addr, m.decimals)
+    for m in mappings:
+        if m.venue_type != "DEX" and m.contract_address.strip():
+            key = (m.canonical_id, m.chain_id)
+            if key not in contract_by_cid_chain:
+                contract_by_cid_chain[key] = (
+                    normalize_contract_address(m.chain_id, m.contract_address),
+                    m.decimals,
+                )
+
+    # Pre-prune non-hub canonical IDs with < 2 distinct trade/transfer channels
+    channels_by_cid: dict[str, set[tuple[str, ...]]] = defaultdict(set)
+    for q in clean_quotes:
+        if q.venue_type == "CEX" and "/" in q.pool_or_pair:
+            channels_by_cid[q.canonical_id].add(("cex_q", q.venue_name, q.pool_or_pair))
+        elif q.venue_type == "DEX" and q.chain_id:
+            channels_by_cid[q.canonical_id].add(("dex_q", q.venue_name, q.chain_id))
+    for m in mappings:
+        if m.venue_type == "CEX" and m.contract_address.strip() and (m.deposit_enabled or m.withdraw_enabled):
+            dex_target = dex_contracts_by_cid_chain.get((m.canonical_id, m.chain_id))
+            if dex_target is not None and normalize_contract_address(m.chain_id, m.contract_address) == dex_target[0]:
+                channels_by_cid[m.canonical_id].add(("transfer", m.venue_name, m.chain_id))
+    dex_chain_count_by_cid: dict[str, int] = defaultdict(int)
+    for cid, _chain_id in dex_contracts_by_cid_chain:
+        dex_chain_count_by_cid[cid] += 1
+    for cid, cnt in dex_chain_count_by_cid.items():
+        if cnt >= 2 and cid in channels_by_cid:
+            channels_by_cid[cid].add(("bridge_multi",))
+
+    eligible_cids: set[str] = {
+        cid
+        for cid, chs in channels_by_cid.items()
+        if cid in active_hub_ids or len(chs) >= 2
+    }
+
+    # Index CEX quotes for hub lookup, wallet flags, and per-asset reference USD price
     cex_quotes_by_venue_sym: dict[tuple[str, str], CoarseQuote] = {}
     cex_wallet_flags: dict[tuple[str, str], tuple[bool | None, bool | None]] = {}
     symbol_by_cid: dict[str, str] = {}
+    prices_by_cid: dict[str, list[float]] = defaultdict(list)
     for q in clean_quotes:
         symbol_by_cid.setdefault(q.canonical_id, q.symbol.upper())
+        if q.price_usd > 0.0:
+            prices_by_cid[q.canonical_id].append(q.price_usd)
         if q.venue_type == "CEX":
             cex_quotes_by_venue_sym[(q.venue_name, q.symbol.upper())] = q
             prev_dep, prev_wd = cex_wallet_flags.get((q.venue_name, q.canonical_id), (None, None))
@@ -282,12 +328,18 @@ def discover_multihop_paths(
                 q.withdraw_ok if q.withdraw_ok is not None else prev_wd,
             )
 
+    ref_usd_by_cid: dict[str, float] = {
+        cid: float(median(vals)) for cid, vals in prices_by_cid.items() if vals
+    }
+
     adj: dict[tuple[str, str], list[_GraphEdge]] = defaultdict(list)
     dex_quotes_by_chain: dict[str, list[CoarseQuote]] = defaultdict(list)
 
     # 1. CEX spot trading edges
     for q in clean_quotes:
         if q.venue_type != "CEX" or "/" not in q.pool_or_pair:
+            continue
+        if q.canonical_id not in eligible_cids:
             continue
         base_sym, quote_sym = [part.strip().upper() for part in q.pool_or_pair.split("/", 1)]
         if base_sym in _USD_ANCHOR_SYMBOLS and quote_sym in _USD_ANCHOR_SYMBOLS:
@@ -421,7 +473,7 @@ def discover_multihop_paths(
 
     # 2. DEX swap edges (USD anchor <-> token, and same-chain hub <-> token)
     for q in clean_quotes:
-        if q.venue_type == "DEX" and q.chain_id:
+        if q.venue_type == "DEX" and q.chain_id and q.canonical_id in eligible_cids:
             dex_quotes_by_chain[q.chain_id].append(q)
 
     active_chain_quotes: set[tuple[str, str]] = set()
@@ -443,7 +495,7 @@ def discover_multihop_paths(
         for q in cquotes:
             if q.symbol.upper() in _USD_ANCHOR_SYMBOLS:
                 continue
-            resolved = _resolve_chain_contract(mappings, q.canonical_id, chain_id)
+            resolved = contract_by_cid_chain.get((q.canonical_id, chain_id))
             if resolved is None:
                 continue
             tok_addr, tok_dec = resolved
@@ -514,7 +566,7 @@ def discover_multihop_paths(
             for hq in chain_hub_quotes:
                 if hq.canonical_id == q.canonical_id:
                     continue
-                hub_resolved = _resolve_chain_contract(mappings, hq.canonical_id, chain_id)
+                hub_resolved = contract_by_cid_chain.get((hq.canonical_id, chain_id))
                 if hub_resolved is None:
                     continue
                 hub_addr, hub_dec = hub_resolved
@@ -583,17 +635,11 @@ def discover_multihop_paths(
                 )
 
     # 3. CEX <-> Chain transfer edges (ONCHAIN_WITHDRAW / ONCHAIN_DEPOSIT)
-    dex_contracts_by_cid_chain: dict[tuple[str, str], tuple[str, int]] = {}
-    for m in mappings:
-        if m.venue_type == "DEX" and m.contract_address.strip():
-            dex_contracts_by_cid_chain[(m.canonical_id, m.chain_id)] = (
-                normalize_contract_address(m.chain_id, m.contract_address),
-                m.decimals,
-            )
-
     seen_transfers: set[tuple[str, str, str, str]] = set()
     for m in mappings:
         if m.venue_type != "CEX" or not m.contract_address.strip():
+            continue
+        if m.canonical_id not in eligible_cids:
             continue
         if m.base_symbol.strip().upper() in _USD_ANCHOR_SYMBOLS:
             continue
@@ -693,6 +739,8 @@ def discover_multihop_paths(
     # 4. Cross-chain bridge edges between verified chain deployments
     chains_by_cid: dict[str, list[tuple[str, str, int, str]]] = defaultdict(list)
     for (cid, chain_id), (addr, dec) in dex_contracts_by_cid_chain.items():
+        if cid not in eligible_cids:
+            continue
         sym = symbol_by_cid.get(cid, cid.upper())
         if sym in _USD_ANCHOR_SYMBOLS:
             continue
@@ -743,7 +791,35 @@ def discover_multihop_paths(
                     )
                 )
 
-    # 5. Bounded DFS from ANCHOR -> ANCHOR
+    # 5. Precompute exact exit ceilings and USD-normalized branch-and-bound bounds
+    max_any_exit_usd_per_token: dict[str, float] = {}
+    max_tx_gain = 1.0
+    has_missing_ref = False
+    for edges in adj.values():
+        for edge in edges:
+            if edge.kind in _TRANSFORM_KINDS:
+                src_ref = 1.0 if edge.src == _ANCHOR_NODE else ref_usd_by_cid.get(edge.src[1], 0.0)
+                dst_ref = 1.0 if edge.dst == _ANCHOR_NODE else ref_usd_by_cid.get(edge.dst[1], 0.0)
+                if src_ref > 0.0 and dst_ref > 0.0:
+                    ratio = edge.coarse_rate * dst_ref / src_ref
+                    edge.usd_gain_ratio = ratio
+                    if ratio > max_tx_gain:
+                        max_tx_gain = ratio
+                else:
+                    edge.usd_gain_ratio = 1.0
+                    has_missing_ref = True
+            else:
+                edge.usd_gain_ratio = 1.0
+            if edge.dst == _ANCHOR_NODE:
+                src_cid = edge.src[1]
+                prev_exit = max_any_exit_usd_per_token.get(src_cid, 0.0)
+                if edge.coarse_rate > prev_exit:
+                    max_any_exit_usd_per_token[src_cid] = edge.coarse_rate
+
+    ref_capital_usd = 500.0
+    required_final_usd = ref_capital_usd * (1.0 + min_coarse_net_spread_pct)
+
+    # 6. Bounded DFS from ANCHOR -> ANCHOR
     discovered: list[CandidatePath] = []
 
     def _dfs(
@@ -753,6 +829,7 @@ def discover_multihop_paths(
         hop_count: int,
         duration_s: int,
         non_hub_targets: set[str],
+        running_amt: float,
     ) -> None:
         for edge in adj.get(curr, ()):
             new_leg_count = len(edges_so_far) + 1
@@ -760,6 +837,8 @@ def discover_multihop_paths(
                 continue
             new_hop_count = hop_count + (1 if edge.kind in _TRANSFORM_KINDS else 0)
             if new_hop_count > max_transform_hops:
+                continue
+            if new_hop_count == max_transform_hops and edge.dst != _ANCHOR_NODE:
                 continue
             new_duration = duration_s + edge.estimated_seconds
             if new_duration > max_total_path_duration_s:
@@ -777,6 +856,17 @@ def discover_multihop_paths(
                 if prev.kind == "ONCHAIN_DEPOSIT" and edge.kind == "ONCHAIN_WITHDRAW":
                     if prev.chain_id == edge.chain_id:
                         continue
+
+            if edge.kind in _TRANSFORM_KINDS:
+                next_amt = running_amt * edge.coarse_rate
+            elif edge.kind == "ONCHAIN_WITHDRAW":
+                if running_amt < edge.min_amount_tokens:
+                    continue
+                next_amt = max(0.0, running_amt - edge.fixed_fee_tokens)
+            else:
+                next_amt = running_amt
+            if next_amt <= 0.0:
+                continue
 
             if edge.dst == _ANCHOR_NODE:
                 if new_hop_count < 2 or not edges_so_far:
@@ -868,11 +958,30 @@ def discover_multihop_paths(
                 continue
 
             next_cid = edge.dst[1]
-            new_non_hub = set(non_hub_targets)
-            if next_cid not in active_hub_ids and next_cid not in _USD_ANCHOR_SYMBOLS:
-                new_non_hub.add(next_cid)
-            if len(new_non_hub) > 1:
-                continue
+            if _enable_branch_and_bound:
+                rem_hops = max_transform_hops - new_hop_count
+                if rem_hops == 1:
+                    if next_amt * max_any_exit_usd_per_token.get(next_cid, 0.0) < required_final_usd - 1e-6:
+                        continue
+                elif rem_hops >= 2 and not has_missing_ref:
+                    next_ref = ref_usd_by_cid.get(next_cid, 0.0)
+                    if (
+                        next_ref > 0.0
+                        and (next_amt * next_ref) * (max_tx_gain ** rem_hops)
+                        < required_final_usd * 0.98
+                    ):
+                        continue
+
+            added_cid: str | None = None
+            if (
+                next_cid not in active_hub_ids
+                and next_cid not in _USD_ANCHOR_SYMBOLS
+                and next_cid not in non_hub_targets
+            ):
+                if len(non_hub_targets) >= 1:
+                    continue
+                non_hub_targets.add(next_cid)
+                added_cid = next_cid
 
             visited.add(edge.dst)
             edges_so_far.append(edge)
@@ -882,12 +991,15 @@ def discover_multihop_paths(
                 visited,
                 new_hop_count,
                 new_duration,
-                new_non_hub,
+                non_hub_targets,
+                next_amt,
             )
             edges_so_far.pop()
             visited.remove(edge.dst)
+            if added_cid is not None:
+                non_hub_targets.remove(added_cid)
 
-    _dfs(_ANCHOR_NODE, [], {_ANCHOR_NODE}, 0, 0, set())
+    _dfs(_ANCHOR_NODE, [], {_ANCHOR_NODE}, 0, 0, set(), ref_capital_usd)
 
     # Deduplicate per (target_canonical_id, entry_venue, exit_venue) and cap per target token
     discovered.sort(key=lambda p: (-_stage1_priority_score(p), -p.coarse_net_spread_pct))
