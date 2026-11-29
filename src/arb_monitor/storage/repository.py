@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -224,6 +225,133 @@ class DuckDBRepository:
             observed_buckets=observed_buckets,
             max_cycle_gap_s=max_cycle_gap_s,
         )
+
+    def query_route_stability_batch(
+        self,
+        routes: Sequence[tuple[str, str, str, float]],
+        now_ts: datetime,
+        *,
+        coarse_threshold_pct: float = 0.15,
+        max_cycle_gap_s: float = 300.0,
+    ) -> dict[tuple[str, str, str], StabilityMetrics]:
+        """Compute rolling 60m stability metrics for all candidate routes in a single DuckDB pass."""
+        if not routes:
+            return {}
+        now_utc = _normalize_utc(now_ts)
+        buffer_rows = self.sink.peek_coarse_quotes() if self.sink is not None else []
+        conn = self._open_table_connection(
+            "coarse_quotes",
+            COARSE_QUOTES_ARROW_SCHEMA,
+            buffer_rows,
+            min_dt=(now_utc - timedelta(hours=2)).date(),
+            max_dt=(now_utc + timedelta(days=1)).date(),
+        )
+        if conn is None:
+            return {
+                (cid, buy_v, sell_v): compute_stability_metrics(
+                    spread_series=[],
+                    now_ts=now_utc,
+                    buy_vol_15m_usd=0.0,
+                    sell_vol_15m_usd=0.0,
+                    optimal_size_usd=opt_usd,
+                    coarse_threshold_pct=coarse_threshold_pct,
+                    max_cycle_gap_s=max_cycle_gap_s,
+                )
+                for cid, buy_v, sell_v, opt_usd in routes
+            }
+
+        cids = sorted({cid for cid, _, _, _ in routes})
+        venues = sorted({v for _, b, s, _ in routes for v in (b, s)})
+        cid_placeholders = ", ".join("?" for _ in cids)
+        venue_placeholders = ", ".join("?" for _ in venues)
+        window_60m = now_utc - timedelta(minutes=60)
+        window_15m = now_utc - timedelta(minutes=15)
+
+        try:
+            bucket_rows = conn.execute(
+                f"""
+                SELECT
+                    canonical_id,
+                    venue_key,
+                    date_trunc('minute', ts) AS bucket_ts,
+                    arg_max(COALESCE(NULLIF(ask_usd, 0.0), price_usd),
+                            COALESCE(liquidity_usd, volume_24h_usd, 0.0)) AS eff_buy,
+                    arg_max(COALESCE(NULLIF(bid_usd, 0.0), price_usd),
+                            COALESCE(liquidity_usd, volume_24h_usd, 0.0)) AS eff_sell
+                FROM coarse_quotes
+                WHERE canonical_id IN ({cid_placeholders})
+                  AND venue_key IN ({venue_placeholders})
+                  AND ts >= ?
+                  AND ts <= ?
+                GROUP BY 1, 2, 3
+                """,
+                [*cids, *venues, window_60m, now_utc],
+            ).fetchall()
+
+            vol_rows = conn.execute(
+                f"""
+                SELECT
+                    canonical_id,
+                    venue_key,
+                    arg_max(COALESCE(vol_15m_usd, 0.0), ts) AS latest_vol_15m
+                FROM coarse_quotes
+                WHERE canonical_id IN ({cid_placeholders})
+                  AND venue_key IN ({venue_placeholders})
+                  AND ts >= ?
+                  AND ts <= ?
+                GROUP BY 1, 2
+                """,
+                [*cids, *venues, window_15m, now_utc],
+            ).fetchall()
+
+            observed_rows = conn.execute(
+                """
+                SELECT DISTINCT date_trunc('minute', ts) AS bucket_ts
+                FROM coarse_quotes
+                WHERE ts >= ?
+                  AND ts <= ?
+                ORDER BY bucket_ts ASC
+                """,
+                [window_60m, now_utc],
+            ).fetchall()
+        finally:
+            conn.close()
+
+        eff_by_key: dict[tuple[str, str], dict[datetime, tuple[float, float]]] = {}
+        for cid, vkey, bucket_ts, eff_buy, eff_sell in bucket_rows:
+            if bucket_ts is None or eff_buy is None or eff_sell is None:
+                continue
+            bts = _normalize_utc(bucket_ts)
+            eff_by_key.setdefault((str(cid), str(vkey)), {})[bts] = (
+                float(eff_buy),
+                float(eff_sell),
+            )
+
+        vol_map: dict[tuple[str, str], float] = {
+            (str(cid), str(vkey)): float(vol or 0.0) for cid, vkey, vol in vol_rows
+        }
+        observed_buckets = [_normalize_utc(row[0]) for row in observed_rows if row[0] is not None]
+
+        results: dict[tuple[str, str, str], StabilityMetrics] = {}
+        for cid, buy_v, sell_v, opt_usd in routes:
+            buy_map = eff_by_key.get((cid, buy_v), {})
+            sell_map = eff_by_key.get((cid, sell_v), {})
+            spread_series = [
+                (bts, (sell_map[bts][1] - buy_map[bts][0]) / buy_map[bts][0])
+                for bts in sorted(buy_map.keys() & sell_map.keys())
+                if buy_map[bts][0] > 0.0
+            ]
+            results[(cid, buy_v, sell_v)] = compute_stability_metrics(
+                spread_series=spread_series,
+                now_ts=now_utc,
+                buy_vol_15m_usd=vol_map.get((cid, buy_v), 0.0),
+                sell_vol_15m_usd=vol_map.get((cid, sell_v), 0.0),
+                optimal_size_usd=opt_usd,
+                coarse_threshold_pct=coarse_threshold_pct,
+                observed_buckets=observed_buckets,
+                max_cycle_gap_s=max_cycle_gap_s,
+            )
+        return results
 
     def query_recent_price_trajectory(
         self,

@@ -2579,6 +2579,7 @@ class MonitorPipeline:
             if c.hourly_withdraw_cap_usd is not None and c.hourly_withdraw_cap_usd > 0.0
         }
 
+        pre_sim_items: list[dict[str, Any]] = []
         for path in candidate_paths:
             withdraw_caps_on_path = [
                 venue_withdraw_caps[leg.venue]
@@ -2691,15 +2692,73 @@ class MonitorPipeline:
             buy_q, sell_q, buy_vkey, sell_vkey = self._resolve_target_quotes_for_path(
                 path, coarse_quotes
             )
-            stability = self.repo.query_route_stability(
-                canonical_id=path.target_canonical_id,
-                buy_venue=buy_vkey,
-                sell_venue=sell_vkey,
+            pre_sim_items.append(
+                {
+                    "path": path,
+                    "capacity": capacity,
+                    "latency_reason": latency_reason,
+                    "sim_infeasible_reasons": sim_infeasible_reasons,
+                    "optimal_sim": optimal_sim,
+                    "trial_sim": trial_sim,
+                    "trigger_spread_pct": trigger_spread_pct,
+                    "buy_q": buy_q,
+                    "sell_q": sell_q,
+                    "buy_vkey": buy_vkey,
+                    "sell_vkey": sell_vkey,
+                    "cap_restricted": cap_restricted,
+                }
+            )
+
+        batch_query_fn = getattr(self.repo, "query_route_stability_batch", None)
+        if callable(batch_query_fn):
+            stability_by_route = batch_query_fn(
+                [
+                    (
+                        item["path"].target_canonical_id,
+                        item["buy_vkey"],
+                        item["sell_vkey"],
+                        item["capacity"].optimal_size_usd,
+                    )
+                    for item in pre_sim_items
+                ],
                 now_ts=ts,
-                optimal_size_usd=capacity.optimal_size_usd,
                 coarse_threshold_pct=thresholds.coarse_spread_pct,
                 max_cycle_gap_s=thresholds.max_cycle_gap_s,
             )
+        else:
+            stability_by_route = {
+                (
+                    item["path"].target_canonical_id,
+                    item["buy_vkey"],
+                    item["sell_vkey"],
+                ): self.repo.query_route_stability(
+                    canonical_id=item["path"].target_canonical_id,
+                    buy_venue=item["buy_vkey"],
+                    sell_venue=item["sell_vkey"],
+                    now_ts=ts,
+                    optimal_size_usd=item["capacity"].optimal_size_usd,
+                    coarse_threshold_pct=thresholds.coarse_spread_pct,
+                    max_cycle_gap_s=thresholds.max_cycle_gap_s,
+                )
+                for item in pre_sim_items
+            }
+
+        for sim_item in pre_sim_items:
+            path = sim_item["path"]
+            capacity = sim_item["capacity"]
+            latency_reason = sim_item["latency_reason"]
+            sim_infeasible_reasons = sim_item["sim_infeasible_reasons"]
+            optimal_sim = sim_item["optimal_sim"]
+            trial_sim = sim_item["trial_sim"]
+            trigger_spread_pct = sim_item["trigger_spread_pct"]
+            buy_q = sim_item["buy_q"]
+            sell_q = sim_item["sell_q"]
+            buy_vkey = sim_item["buy_vkey"]
+            sell_vkey = sim_item["sell_vkey"]
+            cap_restricted = sim_item["cap_restricted"]
+            stability = stability_by_route[
+                (path.target_canonical_id, buy_vkey, sell_vkey)
+            ]
 
             buy_vol_15m = stability.bilateral_turnover_15m_usd[0]
             sell_vol_15m = stability.bilateral_turnover_15m_usd[1]
