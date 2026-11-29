@@ -401,6 +401,7 @@ class MonitorPipeline:
         self._dex_whitelist_refreshed_at: datetime | None = None
         self._dex_whitelist_refreshed_at_by_chain: dict[str, datetime] = {}
         self._pending_discovery_chains: set[str] = set()
+        self._last_failed_dex_chains: set[str] = set()
         self._dex_whitelist_mappings_sig: tuple[int, str | None, str | None] | None = None
         self._cycle_count = 0
         self._last_cycle_was_discovery = False
@@ -1173,14 +1174,18 @@ class MonitorPipeline:
         discovery_chains = set(self._pending_discovery_chains)
         if not discovery_chains:
             discovery_chains = {m.chain_id for m in reachable_dex}
+        effective_discovery = discovery_chains - self._last_failed_dex_chains
+        if not effective_discovery:
+            self._pending_discovery_chains = set()
+            return
 
         cex_overlap_cids: set[str] = {cid for cid, _ in cex_overlap}
         prev_active = self._dex_active_whitelist or set()
         active: set[tuple[str, str]] = {
-            item for item in prev_active if item[0] not in discovery_chains
+            item for item in prev_active if item[0] not in effective_discovery
         }
         for m in reachable_dex:
-            if m.chain_id not in discovery_chains:
+            if m.chain_id not in effective_discovery:
                 continue
             liq_chains = liquid_chains_by_canonical.get(m.canonical_id)
             if not liq_chains or m.chain_id not in liq_chains:
@@ -1194,7 +1199,7 @@ class MonitorPipeline:
 
         self._dex_active_whitelist = active
         self._dex_whitelist_refreshed_at = now_ts
-        for cid in discovery_chains:
+        for cid in effective_discovery:
             self._dex_whitelist_refreshed_at_by_chain[cid] = now_ts
         self._pending_discovery_chains = set()
         self._logger.info(
@@ -1202,16 +1207,20 @@ class MonitorPipeline:
             total_dex=sum(1 for m in self.mappings if m.venue_type == "DEX"),
             reachable_dex=len(reachable_dex),
             active_dex=len(active),
-            refreshed_chains=sorted(discovery_chains),
+            refreshed_chains=sorted(effective_discovery),
         )
 
     async def _collect_stage1_quotes(self, now_ts: datetime) -> list[CoarseQuote]:
         self._last_transport_failed_sources = []
+        self._last_failed_dex_chains = set()
         for cex_col in self.cex_collectors:
             if hasattr(cex_col, "last_error_was_transport"):
                 cex_col.last_error_was_transport = False
-        if self.dex_screener is not None and hasattr(self.dex_screener, "last_error_was_transport"):
-            self.dex_screener.last_error_was_transport = False
+        if self.dex_screener is not None:
+            if hasattr(self.dex_screener, "last_error_was_transport"):
+                self.dex_screener.last_error_was_transport = False
+            if hasattr(self.dex_screener, "last_failed_chains"):
+                self.dex_screener.last_failed_chains.clear()
 
         tasks: list[tuple[str, Awaitable[list[CoarseQuote]]]] = []
         for collector in self.cex_collectors:
@@ -1245,9 +1254,12 @@ class MonitorPipeline:
         results = await asyncio.gather(*(coro for _, coro in tasks), return_exceptions=True)
         quotes: list[CoarseQuote] = []
         transport_failed: set[str] = set()
+        failed_dex_chains: set[str] = set()
         for (label, _), res in zip(tasks, results):
             if isinstance(res, BaseException):
                 self._current_cycle_error_count += 1
+                if label.startswith("dexscreener:"):
+                    failed_dex_chains.add(label.split(":", 1)[1])
                 if isinstance(res, (asyncio.TimeoutError, httpx.TransportError, OSError)):
                     source_name = "dexscreener" if label.startswith("dexscreener:") else label.split(":", 1)[-1]
                     transport_failed.add(source_name)
@@ -1265,6 +1277,13 @@ class MonitorPipeline:
                 transport_failed.add(cex_col.cfg.id)
         if getattr(self.dex_screener, "last_error_was_transport", False):
             transport_failed.add("dexscreener")
+        failed_dex_chains.update(getattr(self.dex_screener, "last_failed_chains", set()))
+        get_parts = getattr(self.dex_screener, "get_open_partitions", None)
+        if callable(get_parts):
+            for part in get_parts():
+                if part.startswith("dexscreener:"):
+                    failed_dex_chains.add(part.split(":", 1)[1])
+        self._last_failed_dex_chains = failed_dex_chains
         self._last_transport_failed_sources = sorted(transport_failed)
 
         dex_task_count = sum(1 for label, _ in tasks if label.startswith("dexscreener:"))

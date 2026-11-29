@@ -56,6 +56,7 @@ class DexScreenerCollector(AbstractBaseCollector):
             owns_client=owns_client,
         )
         self.base_url = base_url.rstrip("/")
+        self.last_failed_chains: set[str] = set()
 
     async def fetch_pool_quotes(
         self,
@@ -107,6 +108,10 @@ class DexScreenerCollector(AbstractBaseCollector):
                 )
 
         payloads = await asyncio.gather(*[_fetch_chunk(chunk) for chunk in chunks])
+        if chunks and all(p is None for p in payloads):
+            self.last_failed_chains.add(chain_info.chain_id)
+        else:
+            self.last_failed_chains.discard(chain_info.chain_id)
 
         quotes: list[CoarseQuote] = []
         for payload in payloads:
