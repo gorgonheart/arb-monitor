@@ -226,17 +226,17 @@ class DuckDBRepository:
             max_cycle_gap_s=max_cycle_gap_s,
         )
 
-    def query_route_stability_batch(
+    def query_route_stability_batch_list(
         self,
         routes: Sequence[tuple[str, str, str, float]],
         now_ts: datetime,
         *,
         coarse_threshold_pct: float = 0.15,
         max_cycle_gap_s: float = 300.0,
-    ) -> dict[tuple[str, str, str], StabilityMetrics]:
-        """Compute rolling 60m stability metrics for all candidate routes in a single DuckDB pass."""
+    ) -> list[StabilityMetrics]:
+        """Compute rolling 60m stability metrics per route tuple in exact input order."""
         if not routes:
-            return {}
+            return []
         now_utc = _normalize_utc(now_ts)
         buffer_rows = self.sink.peek_coarse_quotes() if self.sink is not None else []
         conn = self._open_table_connection(
@@ -247,8 +247,8 @@ class DuckDBRepository:
             max_dt=(now_utc + timedelta(days=1)).date(),
         )
         if conn is None:
-            return {
-                (cid, buy_v, sell_v): compute_stability_metrics(
+            return [
+                compute_stability_metrics(
                     spread_series=[],
                     now_ts=now_utc,
                     buy_vol_15m_usd=0.0,
@@ -257,8 +257,8 @@ class DuckDBRepository:
                     coarse_threshold_pct=coarse_threshold_pct,
                     max_cycle_gap_s=max_cycle_gap_s,
                 )
-                for cid, buy_v, sell_v, opt_usd in routes
-            }
+                for _cid, _buy_v, _sell_v, opt_usd in routes
+            ]
 
         cids = sorted({cid for cid, _, _, _ in routes})
         venues = sorted({v for _, b, s, _ in routes for v in (b, s)})
@@ -332,7 +332,7 @@ class DuckDBRepository:
         }
         observed_buckets = [_normalize_utc(row[0]) for row in observed_rows if row[0] is not None]
 
-        results: dict[tuple[str, str, str], StabilityMetrics] = {}
+        results: list[StabilityMetrics] = []
         for cid, buy_v, sell_v, opt_usd in routes:
             buy_map = eff_by_key.get((cid, buy_v), {})
             sell_map = eff_by_key.get((cid, sell_v), {})
@@ -341,17 +341,39 @@ class DuckDBRepository:
                 for bts in sorted(buy_map.keys() & sell_map.keys())
                 if buy_map[bts][0] > 0.0
             ]
-            results[(cid, buy_v, sell_v)] = compute_stability_metrics(
-                spread_series=spread_series,
-                now_ts=now_utc,
-                buy_vol_15m_usd=vol_map.get((cid, buy_v), 0.0),
-                sell_vol_15m_usd=vol_map.get((cid, sell_v), 0.0),
-                optimal_size_usd=opt_usd,
-                coarse_threshold_pct=coarse_threshold_pct,
-                observed_buckets=observed_buckets,
-                max_cycle_gap_s=max_cycle_gap_s,
+            results.append(
+                compute_stability_metrics(
+                    spread_series=spread_series,
+                    now_ts=now_utc,
+                    buy_vol_15m_usd=vol_map.get((cid, buy_v), 0.0),
+                    sell_vol_15m_usd=vol_map.get((cid, sell_v), 0.0),
+                    optimal_size_usd=opt_usd,
+                    coarse_threshold_pct=coarse_threshold_pct,
+                    observed_buckets=observed_buckets,
+                    max_cycle_gap_s=max_cycle_gap_s,
+                )
             )
         return results
+
+    def query_route_stability_batch(
+        self,
+        routes: Sequence[tuple[str, str, str, float]],
+        now_ts: datetime,
+        *,
+        coarse_threshold_pct: float = 0.15,
+        max_cycle_gap_s: float = 300.0,
+    ) -> dict[tuple[str, str, str], StabilityMetrics]:
+        """Compute rolling 60m stability metrics for candidate routes keyed by (cid, buy, sell)."""
+        metrics_list = self.query_route_stability_batch_list(
+            routes,
+            now_ts,
+            coarse_threshold_pct=coarse_threshold_pct,
+            max_cycle_gap_s=max_cycle_gap_s,
+        )
+        return {
+            (cid, buy_v, sell_v): metric
+            for (cid, buy_v, sell_v, _opt_usd), metric in zip(routes, metrics_list)
+        }
 
     def query_recent_price_trajectory(
         self,

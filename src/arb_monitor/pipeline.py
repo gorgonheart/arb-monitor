@@ -12,6 +12,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import ccxt
 import httpx
 import structlog
 from pydantic import BaseModel, Field
@@ -83,7 +84,7 @@ from arb_monitor.state import AnomalyFSM, RouteKey
 from arb_monitor.storage import BufferedParquetSink, DuckDBRepository
 from arb_monitor.storage.sink import write_handoff_snapshot
 
-_USD_STABLES = frozenset({"USDT", "USDC", "USD", "FDUSD"})
+_USD_STABLES = frozenset({"USDT", "USDC", "USD", "FDUSD", "USDD"})
 _DEFAULT_QUOTE_PRIORITY = ("USDT", "USDC", "USD", "FDUSD", "BTC", "ETH", "SOL", "BNB")
 # Backoff before retrying a Stage 0 rebuild that lost an enabled CEX venue (CoinGecko 429).
 _MAPPING_RETRY_MINUTES = 15.0
@@ -400,6 +401,7 @@ class MonitorPipeline:
         self._dex_active_whitelist: set[tuple[str, str]] | None = None
         self._dex_whitelist_refreshed_at: datetime | None = None
         self._dex_whitelist_refreshed_at_by_chain: dict[str, datetime] = {}
+        self._dex_discovery_retry_after_by_chain: dict[str, datetime] = {}
         self._pending_discovery_chains: set[str] = set()
         self._last_failed_dex_chains: set[str] = set()
         self._dex_whitelist_mappings_sig: tuple[int, str | None, str | None] | None = None
@@ -480,6 +482,7 @@ class MonitorPipeline:
             zerox_api_key=settings.aggregators.zerox_api_key,
             oneinch_api_key=settings.aggregators.oneinch_api_key,
             lifi_api_key=settings.aggregators.lifi_api_key,
+            trongrid_api_key=settings.aggregators.trongrid_api_key,
             enable_kyberswap=settings.aggregators.enable_kyberswap,
             proxy=proxies.get("dex_quote")
             or proxies.get("jupiter")
@@ -1085,6 +1088,7 @@ class MonitorPipeline:
             self._dex_active_whitelist = None
             self._dex_whitelist_refreshed_at = None
             self._dex_whitelist_refreshed_at_by_chain = {}
+            self._dex_discovery_retry_after_by_chain = {}
             self._dex_whitelist_mappings_sig = sig
 
         present_chains = {m.chain_id for m in reachable}
@@ -1109,6 +1113,9 @@ class MonitorPipeline:
         epoch = datetime.min.replace(tzinfo=timezone.utc)
         due_candidates: list[tuple[datetime, int, str]] = []
         for idx, cid in enumerate(ordered_chains):
+            retry_after = self._dex_discovery_retry_after_by_chain.get(cid)
+            if retry_after is not None and now_ts < retry_after:
+                continue
             last_ref = self._dex_whitelist_refreshed_at_by_chain.get(cid)
             if last_ref is None or (now_ts - last_ref) >= timedelta(minutes=refresh_minutes):
                 due_candidates.append((last_ref or epoch, idx, cid))
@@ -1174,7 +1181,15 @@ class MonitorPipeline:
         discovery_chains = set(self._pending_discovery_chains)
         if not discovery_chains:
             discovery_chains = {m.chain_id for m in reachable_dex}
+        failed_discovery = discovery_chains & self._last_failed_dex_chains
+        retry_minutes = max(0.0, self.settings.scheduler.failed_discovery_retry_minutes)
+        if retry_minutes > 0.0:
+            retry_until = now_ts + timedelta(minutes=retry_minutes)
+            for cid in failed_discovery:
+                self._dex_discovery_retry_after_by_chain[cid] = retry_until
         effective_discovery = discovery_chains - self._last_failed_dex_chains
+        for cid in effective_discovery:
+            self._dex_discovery_retry_after_by_chain.pop(cid, None)
         if not effective_discovery:
             self._pending_discovery_chains = set()
             return
@@ -1214,10 +1229,16 @@ class MonitorPipeline:
         self._last_transport_failed_sources = []
         self._last_failed_dex_chains = set()
         for cex_col in self.cex_collectors:
-            if hasattr(cex_col, "last_error_was_transport"):
+            reset_transport = getattr(cex_col, "reset_transport_error_flag", None)
+            if callable(reset_transport):
+                reset_transport()
+            elif hasattr(cex_col, "last_error_was_transport"):
                 cex_col.last_error_was_transport = False
         if self.dex_screener is not None:
-            if hasattr(self.dex_screener, "last_error_was_transport"):
+            reset_transport = getattr(self.dex_screener, "reset_transport_error_flag", None)
+            if callable(reset_transport):
+                reset_transport()
+            elif hasattr(self.dex_screener, "last_error_was_transport"):
                 self.dex_screener.last_error_was_transport = False
             if hasattr(self.dex_screener, "last_failed_chains"):
                 self.dex_screener.last_failed_chains.clear()
@@ -1260,7 +1281,10 @@ class MonitorPipeline:
                 self._current_cycle_error_count += 1
                 if label.startswith("dexscreener:"):
                     failed_dex_chains.add(label.split(":", 1)[1])
-                if isinstance(res, (asyncio.TimeoutError, httpx.TransportError, OSError)):
+                if isinstance(
+                    res,
+                    (asyncio.TimeoutError, httpx.TransportError, ccxt.NetworkError, OSError),
+                ):
                     source_name = "dexscreener" if label.startswith("dexscreener:") else label.split(":", 1)[-1]
                     transport_failed.add(source_name)
                 self._logger.warning(
@@ -1273,9 +1297,13 @@ class MonitorPipeline:
             quotes.extend(res)
 
         for cex_col in self.cex_collectors:
-            if getattr(cex_col, "last_error_was_transport", False):
+            if getattr(cex_col, "had_transport_error_since_reset", False) or getattr(
+                cex_col, "last_error_was_transport", False
+            ):
                 transport_failed.add(cex_col.cfg.id)
-        if getattr(self.dex_screener, "last_error_was_transport", False):
+        if getattr(self.dex_screener, "had_transport_error_since_reset", False) or getattr(
+            self.dex_screener, "last_error_was_transport", False
+        ):
             transport_failed.add("dexscreener")
         failed_dex_chains.update(getattr(self.dex_screener, "last_failed_chains", set()))
         get_parts = getattr(self.dex_screener, "get_open_partitions", None)
@@ -2799,29 +2827,44 @@ class MonitorPipeline:
                 }
             )
 
+        batch_list_fn = getattr(self.repo, "query_route_stability_batch_list", None)
         batch_query_fn = getattr(self.repo, "query_route_stability_batch", None)
-        if callable(batch_query_fn):
-            stability_by_route = batch_query_fn(
-                [
-                    (
-                        item["path"].target_canonical_id,
-                        item["buy_vkey"],
-                        item["sell_vkey"],
-                        item["capacity"].optimal_size_usd,
-                    )
-                    for item in pre_sim_items
-                ],
+        batch_routes = [
+            (
+                item["path"].target_canonical_id,
+                item["buy_vkey"],
+                item["sell_vkey"],
+                item["capacity"].optimal_size_usd,
+            )
+            for item in pre_sim_items
+        ]
+        if callable(batch_list_fn):
+            stability_list = batch_list_fn(
+                batch_routes,
                 now_ts=ts,
                 coarse_threshold_pct=thresholds.coarse_spread_pct,
                 max_cycle_gap_s=thresholds.max_cycle_gap_s,
             )
+        elif callable(batch_query_fn):
+            stability_by_route = batch_query_fn(
+                batch_routes,
+                now_ts=ts,
+                coarse_threshold_pct=thresholds.coarse_spread_pct,
+                max_cycle_gap_s=thresholds.max_cycle_gap_s,
+            )
+            stability_list = [
+                stability_by_route[
+                    (
+                        item["path"].target_canonical_id,
+                        item["buy_vkey"],
+                        item["sell_vkey"],
+                    )
+                ]
+                for item in pre_sim_items
+            ]
         else:
-            stability_by_route = {
-                (
-                    item["path"].target_canonical_id,
-                    item["buy_vkey"],
-                    item["sell_vkey"],
-                ): self.repo.query_route_stability(
+            stability_list = [
+                self.repo.query_route_stability(
                     canonical_id=item["path"].target_canonical_id,
                     buy_venue=item["buy_vkey"],
                     sell_venue=item["sell_vkey"],
@@ -2831,9 +2874,9 @@ class MonitorPipeline:
                     max_cycle_gap_s=thresholds.max_cycle_gap_s,
                 )
                 for item in pre_sim_items
-            }
+            ]
 
-        for sim_item in pre_sim_items:
+        for idx, sim_item in enumerate(pre_sim_items):
             path = sim_item["path"]
             capacity = sim_item["capacity"]
             latency_reason = sim_item["latency_reason"]
@@ -2846,9 +2889,7 @@ class MonitorPipeline:
             buy_vkey = sim_item["buy_vkey"]
             sell_vkey = sim_item["sell_vkey"]
             cap_restricted = sim_item["cap_restricted"]
-            stability = stability_by_route[
-                (path.target_canonical_id, buy_vkey, sell_vkey)
-            ]
+            stability = stability_list[idx]
 
             buy_vol_15m = stability.bilateral_turnover_15m_usd[0]
             sell_vol_15m = stability.bilateral_turnover_15m_usd[1]
@@ -3343,6 +3384,9 @@ class MonitorPipeline:
                         summaries.append(summary)
                         break
                     await self.connectivity_guard.wait_until_online(stop_deadline_mono=deadline)
+                    if not getattr(self.connectivity_guard, "last_wait_recovered", True):
+                        self._logger.warning("network_offline_pause_deadline_reached")
+                        break
                     self.reset_all_breakers()
                     self._logger.info("network_connectivity_restored")
                     continue

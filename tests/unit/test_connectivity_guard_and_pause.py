@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -8,6 +9,7 @@ import httpx
 import pytest
 
 from arb_monitor.ai import AIAnalyst
+from arb_monitor.collectors.base import AbstractBaseCollector
 from arb_monitor.collectors.cex_ccxt import CEXCollector
 from arb_monitor.collectors.dex_quote import DexQuoteCollector
 from arb_monitor.collectors.dex_screener import DexScreenerCollector
@@ -259,3 +261,160 @@ async def test_pipeline_offline_disconnect_pauses_without_recording_error_teleme
     report = generate_shadow_run_report(tmp_path, hours=24.0)
     assert report.error_cycles == 0
     assert report.error_cycle_ratio == pytest.approx(0.0)
+
+
+@pytest.mark.asyncio
+async def test_sticky_transport_flag_survives_trailing_404_and_proxy_502_triggers_transport_flag() -> None:
+    mode = {"step": "connect_err"}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if mode["step"] == "connect_err":
+            raise httpx.ConnectError("network down", request=request)
+        if mode["step"] == "404":
+            return httpx.Response(404, json={"error": "not_found"})
+        if mode["step"] == "502":
+            return httpx.Response(502, json={"error": "bad_gateway"})
+        return httpx.Response(200, json={"ok": True})
+
+    proxied = AbstractBaseCollector(
+        name="proxied",
+        proxy="http://127.0.0.1:7890",
+        rate_limit_rps=100.0,
+        max_retries=0,
+        failure_threshold=10,
+        client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
+        owns_client=True,
+    )
+    direct = AbstractBaseCollector(
+        name="direct",
+        proxy=None,
+        rate_limit_rps=100.0,
+        max_retries=0,
+        failure_threshold=10,
+        client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
+        owns_client=True,
+    )
+    try:
+        # (a) ConnectError followed by 404 keeps sticky flag True until explicitly reset
+        mode["step"] = "connect_err"
+        await proxied._get_json("op1", "https://example.invalid/1")
+        assert proxied.had_transport_error_since_reset is True
+        mode["step"] = "404"
+        await proxied._get_json("op2", "https://example.invalid/2")
+        assert proxied.last_error_was_transport is False
+        assert proxied.had_transport_error_since_reset is True
+
+        proxied.reset_transport_error_flag()
+        assert proxied.had_transport_error_since_reset is False
+
+        # (b) Proxy 502 triggers sticky transport flag when proxy is configured
+        mode["step"] = "502"
+        await proxied._get_json("op3", "https://example.invalid/3")
+        assert proxied.had_transport_error_since_reset is True
+
+        # (c) Direct (proxy=None) 502 does NOT trigger connectivity transport flag
+        await direct._get_json("op4", "https://example.invalid/4")
+        assert direct.had_transport_error_since_reset is False
+    finally:
+        await proxied.close()
+        await direct.close()
+
+
+@pytest.mark.asyncio
+async def test_connectivity_guard_deadline_expiry_sets_last_wait_recovered_false_and_breaks_run_loop(
+    tmp_path: Path,
+) -> None:
+    async def _always_down(_url: str) -> bool:
+        return False
+
+    async def _noop_sleep(_secs: float) -> None:
+        return None
+
+    guard = ConnectivityGuard(
+        OpsHealthConfig(network_probe_urls=["https://probe.invalid"]),
+        probe_fn=_always_down,
+        sleep_fn=_noop_sleep,
+    )
+    await guard.wait_until_online(stop_deadline_mono=time.monotonic() - 1.0)
+    assert guard.last_wait_recovered is False
+
+    settings = AppSettings(
+        cexs=[CEXVenueConfig(id="binance", ccxt_id="binance", enabled=True)],
+        enabled_chains=["eip155:8453"],
+    )
+    settings.storage.data_dir = str(tmp_path)
+    settings.scheduler.poll_interval_s = 0.0
+    settings.scheduler.dex_whitelist_mode = "all"
+    settings.ops.offline_backoff_initial_s = 0.05
+    settings.ops.offline_backoff_max_s = 0.05
+
+    class _OfflineBinance:
+        async def fetch_tickers(self) -> dict[str, Any]:
+            raise httpx.ConnectError("down")
+
+        async def close(self) -> None:
+            return None
+
+    def _offline_dex(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("down", request=request)
+
+    sink = BufferedParquetSink(base_dir=tmp_path)
+    repo = DuckDBRepository(base_dir=tmp_path, sink=sink)
+    pipeline = MonitorPipeline(
+        settings=settings,
+        chain_registry=CHAIN_REGISTRY,
+        cex_collectors=[CEXCollector(settings.cexs[0], exchange_client=_OfflineBinance(), max_retries=0)],
+        dex_screener=DexScreenerCollector(
+            client=httpx.AsyncClient(transport=httpx.MockTransport(_offline_dex)),
+            owns_client=True,
+            max_retries=0,
+        ),
+        dex_quote=DexQuoteCollector(
+            client=httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(404))),
+            owns_client=True,
+        ),
+        bridge_collector=LifiBridgeCollector(
+            client=httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(404))),
+            owns_client=True,
+        ),
+        goplus_collector=GoPlusSecurityCollector(
+            client=httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"result": {}}))),
+            owns_client=True,
+        ),
+        sink=sink,
+        repo=repo,
+        fsm=AnomalyFSM(),
+        ai_analyst=AIAnalyst(LLMConfig(enabled=False)),
+        webhook_notifier=WebhookNotifier(WebhookConfig()),
+        connectivity_guard=guard,
+    )
+    pipeline.mappings = [
+        VenueAssetMapping(
+            canonical_id="tok",
+            venue_type="CEX",
+            venue_name="binance",
+            venue_symbol="TOK/USDT",
+            base_symbol="TOK",
+            chain_id="eip155:8453",
+            contract_address="0x1111111111111111111111111111111111111111",
+        ),
+        VenueAssetMapping(
+            canonical_id="tok",
+            venue_type="DEX",
+            venue_name="onchain",
+            venue_symbol="TOK",
+            base_symbol="TOK",
+            chain_id="eip155:8453",
+            contract_address="0x1111111111111111111111111111111111111111",
+        ),
+    ]
+    pipeline._last_mapping_refresh = datetime.now(timezone.utc)
+    pipeline._last_incremental_refresh = datetime.now(timezone.utc)
+
+    try:
+        summaries = await pipeline.run_loop(max_duration_s=0.01)
+    finally:
+        await pipeline.close()
+
+    assert summaries == []
+    assert guard.last_wait_recovered is False

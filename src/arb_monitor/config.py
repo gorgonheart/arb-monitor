@@ -150,6 +150,7 @@ class SchedulerConfig(BaseModel):
     goplus_cache_ttl_s: float = 3600.0
     max_discovery_chains_per_cycle: int = 3
     graph_thread_offload_min_quotes: int = 500
+    failed_discovery_retry_minutes: float = 10.0
 
 
 class ConsoleConfig(BaseModel):
@@ -167,6 +168,7 @@ class AggregatorsConfig(BaseModel):
     oneinch_api_key: str | None = None
     lifi_api_key: str | None = None
     coingecko_api_key: str | None = None
+    trongrid_api_key: str | None = None
     enable_kyberswap: bool = True
 
 

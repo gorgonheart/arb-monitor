@@ -40,6 +40,7 @@ class ConnectivityGuard:
         self.proxy = proxy
         self._probe_fn = probe_fn
         self._sleep_fn = sleep_fn
+        self.last_wait_recovered: bool = False
         self._logger = structlog.get_logger().bind(component="connectivity_guard")
 
     async def _default_probe(self, url: str) -> bool:
@@ -52,6 +53,7 @@ class ConnectivityGuard:
 
     async def wait_until_online(self, *, stop_deadline_mono: float | None = None) -> float:
         """Probe configured URLs with exponential backoff until online or deadline expires."""
+        self.last_wait_recovered = False
         started = time.monotonic()
         urls = [u.strip() for u in self.config.network_probe_urls if u and u.strip()]
         if not urls:
@@ -72,6 +74,7 @@ class ConnectivityGuard:
                 except Exception:
                     ok = False
                 if ok:
+                    self.last_wait_recovered = True
                     return time.monotonic() - started
 
             sleep_s = backoff

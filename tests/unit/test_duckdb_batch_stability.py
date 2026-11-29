@@ -122,3 +122,44 @@ async def test_query_route_stability_batch_opens_one_connection_and_matches_sing
             max_cycle_gap_s=300.0,
         )
         assert batch_res[(cid, buy_v, sell_v)] == single
+
+
+@pytest.mark.asyncio
+async def test_query_route_stability_batch_list_preserves_distinct_optimal_sizes_for_same_route(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sink = BufferedParquetSink(base_dir=tmp_path, max_rows=10_000)
+    repo = DuckDBRepository(base_dir=tmp_path, sink=sink)
+    quotes = [
+        _q(NOW - timedelta(minutes=2), "tok-dup", "DUP", "binance", 10.0, vol15m=10_000.0),
+        _q(NOW - timedelta(minutes=2), "tok-dup", "DUP", "raydium:solana:mainnet", 10.4, vol15m=1_000.0),
+        _q(NOW - timedelta(minutes=1), "tok-dup", "DUP", "binance", 10.0, vol15m=10_000.0),
+        _q(NOW - timedelta(minutes=1), "tok-dup", "DUP", "raydium:solana:mainnet", 10.4, vol15m=1_000.0),
+    ]
+    await sink.enqueue_coarse_quotes(quotes)
+
+    orig_open = repo._open_table_connection
+    open_calls = 0
+
+    def _spy_open(*args, **kwargs):  # type: ignore[no-untyped-def]
+        nonlocal open_calls
+        open_calls += 1
+        return orig_open(*args, **kwargs)
+
+    monkeypatch.setattr(repo, "_open_table_connection", _spy_open)
+
+    routes = [
+        ("tok-dup", "binance", "raydium:solana:mainnet", 5000.0),
+        ("tok-dup", "binance", "raydium:solana:mainnet", 0.0),
+    ]
+    res = repo.query_route_stability_batch_list(
+        routes,
+        now_ts=NOW,
+        coarse_threshold_pct=0.15,
+        max_cycle_gap_s=300.0,
+    )
+    assert open_calls == 1
+    assert len(res) == 2
+    assert res[0].low_sell_turnover_warning is True
+    assert res[1].low_sell_turnover_warning is False

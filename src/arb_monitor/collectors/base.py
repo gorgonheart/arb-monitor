@@ -64,6 +64,18 @@ def _should_record_breaker_failure(exc: BaseException) -> bool:
     return True
 
 
+def _is_connectivity_transport_error(exc: BaseException, *, has_proxy: bool = False) -> bool:
+    """Return True for network/transport failures or proxy 502/504 gateway drops."""
+    if isinstance(exc, (asyncio.TimeoutError, httpx.TransportError, ccxt.NetworkError, OSError)):
+        return True
+    if has_proxy:
+        if isinstance(exc, CollectorHttpError):
+            return exc.status_code in {502, 504}
+        if isinstance(exc, httpx.HTTPStatusError):
+            return exc.response.status_code in {502, 504}
+    return False
+
+
 class CircuitBreaker:
     """Simple consecutive-failure circuit breaker with timed recovery."""
 
@@ -138,6 +150,7 @@ class AbstractBaseCollector:
         self._partition_breakers: dict[str, CircuitBreaker] = {}
         self._partition_limiters: dict[str, AsyncLimiter] = {}
         self.last_error_was_transport: bool = False
+        self.had_transport_error_since_reset: bool = False
         self._logger = structlog.get_logger().bind(collector=name)
         self._client = client
         self._owns_client = (client is None) if owns_client is None else owns_client
@@ -177,12 +190,17 @@ class AbstractBaseCollector:
             open_parts.append(self.name)
         return open_parts
 
+    def reset_transport_error_flag(self) -> None:
+        """Clear both instantaneous and cycle-sticky transport failure flags."""
+        self.last_error_was_transport = False
+        self.had_transport_error_since_reset = False
+
     def reset_breakers(self) -> None:
-        """Reset default and per-partition circuit breakers plus transport error flag."""
+        """Reset default and per-partition circuit breakers plus transport error flags."""
         self.circuit_breaker.reset()
         for breaker in self._partition_breakers.values():
             breaker.reset()
-        self.last_error_was_transport = False
+        self.reset_transport_error_flag()
 
     def create_httpx_client(self, headers: dict[str, str] | None = None) -> httpx.AsyncClient:
         """Create an httpx.AsyncClient configured with the collector proxy and timeout."""
@@ -234,9 +252,13 @@ class AbstractBaseCollector:
             breaker.record_success()
             return result
         except Exception as exc:
-            self.last_error_was_transport = isinstance(
-                exc, (asyncio.TimeoutError, httpx.TransportError, ccxt.NetworkError)
+            is_conn_err = _is_connectivity_transport_error(
+                exc,
+                has_proxy=bool(self.proxy and self.proxy.strip()),
             )
+            self.last_error_was_transport = is_conn_err
+            if is_conn_err:
+                self.had_transport_error_since_reset = True
             if _should_record_breaker_failure(exc):
                 breaker.record_failure()
                 self._logger.warning(

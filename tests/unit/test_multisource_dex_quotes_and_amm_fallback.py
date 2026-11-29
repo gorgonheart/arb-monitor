@@ -16,7 +16,14 @@ from arb_monitor.engine.edge_cache import build_amm_reserve_fallback_ladder
 from arb_monitor.engine.multihop_sim import ResolvedEdgeData, simulate_multihop_path
 from arb_monitor.engine.scoring import score_and_classify_candidate
 from arb_monitor.mapping.chain_normalizer import ChainRegistry
+from arb_monitor.models.alert import SecurityReport
 from arb_monitor.models.analysis import CapacityProfile, SpreadSimulation, StabilityMetrics
+from arb_monitor.models.market import (
+    DexQuoteLadder,
+    DexQuoteTier,
+    OrderBookLevel,
+    OrderBookSnapshot,
+)
 from arb_monitor.models.path import CandidatePath, PathLegSpec
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -294,3 +301,134 @@ async def test_cex_orderbook_and_vol15m_run_concurrently() -> None:
     assert usd_book is not None and raw_book is not None
     assert vol15m == pytest.approx(500.0)
     assert elapsed < 0.25
+
+
+@pytest.mark.asyncio
+async def test_trongrid_sunswap_sends_api_key_header_when_configured_and_omits_when_none() -> None:
+    tron_chain = CHAIN_REGISTRY.get_chain("tron:mainnet")
+    assert tron_chain is not None
+    tok = "TLa2f6VPqDgRE67v1736s7bJ8Ray5wYjU7"
+    seen_headers: list[dict[str, str]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append({k.lower(): v for k, v in request.headers.items()})
+        return httpx.Response(
+            200,
+            json={
+                "result": {"result": True},
+                "constant_result": [_encode_uint256_array([100_000_000, 200_000_000])],
+            },
+        )
+
+    col_keyed = DexQuoteCollector(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
+        owns_client=True,
+        rate_limit_rps=100.0,
+        max_retries=0,
+        trongrid_api_key="test-trongrid-secret-key",
+    )
+    col_keyless = DexQuoteCollector(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
+        owns_client=True,
+        rate_limit_rps=100.0,
+        max_retries=0,
+        trongrid_api_key=None,
+    )
+    try:
+        await col_keyed.fetch_buy_ladder(tron_chain, tok, 6, anchor_sizes_usd=[100.0])
+        assert len(seen_headers) >= 1
+        assert all(h.get("tron-pro-api-key") == "test-trongrid-secret-key" for h in seen_headers)
+
+        seen_headers.clear()
+        await col_keyless.fetch_buy_ladder(tron_chain, tok, 6, anchor_sizes_usd=[100.0])
+        assert len(seen_headers) >= 1
+        assert all("tron-pro-api-key" not in h for h in seen_headers)
+    finally:
+        await col_keyed.close()
+        await col_keyless.close()
+
+
+def test_multihop_sim_treats_usdd_as_usd_stable_for_cex_book_and_tax_exemption() -> None:
+    now = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
+    usdd_contract = "TPYmHEhy5n8TCEfYGqW2rPxsghSfzghPDn"
+    tok_contract = "TLa2f6VPqDgRE67v1736s7bJ8Ray5wYjU7"
+    path = CandidatePath(
+        ts=now,
+        target_canonical_id="tron-tok",
+        target_symbol="TOK",
+        route_type="CEX_DEX",
+        path_signature="CEX(binance:TOK/USDD)->DEX(sunswap:TOK->USDD)",
+        path_summary="CEX(binance:TOK/USDD)->DEX(sunswap:TOK->USDD)",
+        legs=[
+            PathLegSpec(
+                step=1,
+                kind="CEX_SPOT_BUY",
+                venue="binance",
+                pair_or_route="TOK/USDD",
+                in_asset_id="usdd",
+                out_asset_id="tron-tok",
+                in_symbol="USDD",
+                out_symbol="TOK",
+                fee_rate=0.001,
+                estimated_seconds=2,
+            ),
+            PathLegSpec(
+                step=2,
+                kind="DEX_SWAP",
+                venue="sunswap",
+                chain_id="tron:mainnet",
+                pair_or_route="TOK->USDD",
+                in_asset_id="tron-tok",
+                out_asset_id="usdd",
+                in_symbol="TOK",
+                out_symbol="USDD",
+                in_contract=tok_contract,
+                out_contract=usdd_contract,
+                in_decimals=6,
+                out_decimals=18,
+                fee_rate=0.003,
+                estimated_gas_usd=0.50,
+                estimated_seconds=6,
+            ),
+        ],
+        hop_count=2,
+        leg_count=2,
+        estimated_total_duration_s=8,
+        coarse_net_spread_pct=0.20,
+        raw_spread_pct=0.21,
+        entry_venue="binance",
+        exit_venue="sunswap:tron:mainnet",
+    )
+    edge_data = ResolvedEdgeData(
+        cex_books_usd={
+            ("binance", "TOK/USDD"): OrderBookSnapshot(
+                ts=now,
+                venue_name="binance",
+                symbol="TOK/USDD",
+                bids=[OrderBookLevel(price_usd=0.99, qty=1000.0)],
+                asks=[OrderBookLevel(price_usd=1.0, qty=1000.0)],
+            )
+        },
+        dex_ladders={
+            ("tron:mainnet", tok_contract, usdd_contract): DexQuoteLadder(
+                chain_id="tron:mainnet",
+                token_address=tok_contract,
+                side="SELL",
+                tiers=[DexQuoteTier(amount_in=99.9, amount_out=125.0, gas_cost_usd=0.50)],
+                quote_includes_dex_fee=True,
+            )
+        },
+        security_by_contract={
+            ("tron:mainnet", usdd_contract): SecurityReport(
+                chain_id="tron:mainnet",
+                contract_address=usdd_contract,
+                buy_tax=0.10,
+                sell_tax=0.10,
+            )
+        },
+    )
+    sim = simulate_multihop_path(100.0, path, edge_data)
+    assert sim.simulation.feasible is True
+    assert sim.leg_results[0].fee_usd == pytest.approx(0.10)
+    # USDD output must NOT be taxed by buy_tax=0.10 when treated as USD stablecoin
+    assert sim.leg_results[1].out_amount == pytest.approx(125.0)

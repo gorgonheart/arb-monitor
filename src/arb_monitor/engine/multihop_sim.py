@@ -19,7 +19,7 @@ from arb_monitor.models.path import (
     SimulatedLegResult,
 )
 
-_USD_STABLE_SYMBOLS = frozenset({"USDT", "USDC", "USD", "FDUSD", "DAI", "USDE"})
+_USD_STABLE_SYMBOLS = frozenset({"USDT", "USDC", "USD", "FDUSD", "DAI", "USDE", "USDD"})
 
 
 class ResolvedEdgeData(BaseModel):

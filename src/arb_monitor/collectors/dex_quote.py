@@ -48,6 +48,7 @@ class DexQuoteCollector(AbstractBaseCollector):
         zerox_api_key: str | None = None,
         oneinch_api_key: str | None = None,
         lifi_api_key: str | None = None,
+        trongrid_api_key: str | None = None,
         enable_kyberswap: bool = False,
         taker_address: str = "0x000000000000000000000000000000000000dEaD",
         rate_limit_rps: float = 5.0,
@@ -83,6 +84,7 @@ class DexQuoteCollector(AbstractBaseCollector):
         self.zerox_api_key = zerox_api_key
         self.oneinch_api_key = oneinch_api_key
         self.lifi_api_key = lifi_api_key
+        self.trongrid_api_key = trongrid_api_key
         self.enable_kyberswap = enable_kyberswap
         self.taker_address = taker_address
 
@@ -103,6 +105,11 @@ class DexQuoteCollector(AbstractBaseCollector):
             f"{from_amount_raw:064x}{64:064x}{len(path_hex):064x}"
             + "".join(h.rjust(64, "0") for h in path_hex)
         )
+        headers = (
+            {"TRON-PRO-API-KEY": self.trongrid_api_key.strip()}
+            if (self.trongrid_api_key and self.trongrid_api_key.strip())
+            else None
+        )
         payload = await self._post_json(
             "sunswap_v2_quote",
             f"{self.trongrid_base_url}/wallet/triggerconstantcontract",
@@ -113,6 +120,7 @@ class DexQuoteCollector(AbstractBaseCollector):
                 "parameter": parameter,
                 "visible": True,
             },
+            headers=headers,
             partition_key="trongrid:tron:mainnet",
         )
         if not isinstance(payload, dict):

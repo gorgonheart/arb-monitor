@@ -570,3 +570,134 @@ async def test_staggered_discovery_preserves_failing_chain_whitelist_while_other
         assert pipeline._dex_whitelist_refreshed_at_by_chain["eip155:56"] == t0
     finally:
         await pipeline.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_chain_discovery_enters_cooldown_without_forcing_every_cycle_discovery(
+    tmp_path: Path,
+) -> None:
+    chains = ["eip155:1", "eip155:56"]
+    settings = AppSettings(
+        cexs=[CEXVenueConfig(id="binance", ccxt_id="binance", enabled=True)],
+        enabled_chains=chains,
+    )
+    settings.storage.data_dir = str(tmp_path)
+    settings.thresholds.min_dex_liquidity_usd = 10_000.0
+    settings.thresholds.min_volume_24h_usd = 20_000.0
+    settings.scheduler.dex_whitelist_mode = "active"
+    settings.scheduler.dex_whitelist_refresh_minutes = 30.0
+    settings.scheduler.dex_whitelist_hysteresis_ratio = 0.5
+    settings.scheduler.max_discovery_chains_per_cycle = 2
+    settings.scheduler.failed_discovery_retry_minutes = 10.0
+
+    class _DummyExchange:
+        async def fetch_tickers(self) -> dict[str, Any]:
+            return {}
+
+        async def close(self) -> None:
+            return None
+
+    addrs = {
+        "eip155:1": "0x1000000000000000000000000000000000000001",
+        "eip155:56": "0x5600000000000000000000000000000000000001",
+    }
+    fail_bsc = {"active": False}
+
+    def _dex_handler(request: httpx.Request) -> httpx.Response:
+        parts = request.url.path.strip("/").split("/")
+        ds_id = parts[2]
+        if ds_id == "bsc" and fail_bsc["active"]:
+            return httpx.Response(503, json={"error": "bsc down"})
+        caip2 = "eip155:1" if ds_id == "ethereum" else "eip155:56"
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "chainId": ds_id,
+                    "dexId": "uniswap",
+                    "pairAddress": f"pair_{caip2}",
+                    "baseToken": {"address": addrs[caip2], "symbol": "TOK"},
+                    "priceUsd": "1.0",
+                    "liquidity": {"usd": 50_000.0},
+                    "volume": {"h24": 100_000.0},
+                }
+            ],
+        )
+
+    sink = BufferedParquetSink(base_dir=tmp_path)
+    repo = DuckDBRepository(base_dir=tmp_path, sink=sink)
+    pipeline = MonitorPipeline(
+        settings=settings,
+        chain_registry=CHAIN_REGISTRY,
+        cex_collectors=[CEXCollector(settings.cexs[0], exchange_client=_DummyExchange(), max_retries=0)],
+        dex_screener=DexScreenerCollector(
+            client=httpx.AsyncClient(transport=httpx.MockTransport(_dex_handler)),
+            owns_client=True,
+            rate_limit_rps=100.0,
+            max_retries=0,
+            failure_threshold=1,
+            recovery_timeout_s=0.0,
+        ),
+        dex_quote=DexQuoteCollector(
+            client=httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(404))),
+            owns_client=True,
+        ),
+        bridge_collector=LifiBridgeCollector(
+            client=httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(404))),
+            owns_client=True,
+        ),
+        goplus_collector=GoPlusSecurityCollector(
+            client=httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"result": {}}))),
+            owns_client=True,
+        ),
+        sink=sink,
+        repo=repo,
+        fsm=AnomalyFSM(),
+        ai_analyst=AIAnalyst(LLMConfig(enabled=False)),
+        webhook_notifier=WebhookNotifier(WebhookConfig()),
+    )
+    try:
+        pipeline.mappings = [
+            item
+            for idx, cid in enumerate(chains)
+            for item in (
+                VenueAssetMapping(
+                    canonical_id=f"tok-{idx}",
+                    venue_type="CEX",
+                    venue_name="binance",
+                    venue_symbol=f"T{idx}/USDT",
+                    base_symbol=f"T{idx}",
+                    chain_id=cid,
+                    contract_address=addrs[cid],
+                ),
+                VenueAssetMapping(
+                    canonical_id=f"tok-{idx}",
+                    venue_type="DEX",
+                    venue_name="onchain",
+                    venue_symbol=f"T{idx}",
+                    base_symbol=f"T{idx}",
+                    chain_id=cid,
+                    contract_address=addrs[cid],
+                ),
+            )
+        ]
+
+        t0 = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
+        await pipeline._collect_stage1_quotes(t0)
+
+        # At t0+31m: BSC fails 503 while ETH succeeds -> BSC enters 10m discovery cooldown
+        fail_bsc["active"] = True
+        await pipeline._collect_stage1_quotes(t0 + timedelta(minutes=31))
+
+        # At t0+32m (inside 10m cooldown): regular polling cycle (is_discovery is False)
+        _, is_disc_32 = pipeline._select_stage1_dex_mappings(t0 + timedelta(minutes=32))
+        assert is_disc_32 is False
+
+        # At t0+42m (past 10m cooldown): BSC recovers and refreshes cleanly
+        fail_bsc["active"] = False
+        _, is_disc_42 = pipeline._select_stage1_dex_mappings(t0 + timedelta(minutes=42))
+        assert is_disc_42 is True
+        await pipeline._collect_stage1_quotes(t0 + timedelta(minutes=42))
+        assert pipeline._dex_whitelist_refreshed_at_by_chain["eip155:56"] == t0 + timedelta(minutes=42)
+    finally:
+        await pipeline.close()
