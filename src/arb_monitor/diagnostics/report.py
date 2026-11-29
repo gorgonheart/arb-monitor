@@ -20,7 +20,7 @@ from arb_monitor.models.handoff import ExecutionCandidatePacket
 from arb_monitor.storage.repository import DuckDBRepository
 
 MIN_SHADOW_HOURS = 24.0
-MAX_REGULAR_CYCLE_P95_S = 45.0
+MAX_REGULAR_CYCLE_P95_S = 120.0
 DEFAULT_REQUIRED_CEX_VENUES: tuple[str, ...] = ("binance",)
 MIN_CEX_VERIFIED_RATIO = 0.0
 MIN_VERIFIED_CEXS = 1

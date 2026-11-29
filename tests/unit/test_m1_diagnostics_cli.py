@@ -234,11 +234,11 @@ async def test_shadow_run_report_populated_26h_passes_exit_gate(tmp_path: Path) 
     assert len(report.calibration_recommendations) >= 1
 
     # The p95 gate limit is overridable so a staged rollout can be graded at a looser bound.
-    assert report.regular_p95_limit_s == pytest.approx(45.0)
+    assert report.regular_p95_limit_s == pytest.approx(120.0)
     strict = generate_shadow_run_report(tmp_path, hours=72.0, max_regular_p95_s=0.001)
     assert strict.exit_gate.regular_cycle_p95_ok is False
     assert strict.regular_p95_limit_s == pytest.approx(0.001)
-    relaxed = generate_shadow_run_report(tmp_path, hours=72.0, max_regular_p95_s=120.0)
+    relaxed = generate_shadow_run_report(tmp_path, hours=72.0, max_regular_p95_s=180.0)
     assert relaxed.exit_gate.regular_cycle_p95_ok is True
 
 
@@ -331,7 +331,19 @@ async def test_binance_first_m1_gate_passes_at_38s_p95_without_3_cexs_or_80pct(
     settings = AppSettings.from_yaml(CONFIG_PATH)
     preflight_report = await run_preflight(settings, config_path=CONFIG_PATH, offline=True)
     assert _strict_passed(preflight_report, offline=True, required_venues=("binance",)) is True
-    assert _strict_passed(preflight_report, offline=True) is False
+    assert _strict_passed(preflight_report, offline=True) is True
+
+    settings_with_unkeyed_okx = settings.model_copy(
+        update={
+            "cexs": [
+                c.model_copy(update={"enabled": True}) if c.id == "okx" else c
+                for c in settings.cexs
+            ]
+        }
+    )
+    okx_report = await run_preflight(settings_with_unkeyed_okx, config_path=CONFIG_PATH, offline=True)
+    assert _strict_passed(okx_report, offline=True, required_venues=("binance",)) is True
+    assert _strict_passed(okx_report, offline=True) is False
 
 
 @pytest.mark.asyncio

@@ -78,7 +78,7 @@ from arb_monitor.models import (
     VerifiedSpreadRecord,
 )
 from arb_monitor.notifier import WebhookNotifier, format_telegram_markdown
-from arb_monitor.ops import HealthMonitor
+from arb_monitor.ops import ConnectivityGuard, HealthMonitor, is_global_network_outage
 from arb_monitor.state import AnomalyFSM, RouteKey
 from arb_monitor.storage import BufferedParquetSink, DuckDBRepository
 from arb_monitor.storage.sink import write_handoff_snapshot
@@ -341,6 +341,7 @@ class CycleSummary(BaseModel):
     quarantined_count: int = 0
     handoff_snapshot_path: str | None = None
     top_packets: list[ExecutionCandidatePacket] = Field(default_factory=list)
+    offline_paused: bool = False
 
 
 class MonitorPipeline:
@@ -364,6 +365,8 @@ class MonitorPipeline:
         mapping_fetcher: Callable[[], Awaitable[list[VenueAssetMapping]]] | None = None,
         clock: Callable[[], datetime] | None = None,
         before_cycle_hook: Callable[[int, datetime], None] | None = None,
+        connectivity_guard: ConnectivityGuard | None = None,
+        enable_connectivity_guard_in_tests: bool = False,
     ) -> None:
         self.settings = settings
         self.chain_registry = chain_registry
@@ -406,7 +409,33 @@ class MonitorPipeline:
         self._last_dex_quotes_count = 0
         self._goplus_ttl_cache = GoPlusTTLCache(ttl_s=settings.scheduler.goplus_cache_ttl_s)
         self.health_monitor = HealthMonitor(settings.ops)
+        self.connectivity_guard = connectivity_guard or ConnectivityGuard(
+            settings.ops,
+            proxy=settings.proxies.get("default"),
+        )
+        self._enable_connectivity_guard_in_tests = enable_connectivity_guard_in_tests
+        self._last_transport_failed_sources: list[str] = []
         self._logger = structlog.get_logger().bind(component="monitor_pipeline")
+
+    def reset_all_breakers(self) -> None:
+        """Reset circuit breakers across all CEX, DEX, bridge, and GoPlus collectors."""
+        collectors: list[Any] = [
+            *self.cex_collectors,
+            self.dex_screener,
+            self.dex_quote,
+            self.bridge_collector,
+            self.goplus_collector,
+        ]
+        for col in collectors:
+            if col is None:
+                continue
+            reset_fn = getattr(col, "reset_breakers", None)
+            if callable(reset_fn):
+                reset_fn()
+            else:
+                cb = getattr(col, "circuit_breaker", None)
+                if cb is not None and hasattr(cb, "reset"):
+                    cb.reset()
 
     @classmethod
     def from_settings(
@@ -1177,6 +1206,13 @@ class MonitorPipeline:
         )
 
     async def _collect_stage1_quotes(self, now_ts: datetime) -> list[CoarseQuote]:
+        self._last_transport_failed_sources = []
+        for cex_col in self.cex_collectors:
+            if hasattr(cex_col, "last_error_was_transport"):
+                cex_col.last_error_was_transport = False
+        if self.dex_screener is not None and hasattr(self.dex_screener, "last_error_was_transport"):
+            self.dex_screener.last_error_was_transport = False
+
         tasks: list[tuple[str, Awaitable[list[CoarseQuote]]]] = []
         for collector in self.cex_collectors:
             tasks.append(
@@ -1208,9 +1244,13 @@ class MonitorPipeline:
 
         results = await asyncio.gather(*(coro for _, coro in tasks), return_exceptions=True)
         quotes: list[CoarseQuote] = []
+        transport_failed: set[str] = set()
         for (label, _), res in zip(tasks, results):
             if isinstance(res, BaseException):
                 self._current_cycle_error_count += 1
+                if isinstance(res, (asyncio.TimeoutError, httpx.TransportError, OSError)):
+                    source_name = "dexscreener" if label.startswith("dexscreener:") else label.split(":", 1)[-1]
+                    transport_failed.add(source_name)
                 self._logger.warning(
                     "stage1_collector_exception",
                     source=label,
@@ -1219,6 +1259,13 @@ class MonitorPipeline:
                 )
                 continue
             quotes.extend(res)
+
+        for cex_col in self.cex_collectors:
+            if getattr(cex_col, "last_error_was_transport", False):
+                transport_failed.add(cex_col.cfg.id)
+        if getattr(self.dex_screener, "last_error_was_transport", False):
+            transport_failed.add("dexscreener")
+        self._last_transport_failed_sources = sorted(transport_failed)
 
         dex_task_count = sum(1 for label, _ in tasks if label.startswith("dexscreener:"))
         dex_quotes_count = sum(1 for q in quotes if q.venue_type == "DEX")
@@ -2482,6 +2529,30 @@ class MonitorPipeline:
         thresholds = self.settings.thresholds
         t_stage1 = time.monotonic()
         raw_coarse_quotes = await self._collect_stage1_quotes(ts)
+        if (
+            (self._mapping_fetcher is None or self._enable_connectivity_guard_in_tests)
+            and is_global_network_outage(
+                total_quotes=len(raw_coarse_quotes),
+                transport_failed_sources=self._last_transport_failed_sources,
+                min_failing_sources=self.settings.ops.offline_min_failing_sources,
+            )
+        ):
+            self.reset_all_breakers()
+            self._cycle_count -= 1
+            self._logger.warning(
+                "network_offline_pause_entered",
+                failed_sources=self._last_transport_failed_sources,
+            )
+            return CycleSummary(
+                ts=ts,
+                coarse_quotes_count=0,
+                raw_candidates_count=0,
+                verified_records_count=0,
+                ai_calls_count=0,
+                alerts_dispatched=0,
+                offline_paused=True,
+            )
+
         coarse_quotes, noise_filtered = filter_noisy_stage1_quotes(
             raw_coarse_quotes,
             min_sane_price_usd=thresholds.min_sane_price_usd,
@@ -3248,6 +3319,14 @@ class MonitorPipeline:
             cycle_start = time.monotonic()
             try:
                 summary = await self.run_cycle()
+                if summary.offline_paused:
+                    if max_cycles == 1 and len(summaries) == 0:
+                        summaries.append(summary)
+                        break
+                    await self.connectivity_guard.wait_until_online(stop_deadline_mono=deadline)
+                    self.reset_all_breakers()
+                    self._logger.info("network_connectivity_restored")
+                    continue
                 summaries.append(summary)
             except asyncio.CancelledError:
                 raise

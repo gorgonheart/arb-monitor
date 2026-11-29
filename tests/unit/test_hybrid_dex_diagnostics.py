@@ -46,7 +46,8 @@ async def test_preflight_offline_warns_only_traditional_cex_without_keys() -> No
     report = await run_preflight(settings, config_path=CONFIG_PATH, offline=True)
 
     cex_key_warnings = [w for w in report.warnings if "without read-only API key/secret" in w]
-    assert len(cex_key_warnings) == 4
+    assert len(cex_key_warnings) == 1
+    assert "binance" in cex_key_warnings[0].lower()
     for hybrid_id in ("hyperliquid", "aster", "backpack"):
         assert not any(hybrid_id in w.lower() for w in cex_key_warnings)
 
