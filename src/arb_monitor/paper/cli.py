@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Literal
 
@@ -58,17 +58,40 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-async def _async_run(args: argparse.Namespace) -> int:
-    load_env_file()
-    cfg_path = Path(args.config)
-    settings = AppSettings.from_yaml(cfg_path)
-    resolved_proxies = await resolve_proxy_routes(settings)
+def _build_cex_collectors(
+    settings: AppSettings,
+    *,
+    resolved_proxies: Mapping[str, str | None],
+    chain_registry: ChainRegistry | None = None,
+) -> dict[str, CEXCollector]:
+    """Build enabled CEX collectors with the effective egress proxy from the resolved route map."""
 
     def _site_proxy(site: str) -> str | None:
         key = site.strip().lower()
         if key in resolved_proxies:
             return resolved_proxies[key]
         return settings.proxies.resolve_static(key)
+
+    collectors: dict[str, CEXCollector] = {}
+    for cex_cfg in settings.cexs:
+        if not cex_cfg.enabled:
+            continue
+        effective_proxy = cex_cfg.proxy if cex_cfg.proxy is not None else _site_proxy(cex_cfg.id)
+        collectors[cex_cfg.id] = CEXCollector(
+            cfg=cex_cfg.model_copy(update={"proxy": effective_proxy}),
+            wallet_refresh_s=settings.scheduler.wallet_refresh_s,
+            chain_registry=chain_registry,
+        )
+    return collectors
+
+
+async def _async_run(args: argparse.Namespace) -> int:
+    load_env_file()
+    cfg_path = Path(args.config)
+    settings = AppSettings.from_yaml(cfg_path)
+    plan = await resolve_proxy_routes(settings)
+    # resolve_proxy_routes returns a plan object; only its ``routes`` mapping is keyed by site.
+    resolved_proxies: dict[str, str | None] = dict(plan.routes or {})
 
     def _provider_proxy(provider: str) -> str | None:
         key = provider.strip().lower()
@@ -87,16 +110,11 @@ async def _async_run(args: argparse.Namespace) -> int:
             registry_path = repo_root / registry_path
     chain_registry = ChainRegistry.from_yaml(registry_path)
 
-    cex_collectors: dict[str, CEXCollector] = {}
-    for cex_cfg in settings.cexs:
-        if not cex_cfg.enabled:
-            continue
-        effective_proxy = cex_cfg.proxy if cex_cfg.proxy is not None else _site_proxy(cex_cfg.id)
-        cex_collectors[cex_cfg.id] = CEXCollector(
-            cfg=cex_cfg.model_copy(update={"proxy": effective_proxy}),
-            wallet_refresh_s=settings.scheduler.wallet_refresh_s,
-            chain_registry=chain_registry,
-        )
+    cex_collectors = _build_cex_collectors(
+        settings,
+        resolved_proxies=resolved_proxies,
+        chain_registry=chain_registry,
+    )
 
     provider_proxies = {
         provider: _provider_proxy(provider)
@@ -110,6 +128,7 @@ async def _async_run(args: argparse.Namespace) -> int:
         lifi_api_key=settings.aggregators.lifi_api_key,
         trongrid_api_key=settings.aggregators.trongrid_api_key,
         enable_kyberswap=settings.aggregators.enable_kyberswap,
+        enable_zerox=settings.aggregators.enable_zerox,
         provider_rate_limits=settings.aggregators.provider_rate_limits,
         proxy=_provider_proxy("dex_quote")
         or provider_proxies.get("jupiter")

@@ -114,6 +114,26 @@ def test_paper_cli_run_defaults_min_repeat_interval_s_to_90() -> None:
     assert args.tiers == "TIER_A_TRIAL_EXEC"
 
 
+def test_paper_collectors_use_resolved_route_map_proxy() -> None:
+    """Regression: the resolver returns a plan object; site proxies must come from ``plan.routes``."""
+    from arb_monitor.config import AppSettings, CEXVenueConfig
+    from arb_monitor.paper.cli import _build_cex_collectors
+
+    settings = AppSettings(
+        cexs=[
+            CEXVenueConfig(id="binance", ccxt_id="binance", enabled=True, requires_auth=True),
+            CEXVenueConfig(id="okx", ccxt_id="okx", enabled=False),
+        ]
+    )
+    collectors = _build_cex_collectors(
+        settings,
+        resolved_proxies={"binance": "http://127.0.0.1:7897", "okx": None},
+    )
+
+    assert set(collectors) == {"binance"}
+    assert collectors["binance"].cfg.proxy == "http://127.0.0.1:7897"
+
+
 def test_paper_drift_report_fails_negative_expectancy(tmp_path: Path) -> None:
     _seed_paper_trades(tmp_path, wins=6, losses=24, win_profit=5.0, loss_profit=-12.0)
     report = generate_paper_drift_report(tmp_path, hours=168.0, min_trades=30)
