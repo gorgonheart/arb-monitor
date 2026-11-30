@@ -1,0 +1,308 @@
+from __future__ import annotations
+
+import ast
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from arb_monitor.collectors.cex_ccxt import CEXCollector
+from arb_monitor.collectors.dex_quote import DexQuoteCollector
+from arb_monitor.config import AppSettings, CEXVenueConfig
+from arb_monitor.mapping.chain_normalizer import ChainRegistry
+from arb_monitor.models.asset import VenueAssetMapping
+from arb_monitor.models.handoff import (
+    ExecutionCandidatePacket,
+    ExecutionLegSpec,
+    RiskProfile,
+    ScoreBreakdown,
+)
+from arb_monitor.paper.simulator import PaperDriftSimulator
+from arb_monitor.paper.storage import PaperTradeSink, query_paper_trades
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+CHAIN_REGISTRY = ChainRegistry.from_yaml(REPO_ROOT / "config" / "chain_registry.yaml")
+ETH_USDT = "0xdAC17F958D2ee523a2206206994597C13D831ec7"
+TOK_ADDR = "0x4444444444444444444444444444444444444444"
+
+
+def _make_multihop_packet(
+    *,
+    cid: str = "pkt-1",
+    sig: str = "CEX(binance)->WD(eth)->DEX(kyberswap)",
+    ts: datetime | None = None,
+) -> ExecutionCandidatePacket:
+    now = ts or datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+    legs = [
+        ExecutionLegSpec(
+            step=0,
+            kind="CEX_SPOT_BUY",
+            venue="binance",
+            pair_or_route="TOK/USDT",
+            in_asset="USDT",
+            out_asset="TOK",
+            in_amount=100.0,
+            expected_out_amount=99.9,
+            min_out_amount=98.9,
+            fee_usd=0.1,
+            estimated_seconds=2,
+        ),
+        ExecutionLegSpec(
+            step=1,
+            kind="ONCHAIN_WITHDRAW",
+            venue="binance",
+            chain_id="eip155:1",
+            pair_or_route="binance->eip155:1",
+            in_asset="TOK",
+            out_asset="TOK",
+            in_contract=TOK_ADDR,
+            out_contract=TOK_ADDR,
+            in_amount=99.9,
+            expected_out_amount=98.9,
+            min_out_amount=98.9,
+            fee_usd=1.0,
+            estimated_seconds=60,
+        ),
+        ExecutionLegSpec(
+            step=2,
+            kind="DEX_SWAP",
+            venue="kyberswap",
+            chain_id="eip155:1",
+            pair_or_route="TOK->USDT",
+            in_asset="TOK",
+            out_asset="USDT",
+            in_contract=TOK_ADDR,
+            out_contract=ETH_USDT,
+            in_amount=98.9,
+            expected_out_amount=120.0,
+            min_out_amount=118.8,
+            fee_usd=0.2,
+            estimated_seconds=12,
+        ),
+    ]
+    return ExecutionCandidatePacket(
+        candidate_id=cid,
+        ts=now,
+        rank=1,
+        handoff_tier="TIER_A_TRIAL_EXEC",
+        actionability_score=85.0,
+        score_breakdown=ScoreBreakdown(
+            profit_score=25.0,
+            liquidity_score=20.0,
+            stability_score=16.0,
+            trust_score=15.0,
+            timeliness_simplicity_score=9.0,
+        ),
+        target_canonical_id="tok",
+        target_symbol="TOK",
+        route_type="MULTI_HOP",
+        path_signature=sig,
+        path_summary="USDT->TOK->USDT",
+        hop_count=2,
+        leg_count=3,
+        estimated_total_duration_s=74,
+        recommended_trial_capital_usd=100.0,
+        optimal_capital_usd=100.0,
+        max_viable_capital_usd=100.0,
+        raw_spread_pct=0.20,
+        net_spread_500_pct=0.18,
+        expected_net_spread_pct=0.188,
+        expected_net_profit_usd=18.8,
+        projected_arrival_spread_pct=0.17,
+        wallet_status_verified=True,
+        risk_profile=RiskProfile(hard_reject_passed=True),
+        ai_verdict="OPPORTUNITY",
+        legs=legs,
+        trial_legs=legs,
+    )
+
+
+@pytest.mark.asyncio
+async def test_multihop_paper_trade_locks_t0_waits_transit_and_measures_negative_exit_drift(
+    tmp_path: Path,
+) -> None:
+    t0 = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+    clock_state = {"now": t0}
+    slept: list[float] = []
+
+    async def fake_sleep(sec: float) -> None:
+        slept.append(float(sec))
+        clock_state["now"] = clock_state["now"] + timedelta(seconds=float(sec))
+
+    # Exit DEX price drops 5% relative to predicted 120.0 -> 114.0 USDT
+    def _dex_handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "aggregator-api.kyberswap.com"
+        amt_in_raw = int(request.url.params["amountIn"])
+        # 98.9 tokens (6 decimals = 98_900_000) -> 114_000_000 (114.0 USDT)
+        out_raw = int(round(amt_in_raw * (114.0 / 98.9)))
+        return httpx.Response(
+            200,
+            json={
+                "code": 0,
+                "data": {"routeSummary": {"amountOut": str(out_raw), "gasUsd": "0.20"}},
+            },
+        )
+
+    settings = AppSettings()
+    dex_quote = DexQuoteCollector(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(_dex_handler)),
+        owns_client=True,
+        rate_limit_rps=100.0,
+        max_retries=0,
+        enable_kyberswap=True,
+    )
+    sink = PaperTradeSink(tmp_path)
+    mappings = [
+        VenueAssetMapping(
+            canonical_id="tok",
+            venue_type="DEX",
+            venue_name="uniswap",
+            venue_symbol="TOK",
+            base_symbol="TOK",
+            chain_id="eip155:1",
+            contract_address=TOK_ADDR,
+            decimals=6,
+        )
+    ]
+    sim = PaperDriftSimulator(
+        settings=settings,
+        chain_registry=CHAIN_REGISTRY,
+        cex_collectors={},
+        dex_quote=dex_quote,
+        sink=sink,
+        mappings=mappings,
+        sleep_fn=fake_sleep,
+        clock=lambda: clock_state["now"],
+    )
+    try:
+        pkt = _make_multihop_packet(ts=t0)
+        rec = await sim.execute_paper_trade(pkt)
+    finally:
+        await dex_quote.close()
+
+    assert slept == [60.0]
+    assert rec.exit_feasible is True
+    assert rec.win is True
+    assert rec.realized_v_out_usd == pytest.approx(114.0, abs=1e-4)
+    # Fixed costs = 1.0 (withdraw) + 0.2 (dex gas) = 1.2 -> 114.0 - 100.0 - 1.2 = 12.8
+    assert rec.realized_net_profit_usd == pytest.approx(12.8, abs=1e-3)
+    assert rec.drift_usd == pytest.approx(12.8 - 18.8, abs=1e-3)
+    assert rec.drift_bps < 0.0
+
+    df = query_paper_trades(tmp_path)
+    assert len(df) == 1
+    row = df.to_dicts()[0]
+    assert row["trade_id"] == rec.trade_id
+    assert row["realized_net_profit_usd"] == pytest.approx(12.8, abs=1e-3)
+
+
+@pytest.mark.asyncio
+async def test_paper_trade_exit_rate_limited_records_infeasible_loss_without_crashing(
+    tmp_path: Path,
+) -> None:
+    t0 = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+
+    async def fake_sleep(_sec: float) -> None:
+        return None
+
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, json={"message": "too many requests"})
+
+    dex_quote = DexQuoteCollector(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
+        owns_client=True,
+        rate_limit_rps=100.0,
+        max_retries=0,
+        enable_kyberswap=True,
+    )
+    sink = PaperTradeSink(tmp_path)
+    sim = PaperDriftSimulator(
+        settings=AppSettings(),
+        chain_registry=CHAIN_REGISTRY,
+        cex_collectors={},
+        dex_quote=dex_quote,
+        sink=sink,
+        sleep_fn=fake_sleep,
+        clock=lambda: t0,
+    )
+    try:
+        rec = await sim.execute_paper_trade(_make_multihop_packet(ts=t0))
+    finally:
+        await dex_quote.close()
+
+    assert rec.exit_feasible is False
+    assert rec.exit_infeasible_reason == "quote_rate_limited"
+    assert rec.win is False
+    df = query_paper_trades(tmp_path)
+    assert len(df) == 1
+    assert df.to_dicts()[0]["exit_infeasible_reason"] == "quote_rate_limited"
+
+
+@pytest.mark.asyncio
+async def test_paper_simulator_deduplicates_inflight_and_cooldown_routes(
+    tmp_path: Path,
+) -> None:
+    t0 = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+    clock_state = {"now": t0}
+
+    async def fake_sleep(_sec: float) -> None:
+        return None
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        amt = int(request.url.params["amountIn"])
+        return httpx.Response(
+            200,
+            json={"code": 0, "data": {"routeSummary": {"amountOut": str(amt * 2), "gasUsd": "0.1"}}},
+        )
+
+    pkt = _make_multihop_packet(ts=t0)
+
+    async def fake_fetch() -> list[ExecutionCandidatePacket]:
+        return [pkt]
+
+    dex_quote = DexQuoteCollector(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
+        owns_client=True,
+        rate_limit_rps=100.0,
+        max_retries=0,
+        enable_kyberswap=True,
+    )
+    sink = PaperTradeSink(tmp_path)
+    sim = PaperDriftSimulator(
+        settings=AppSettings(),
+        chain_registry=CHAIN_REGISTRY,
+        cex_collectors={},
+        dex_quote=dex_quote,
+        sink=sink,
+        min_repeat_interval_s=300.0,
+        fetch_candidates_fn=fake_fetch,
+        sleep_fn=fake_sleep,
+        clock=lambda: clock_state["now"],
+    )
+    try:
+        first = await sim.poll_and_simulate_once()
+        clock_state["now"] = t0 + timedelta(seconds=60)
+        second = await sim.poll_and_simulate_once()
+    finally:
+        await dex_quote.close()
+
+    assert len(first) == 1
+    assert len(second) == 0
+    assert len(query_paper_trades(tmp_path)) == 1
+
+
+def test_paper_package_maintains_strict_readonly_boundary() -> None:
+    forbidden = {"create_order", "withdraw", "send_raw_transaction", "sign_transaction"}
+    paper_dir = REPO_ROOT / "src" / "arb_monitor" / "paper"
+    py_files = list(paper_dir.glob("*.py"))
+    assert py_files, "Expected python modules under src/arb_monitor/paper/"
+    for path in py_files:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Attribute) and node.func.attr in forbidden:
+                    raise AssertionError(f"Forbidden call {node.func.attr} in {path}")
+                if isinstance(node.func, ast.Name) and node.func.id in forbidden:
+                    raise AssertionError(f"Forbidden call {node.func.id} in {path}")
