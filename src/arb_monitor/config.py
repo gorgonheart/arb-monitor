@@ -172,6 +172,9 @@ class AggregatorsConfig(BaseModel):
     zerox_api_key: str | None = None
     # 0x v2 rejects burn/placeholder takers; set a real wallet address to enable 0x quotes.
     zerox_taker_address: str | None = None
+    # 0x meters quote-only traffic: keys that never submit trades get throttled, so shadow runs
+    # must switch it off and leave the EVM ladder to KyberSwap / LI.FI.
+    enable_zerox: bool = False
     oneinch_api_key: str | None = None
     lifi_api_key: str | None = None
     coingecko_api_key: str | None = None

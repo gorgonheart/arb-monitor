@@ -515,6 +515,7 @@ class MonitorPipeline:
             jupiter_base_url=settings.aggregators.jupiter_base_url,
             zerox_api_key=settings.aggregators.zerox_api_key,
             zerox_taker_address=settings.aggregators.zerox_taker_address,
+            enable_zerox=settings.aggregators.enable_zerox,
             oneinch_api_key=settings.aggregators.oneinch_api_key,
             lifi_api_key=settings.aggregators.lifi_api_key,
             trongrid_api_key=settings.aggregators.trongrid_api_key,

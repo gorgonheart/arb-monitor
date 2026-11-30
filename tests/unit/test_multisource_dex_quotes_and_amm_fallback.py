@@ -11,7 +11,7 @@ import pytest
 
 from arb_monitor.collectors.cex_ccxt import CEXCollector
 from arb_monitor.collectors.dex_quote import DexQuoteCollector
-from arb_monitor.config import CEXVenueConfig, ThresholdsConfig
+from arb_monitor.config import AggregatorsConfig, AppSettings, CEXVenueConfig, ThresholdsConfig
 from arb_monitor.engine.edge_cache import build_amm_reserve_fallback_ladder
 from arb_monitor.engine.multihop_sim import ResolvedEdgeData, simulate_multihop_path
 from arb_monitor.engine.scoring import score_and_classify_candidate
@@ -142,6 +142,7 @@ async def test_zerox_key_with_rejected_taker_falls_through_to_kyberswap() -> Non
         max_retries=0,
         enable_kyberswap=True,
         zerox_api_key="zx-key",
+        enable_zerox=True,
     )
     try:
         ladder = await collector.fetch_buy_ladder(eth_chain, tok, 6, anchor_sizes_usd=[100.0])
@@ -176,6 +177,7 @@ async def test_zerox_valid_taker_short_circuits_before_kyberswap() -> None:
         enable_kyberswap=True,
         zerox_api_key="zx-key",
         zerox_taker_address="0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045",
+        enable_zerox=True,
     )
     try:
         ladder = await collector.fetch_buy_ladder(eth_chain, tok, 6, anchor_sizes_usd=[100.0])
@@ -186,6 +188,46 @@ async def test_zerox_valid_taker_short_circuits_before_kyberswap() -> None:
     assert seen_hosts == ["api.0x.org"]
     assert seen_taker == ["0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"]
     assert ladder.tiers[0].gas_cost_usd == pytest.approx(0.12)
+
+
+@pytest.mark.asyncio
+async def test_zerox_disabled_never_calls_provider_even_with_a_key() -> None:
+    """0x meters quote-only traffic; the kill switch must stop all 0x requests."""
+    eth_chain = CHAIN_REGISTRY.get_chain("eip155:1")
+    assert eth_chain is not None
+    tok = "0x6982508145454ce325ddbe47a25d4ec3d2311933"
+    seen_hosts: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen_hosts.append(request.url.host)
+        if request.url.host == "aggregator-api.kyberswap.com":
+            amt_in = int(request.url.params["amountIn"])
+            return httpx.Response(
+                200, json={"code": 0, "data": {"routeSummary": {"amountOut": str(amt_in * 2)}}}
+            )
+        return httpx.Response(404)
+
+    collector = DexQuoteCollector(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
+        owns_client=True,
+        rate_limit_rps=100.0,
+        max_retries=0,
+        enable_kyberswap=True,
+        zerox_api_key="zx-key",
+        zerox_taker_address="0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045",
+    )
+    try:
+        assert collector.enable_zerox is False
+        assert AggregatorsConfig().enable_zerox is False
+        example_cfg = AppSettings.from_yaml(REPO_ROOT / "config" / "settings.example.yaml")
+        assert example_cfg.aggregators.enable_zerox is False
+        ladder = await collector.fetch_buy_ladder(eth_chain, tok, 6, anchor_sizes_usd=[100.0])
+    finally:
+        await collector.close()
+
+    assert ladder is not None
+    assert "api.0x.org" not in seen_hosts
+    assert seen_hosts == ["aggregator-api.kyberswap.com"]
 
 
 @pytest.mark.asyncio
@@ -584,6 +626,7 @@ async def test_zerox_uses_readonly_price_endpoint_optional_taker_and_liquidity_a
         max_retries=0,
         enable_kyberswap=True,
         zerox_api_key="zx-key",
+        enable_zerox=True,
     )
     try:
         ladder = await collector.fetch_buy_ladder(eth_chain, tok, 6, anchor_sizes_usd=[100.0])
