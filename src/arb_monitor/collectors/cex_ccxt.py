@@ -120,6 +120,7 @@ class CEXCollector(AbstractBaseCollector):
             "enableRateLimit": False,
             "timeout": int(cfg.timeout_s * 1000),
             "options": {"defaultType": "spot"},
+            "aiohttp_trust_env": False,
         }
         if cfg.requires_auth:
             if cfg.api_key:

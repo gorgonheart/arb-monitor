@@ -16,6 +16,7 @@ from tenacity import AsyncRetrying, retry_if_exception, stop_after_attempt, wait
 
 T = TypeVar("T")
 
+_UNSET_PROXY = object()
 _SHARED_SSL_CONTEXT: ssl.SSLContext | None = None
 
 
@@ -206,10 +207,17 @@ class AbstractBaseCollector:
             breaker.reset()
         self.reset_transport_error_flag()
 
-    def create_httpx_client(self, headers: dict[str, str] | None = None) -> httpx.AsyncClient:
-        """Create an httpx.AsyncClient configured with proxy, pool limits, and timeout."""
+    def create_httpx_client(
+        self,
+        headers: dict[str, str] | None = None,
+        *,
+        proxy_override: Any = _UNSET_PROXY,
+    ) -> httpx.AsyncClient:
+        """Create an httpx.AsyncClient with strict trust_env=False, proxy, pool limits, and timeout."""
+        effective_proxy = self.proxy if proxy_override is _UNSET_PROXY else proxy_override
         return httpx.AsyncClient(
-            proxy=self.proxy,
+            proxy=effective_proxy,
+            trust_env=False,
             timeout=httpx.Timeout(self.timeout_s, pool=max(30.0, self.timeout_s * 3.0)),
             limits=httpx.Limits(
                 max_connections=self.max_connections,
@@ -238,6 +246,8 @@ class AbstractBaseCollector:
         partition_key: str | None,
         op_name: str,
         coro_factory: Callable[[], Awaitable[T]],
+        *,
+        has_proxy: bool | None = None,
     ) -> T | None:
         """Execute coro_factory under partition-isolated breaker, limiter, timeout, and retry."""
         breaker, limiter = self._get_partition_guards(partition_key)
@@ -252,6 +262,9 @@ class AbstractBaseCollector:
             reraise=True,
         )
 
+        effective_has_proxy = (
+            bool(self.proxy and self.proxy.strip()) if has_proxy is None else has_proxy
+        )
         try:
             async for attempt in retryer:
                 with attempt:
@@ -263,7 +276,7 @@ class AbstractBaseCollector:
         except Exception as exc:
             is_conn_err = _is_connectivity_transport_error(
                 exc,
-                has_proxy=bool(self.proxy and self.proxy.strip()),
+                has_proxy=effective_has_proxy,
             )
             self.last_error_was_transport = is_conn_err
             if is_conn_err:
@@ -304,17 +317,24 @@ class AbstractBaseCollector:
         params: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
         partition_key: str | None = None,
+        client_factory: Callable[[], Awaitable[httpx.AsyncClient]] | None = None,
+        has_proxy: bool | None = None,
     ) -> Any | None:
         """Perform a guarded HTTP GET request and return decoded JSON, or None on failure."""
 
         async def _req() -> Any:
-            client = await self._ensure_client()
+            client = await (client_factory() if client_factory is not None else self._ensure_client())
             resp = await client.get(url, params=params, headers=headers)
             if resp.status_code >= 400:
                 raise CollectorHttpError(resp.status_code, resp.text[:300])
             return resp.json()
 
-        return await self._call_with_partition_guards(partition_key, op_name, _req)
+        return await self._call_with_partition_guards(
+            partition_key,
+            op_name,
+            _req,
+            has_proxy=has_proxy,
+        )
 
     async def _post_json(
         self,
@@ -324,14 +344,21 @@ class AbstractBaseCollector:
         json_body: dict[str, Any],
         headers: dict[str, str] | None = None,
         partition_key: str | None = None,
+        client_factory: Callable[[], Awaitable[httpx.AsyncClient]] | None = None,
+        has_proxy: bool | None = None,
     ) -> Any | None:
         """Perform a guarded HTTP POST JSON request and return decoded JSON, or None on failure."""
 
         async def _req() -> Any:
-            client = await self._ensure_client()
+            client = await (client_factory() if client_factory is not None else self._ensure_client())
             resp = await client.post(url, json=json_body, headers=headers)
             if resp.status_code >= 400:
                 raise CollectorHttpError(resp.status_code, resp.text[:300])
             return resp.json()
 
-        return await self._call_with_partition_guards(partition_key, op_name, _req)
+        return await self._call_with_partition_guards(
+            partition_key,
+            op_name,
+            _req,
+            has_proxy=has_proxy,
+        )

@@ -56,6 +56,7 @@ class DexQuoteCollector(AbstractBaseCollector):
         timeout_s: float = 10.0,
         max_retries: int = 2,
         proxy: str | None = None,
+        provider_proxies: dict[str, str | None] | None = None,
         failure_threshold: int = 3,
         recovery_timeout_s: float = 60.0,
         retry_wait_min_s: float = 0.2,
@@ -92,6 +93,38 @@ class DexQuoteCollector(AbstractBaseCollector):
         self.trongrid_api_key = trongrid_api_key
         self.enable_kyberswap = enable_kyberswap
         self.taker_address = taker_address
+        self.provider_proxies: dict[str, str | None] = {
+            k.strip().lower(): (v.strip() if isinstance(v, str) and v.strip() else None)
+            for k, v in (provider_proxies or {}).items()
+            if k and k.strip()
+        }
+        self._clients_by_proxy: dict[str | None, httpx.AsyncClient] = {}
+
+    def proxy_for_provider(self, provider: str) -> str | None:
+        """Return effective proxy URL (or None for direct) assigned to a quote provider."""
+        key = provider.strip().lower()
+        if key in self.provider_proxies:
+            return self.provider_proxies[key]
+        return self.proxy
+
+    async def _ensure_client_for_provider(self, provider: str) -> httpx.AsyncClient:
+        """Return an AsyncClient pooled by the provider's assigned egress URL."""
+        if self._client is not None:
+            return self._client
+        proxy_url = self.proxy_for_provider(provider)
+        client = self._clients_by_proxy.get(proxy_url)
+        if client is None:
+            client = self.create_httpx_client(proxy_override=proxy_url)
+            self._clients_by_proxy[proxy_url] = client
+        return client
+
+    async def close(self) -> None:
+        """Close all pooled egress AsyncClients and any fallback owned client."""
+        clients = list(self._clients_by_proxy.values())
+        self._clients_by_proxy.clear()
+        for client in clients:
+            await client.aclose()
+        await super().close()
 
     async def _query_sunswap_v2_path(
         self,
@@ -127,6 +160,8 @@ class DexQuoteCollector(AbstractBaseCollector):
             },
             headers=headers,
             partition_key="trongrid:tron:mainnet",
+            client_factory=lambda: self._ensure_client_for_provider("trongrid"),
+            has_proxy=bool(self.proxy_for_provider("trongrid")),
         )
         if not isinstance(payload, dict):
             return None
@@ -172,6 +207,8 @@ class DexQuoteCollector(AbstractBaseCollector):
                     "slippageBps": 50,
                 },
                 partition_key="jupiter:solana:mainnet",
+                client_factory=lambda: self._ensure_client_for_provider("jupiter"),
+                has_proxy=bool(self.proxy_for_provider("jupiter")),
             )
             if not isinstance(payload, dict):
                 return None
@@ -212,6 +249,8 @@ class DexQuoteCollector(AbstractBaseCollector):
                 },
                 headers={"0x-api-key": self.zerox_api_key, "0x-version": "v2"},
                 partition_key=f"zerox:{chain_info.chain_id}",
+                client_factory=lambda: self._ensure_client_for_provider("zerox"),
+                has_proxy=bool(self.proxy_for_provider("zerox")),
             )
             if not isinstance(payload, dict):
                 return None
@@ -233,6 +272,8 @@ class DexQuoteCollector(AbstractBaseCollector):
                 },
                 headers={"Authorization": f"Bearer {self.oneinch_api_key}"},
                 partition_key=f"oneinch:{chain_info.chain_id}",
+                client_factory=lambda: self._ensure_client_for_provider("oneinch"),
+                has_proxy=bool(self.proxy_for_provider("oneinch")),
             )
             if not isinstance(payload, dict):
                 return None
@@ -253,6 +294,8 @@ class DexQuoteCollector(AbstractBaseCollector):
                     "amountIn": str(from_amount_raw),
                 },
                 partition_key=f"kyberswap:{chain_info.chain_id}",
+                client_factory=lambda: self._ensure_client_for_provider("kyberswap"),
+                has_proxy=bool(self.proxy_for_provider("kyberswap")),
             )
             if isinstance(payload, dict):
                 data = payload.get("data") or {}
@@ -278,6 +321,8 @@ class DexQuoteCollector(AbstractBaseCollector):
             },
             headers=headers,
             partition_key=f"lifi:{chain_info.chain_id}",
+            client_factory=lambda: self._ensure_client_for_provider("lifi"),
+            has_proxy=bool(self.proxy_for_provider("lifi")),
         )
         if not isinstance(payload, dict):
             return None
