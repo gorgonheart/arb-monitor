@@ -3056,11 +3056,26 @@ class MonitorPipeline:
                 offline_paused=True,
             )
 
+        norm_denylist_symbols = {s.strip().upper() for s in thresholds.symbol_denylist if s and s.strip()}
+        norm_denylist_cids = {c.strip().lower() for c in thresholds.canonical_id_denylist if c and c.strip()}
+        denylisted_filtered_count = sum(
+            1
+            for q in raw_coarse_quotes
+            if q.symbol.strip().upper() in norm_denylist_symbols
+            or q.canonical_id.strip().lower() in norm_denylist_cids
+        )
         coarse_quotes, noise_filtered = filter_noisy_stage1_quotes(
             raw_coarse_quotes,
             min_sane_price_usd=thresholds.min_sane_price_usd,
             max_dex_cex_price_ratio=thresholds.max_stage1_dex_cex_price_ratio,
+            symbol_denylist=thresholds.symbol_denylist,
+            canonical_id_denylist=thresholds.canonical_id_denylist,
         )
+        if denylisted_filtered_count > 0:
+            self._logger.info(
+                "stage1_denylist_filtered",
+                denylisted_filtered_count=denylisted_filtered_count,
+            )
         await self.sink.enqueue_coarse_quotes(coarse_quotes)
         stage1_s = round(time.monotonic() - t_stage1, 4)
 

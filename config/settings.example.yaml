@@ -168,6 +168,8 @@ thresholds:
   amm_fallback_chains:
     - "tron:mainnet"
   amm_fallback_haircut_bps: 50
+  symbol_denylist:
+    - "SNDKB"
 
 storage:
   data_dir: "data"

@@ -104,13 +104,23 @@ def filter_noisy_stage1_quotes(
     *,
     min_sane_price_usd: float = 1e-12,
     max_dex_cex_price_ratio: float = 100.0,
+    symbol_denylist: Sequence[str] = (),
+    canonical_id_denylist: Sequence[str] = (),
 ) -> tuple[list[CoarseQuote], int]:
-    """Filter broken/dust Stage 1 quotes and extreme DEX outliers against CEX medians."""
+    """Filter denylisted, broken/dust Stage 1 quotes and extreme DEX outliers against CEX medians."""
+    norm_symbols = {s.strip().upper() for s in symbol_denylist if s and s.strip()}
+    norm_cids = {c.strip().lower() for c in canonical_id_denylist if c and c.strip()}
     sane_quotes: list[CoarseQuote] = []
     cex_prices_by_cid: dict[str, list[float]] = defaultdict(list)
     dropped = 0
 
     for quote in quotes:
+        if (
+            quote.symbol.strip().upper() in norm_symbols
+            or quote.canonical_id.strip().lower() in norm_cids
+        ):
+            dropped += 1
+            continue
         if not math.isfinite(quote.price_usd) or quote.price_usd < min_sane_price_usd:
             dropped += 1
             continue

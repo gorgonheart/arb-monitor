@@ -93,6 +93,8 @@ class ThresholdsConfig(BaseModel):
     max_dynamic_hubs: int = 20
     amm_fallback_chains: list[str] = Field(default_factory=lambda: ["tron:mainnet"])
     amm_fallback_haircut_bps: int = 50
+    symbol_denylist: list[str] = Field(default_factory=list)
+    canonical_id_denylist: list[str] = Field(default_factory=list)
 
 
 class StorageConfig(BaseModel):
