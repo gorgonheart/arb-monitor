@@ -42,6 +42,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--capital-mode", choices=("trial", "optimal"), default="trial", help="Capital sizing mode.")
     run_p.add_argument("--data-dir", default=None, help="Override storage.data_dir for paper_trades.")
     run_p.add_argument("--poll-interval-s", type=float, default=10.0, help="Candidate poll interval in seconds.")
+    run_p.add_argument("--min-repeat-interval-s", type=float, default=90.0, help="Cooldown seconds before re-trading the same path_signature (default: 90.0).")
     run_p.add_argument("--max-trades", type=int, default=None, help="Maximum paper trades before exit.")
     run_p.add_argument("--max-duration-hours", type=float, default=None, help="Maximum runtime in hours.")
 
@@ -135,6 +136,7 @@ async def _async_run(args: argparse.Namespace) -> int:
         handoff_file=handoff_file,
         allowed_tiers=allowed_tiers,
         capital_mode=cap_mode,
+        min_repeat_interval_s=args.min_repeat_interval_s,
     )
     try:
         records = await sim.run_loop(

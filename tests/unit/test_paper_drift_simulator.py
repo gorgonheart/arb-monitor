@@ -592,3 +592,101 @@ async def test_pipeline_populates_legs_for_low_spread_watchlist_and_paper_simula
 
 async def _async_val(val: Any) -> Any:
     return val
+
+
+@pytest.mark.asyncio
+async def test_paper_simulator_clamps_per_route_max_wait_and_records_exit_rtt_and_legacy_parquet(
+    tmp_path: Path,
+) -> None:
+    import time
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from arb_monitor.paper.storage import PAPER_TRADES_ARROW_SCHEMA
+
+    t0 = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+    slept: list[float] = []
+
+    async def fake_sleep(sec: float) -> None:
+        slept.append(float(sec))
+
+    def _dex_handler(request: httpx.Request) -> httpx.Response:
+        time.sleep(0.01)
+        amt = int(request.url.params["amountIn"])
+        return httpx.Response(
+            200,
+            json={"code": 0, "data": {"routeSummary": {"amountOut": str(int(amt * 1.2)), "gasUsd": "0.1"}}},
+        )
+
+    dex_quote = DexQuoteCollector(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(_dex_handler)),
+        owns_client=True,
+        rate_limit_rps=100.0,
+        max_retries=0,
+        enable_kyberswap=True,
+    )
+    pkt = _make_multihop_packet(ts=t0)
+    # Set transit estimated_seconds = 800 (> MULTI_HOP cap 600s, < global 900s)
+    long_legs = [
+        pkt.legs[0],
+        pkt.legs[1].model_copy(update={"estimated_seconds": 800}),
+        pkt.legs[2],
+    ]
+    long_pkt = pkt.model_copy(update={"route_type": "MULTI_HOP", "legs": long_legs, "trial_legs": long_legs})
+
+    # Seed a legacy paper_trades Parquet file missing exit_quote_rtt_ms in the same dt= partition
+    part_dir = tmp_path / "timeseries" / "paper_trades" / "dt=2026-11-30"
+    part_dir.mkdir(parents=True, exist_ok=True)
+    legacy_schema = pa.schema([f for f in PAPER_TRADES_ARROW_SCHEMA if f.name != "exit_quote_rtt_ms"])
+    legacy_row = {
+        "trade_id": "legacy-1",
+        "candidate_id": "cand-0",
+        "path_signature": "sig-0",
+        "route_type": "CEX_DEX",
+        "target_canonical_id": "tok",
+        "target_symbol": "TOK",
+        "handoff_tier": "WATCHLIST",
+        "capital_mode": "trial",
+        "t0_ts": datetime(2026, 11, 30, 11, 0, tzinfo=timezone.utc),
+        "t_exit_ts": datetime(2026, 11, 30, 11, 1, tzinfo=timezone.utc),
+        "simulated_transit_s": 60.0,
+        "capital_usd": 100.0,
+        "predicted_net_spread_pct": 0.05,
+        "predicted_net_profit_usd": 5.0,
+        "realized_v_out_usd": 104.0,
+        "realized_net_spread_pct": 0.04,
+        "realized_net_profit_usd": 4.0,
+        "drift_usd": -1.0,
+        "drift_bps": -100.0,
+        "exit_feasible": True,
+        "exit_infeasible_reason": None,
+        "win": True,
+        "legs_json": "[]",
+    }
+    pq.write_table(
+        pa.Table.from_pylist([legacy_row], schema=legacy_schema),
+        part_dir / "part-legacy-1.parquet",
+    )
+
+    sim = PaperDriftSimulator(
+        settings=AppSettings(),
+        chain_registry=CHAIN_REGISTRY,
+        cex_collectors={},
+        dex_quote=dex_quote,
+        sink=PaperTradeSink(tmp_path),
+        sleep_fn=fake_sleep,
+        clock=lambda: t0,
+    )
+    try:
+        rec = await sim.execute_paper_trade(long_pkt)
+    finally:
+        await dex_quote.close()
+
+    assert slept == [600.0]
+    assert rec.simulated_transit_s == pytest.approx(600.0)
+    assert rec.exit_quote_rtt_ms > 0.0
+
+    df = query_paper_trades(tmp_path)
+    assert len(df) == 2
+    by_id = {r["trade_id"]: r for r in df.to_dicts()}
+    assert by_id["legacy-1"]["exit_quote_rtt_ms"] == pytest.approx(0.0)
+    assert by_id[rec.trade_id]["exit_quote_rtt_ms"] == pytest.approx(rec.exit_quote_rtt_ms)
