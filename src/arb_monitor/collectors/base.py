@@ -72,7 +72,7 @@ def _classify_exception(exc: BaseException) -> FetchFailureReason:
         return "no_route"
     if isinstance(exc, ccxt.RateLimitExceeded):
         return "rate_limited"
-    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError, httpx.TimeoutException, ccxt.RequestTimeout)):
         return "timeout"
     if isinstance(exc, (json.JSONDecodeError, ValueError, httpx.DecodingError)):
         return "parse"

@@ -2381,6 +2381,7 @@ class MonitorPipeline:
         anchor_usd = sorted({float(u) for u in thresholds.quote_anchor_sizes_usd if u > 0.0})
         if not anchor_usd:
             anchor_usd = [100.0, 500.0, 5000.0]
+        min_ladder = min((float(u) for u in thresholds.ladder_sizes_usd if u > 0.0), default=min(anchor_usd))
         max_ladder = max((float(u) for u in thresholds.ladder_sizes_usd if u > 0.0), default=max(anchor_usd))
         usd_anchors_with_headroom = sorted({*anchor_usd, max_ladder * 1.10})
 
@@ -2765,6 +2766,22 @@ class MonitorPipeline:
                 if path.path_signature in promoted_paths:
                     passing_paths.append(path)
                     continue
+                min_pool_liq = min(
+                    (
+                        leg.pool_liquidity_usd
+                        for leg in path.legs
+                        if leg.kind == "DEX_SWAP"
+                        and leg.pool_liquidity_usd is not None
+                        and leg.pool_liquidity_usd > 0.0
+                    ),
+                    default=None,
+                )
+                impact_slack = (
+                    min(0.25, probe_usd / (0.5 * min_pool_liq + probe_usd))
+                    if min_pool_liq is not None
+                    else 0.0
+                )
+                effective_gate = min_probe_spread - impact_slack
                 probe_sim = simulate_multihop_path(
                     probe_usd,
                     path,
@@ -2773,10 +2790,50 @@ class MonitorPipeline:
                     max_total_path_duration_s=thresholds.max_total_path_duration_s,
                     leg_slippage_guard_bps=thresholds.leg_slippage_guard_bps,
                 )
-                if (
-                    probe_sim.simulation.feasible
-                    and probe_sim.simulation.net_spread_pct >= min_probe_spread
-                ) or probe_sim.simulation.infeasible_reason == "below_min_withdraw":
+                passed = False
+                if probe_sim.simulation.feasible:
+                    withdraw_fixed_usd = sum(
+                        leg.fixed_fee_tokens * price_by_cid.get(leg.in_asset_id, 0.0)
+                        for leg in path.legs
+                        if leg.kind == "ONCHAIN_WITHDRAW" and leg.fixed_fee_tokens > 0.0
+                    )
+                    total_fixed_usd = probe_sim.simulation.total_fixed_cost_usd + withdraw_fixed_usd
+                    amortized_max_spread = (
+                        ((probe_sim.simulation.net_profit_usd + total_fixed_usd) / probe_usd)
+                        - (total_fixed_usd / max_ladder)
+                        if max_ladder > 0.0
+                        else probe_sim.simulation.net_spread_pct
+                    )
+                    if (
+                        probe_sim.simulation.net_spread_pct >= effective_gate
+                        or amortized_max_spread >= effective_gate
+                    ):
+                        passed = True
+                elif probe_sim.simulation.infeasible_reason == "below_min_withdraw":
+                    passed = True
+                elif (
+                    probe_sim.simulation.infeasible_reason
+                    in ("insufficient_buy_liquidity", "insufficient_sell_liquidity")
+                    and min_ladder < probe_usd
+                ):
+                    small_sim = simulate_multihop_path(
+                        min_ladder,
+                        path,
+                        probe_edge_data,
+                        max_single_bridge_seconds=thresholds.max_single_bridge_seconds,
+                        max_total_path_duration_s=thresholds.max_total_path_duration_s,
+                        leg_slippage_guard_bps=thresholds.leg_slippage_guard_bps,
+                    )
+                    if small_sim.simulation.feasible and small_sim.simulation.net_spread_pct >= effective_gate:
+                        passed = True
+                elif (
+                    probe_sim.simulation.infeasible_reason == "insufficient_dex_liquidity"
+                    and min_pool_liq is not None
+                    and min_pool_liq <= 4.0 * probe_usd
+                ):
+                    passed = True
+
+                if passed:
                     passing_paths.append(path)
                 else:
                     cache.wave_a_rejected_signatures.add(path.path_signature)
@@ -2799,7 +2856,9 @@ class MonitorPipeline:
                     seen_expand.add(d_key)
                     expand_keys.append(d_key)
 
-            wave_b_tasks: list[tuple[tuple[str, str, str], Awaitable[tuple[DexQuoteLadder | None, str | None]]]] = []
+            wave_b_tasks: list[
+                tuple[tuple[str, str, str], bool, Awaitable[tuple[DexQuoteLadder | None, str | None]]]
+            ] = []
             for d_key in expand_keys:
                 if d_key in amm_fallback_edges and d_key in dex_leg_meta:
                     leg, full_anchors, side = dex_leg_meta[d_key]
@@ -2833,23 +2892,35 @@ class MonitorPipeline:
                 c_info, f_tok, f_dec, t_tok, t_dec, full_anchors, side = dex_full_specs[d_key]
                 existing = cache.dex_ladders.get(d_key)
                 existing_inputs = {t.amount_in for t in existing.tiers} if existing is not None else set()
-                remaining = [
-                    a
-                    for a in full_anchors
-                    if not any(abs(a - x) <= 1e-9 * max(1.0, abs(a)) for x in existing_inputs)
-                ]
-                if not remaining:
+                probe_in_full = bool(
+                    existing_inputs
+                    and all(
+                        any(abs(a - x) <= 1e-9 * max(1.0, abs(a)) for a in full_anchors)
+                        for x in existing_inputs
+                    )
+                )
+                target_wave_b_anchors = (
+                    [
+                        a
+                        for a in full_anchors
+                        if not any(abs(a - x) <= 1e-9 * max(1.0, abs(a)) for x in existing_inputs)
+                    ]
+                    if probe_in_full
+                    else full_anchors
+                )
+                if not target_wave_b_anchors:
                     continue
                 wave_b_tasks.append(
                     (
                         d_key,
+                        probe_in_full,
                         self._safe_fetch_dex_pair_with_reason(
                             c_info,
                             from_token=f_tok,
                             from_decimals=f_dec,
                             to_token=t_tok,
                             to_decimals=t_dec,
-                            anchor_inputs=remaining,
+                            anchor_inputs=target_wave_b_anchors,
                             side=side,
                         ),
                     )
@@ -2857,16 +2928,16 @@ class MonitorPipeline:
 
             if wave_b_tasks:
                 wave_b_res = await asyncio.gather(
-                    *(t[1] for t in wave_b_tasks),
+                    *(t[2] for t in wave_b_tasks),
                     return_exceptions=True,
                 )
-                for (d_key, _), res in zip(wave_b_tasks, wave_b_res):
+                for (d_key, merge_existing, _), res in zip(wave_b_tasks, wave_b_res):
                     if isinstance(res, BaseException):
                         continue
                     extra_ladder, extra_reason = res
                     existing = cache.dex_ladders.get(d_key)
                     if extra_ladder is not None:
-                        if existing is not None:
+                        if merge_existing and existing is not None:
                             merged_by_in: dict[float, DexQuoteTier] = {
                                 tier.amount_in: tier for tier in existing.tiers
                             }
@@ -2881,7 +2952,10 @@ class MonitorPipeline:
                         else:
                             cache.dex_ladders[d_key] = extra_ladder
                         cache.dex_ladder_failures.pop(d_key, None)
-                    elif existing is None and extra_reason is not None:
+                    elif extra_reason is not None and (
+                        existing is None
+                        or extra_reason in ("rate_limited", "circuit_open", "timeout", "transport", "http_5xx")
+                    ):
                         cache.dex_ladder_failures[d_key] = extra_reason
 
         return cache

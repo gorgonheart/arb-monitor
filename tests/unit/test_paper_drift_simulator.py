@@ -12,6 +12,7 @@ from arb_monitor.collectors.cex_ccxt import CEXCollector
 from arb_monitor.collectors.dex_quote import DexQuoteCollector
 from arb_monitor.config import AppSettings, CEXVenueConfig
 from arb_monitor.mapping.chain_normalizer import ChainRegistry
+from arb_monitor.models.alert import SecurityReport
 from arb_monitor.models.asset import VenueAssetMapping
 from arb_monitor.models.handoff import (
     ExecutionCandidatePacket,
@@ -306,3 +307,91 @@ def test_paper_package_maintains_strict_readonly_boundary() -> None:
                     raise AssertionError(f"Forbidden call {node.func.attr} in {path}")
                 if isinstance(node.func, ast.Name) and node.func.id in forbidden:
                     raise AssertionError(f"Forbidden call {node.func.id} in {path}")
+
+
+@pytest.mark.asyncio
+async def test_paper_simulator_allows_full_max_concurrent_trades_and_uses_capital_matched_spread_and_tax(
+    tmp_path: Path,
+) -> None:
+    t0 = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+
+    async def fake_sleep(_sec: float) -> None:
+        return None
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        amt = int(request.url.params["amountIn"])
+        # Exit quotes 1.25 USD per token
+        return httpx.Response(
+            200,
+            json={
+                "code": 0,
+                "data": {"routeSummary": {"amountOut": str(int(round(amt * 1.25))), "gasUsd": "1.0"}},
+            },
+        )
+
+    pkts = [
+        _make_multihop_packet(cid=f"pkt-{i}", sig=f"sig-{i}", ts=t0).model_copy(
+            update={
+                "optimal_capital_usd": 5000.0,
+                # Deliberately mismatched sim_500 spread (10%) vs optimal $5000 profit ($1,000 = 20%)
+                "expected_net_spread_pct": 0.10,
+                "expected_net_profit_usd": 1000.0,
+            }
+        )
+        for i in range(3)
+    ]
+
+    dex_quote = DexQuoteCollector(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
+        owns_client=True,
+        rate_limit_rps=100.0,
+        max_retries=0,
+        enable_kyberswap=True,
+    )
+    sim = PaperDriftSimulator(
+        settings=AppSettings(),
+        chain_registry=CHAIN_REGISTRY,
+        cex_collectors={},
+        dex_quote=dex_quote,
+        sink=PaperTradeSink(tmp_path),
+        capital_mode="optimal",
+        max_concurrent_trades=3,
+        mappings=[
+            VenueAssetMapping(
+                canonical_id="tok",
+                venue_type="DEX",
+                venue_name="uniswap",
+                venue_symbol="TOK",
+                base_symbol="TOK",
+                chain_id="eip155:1",
+                contract_address=TOK_ADDR,
+                decimals=6,
+            )
+        ],
+        security_by_contract={
+            ("eip155:1", TOK_ADDR.lower()): SecurityReport(
+                chain_id="eip155:1",
+                contract_address=TOK_ADDR.lower(),
+                sell_tax=0.10,
+            )
+        },
+        fetch_candidates_fn=lambda: _async_list(pkts),
+        sleep_fn=fake_sleep,
+        clock=lambda: t0,
+    )
+    try:
+        records = await sim.poll_and_simulate_once()
+    finally:
+        await dex_quote.close()
+
+    # All 3 must run concurrently (previously double-counting capped at 2)
+    assert len(records) == 3
+    rec = records[0]
+    # Predicted spread must use expected_net_profit_usd / capital_usd = 1000 / 5000 = 0.20, not 0.10
+    assert rec.predicted_net_spread_pct == pytest.approx(0.20)
+    # 98.9 * 1.25 * (1 - 0.10 sell_tax) = 111.2625
+    assert rec.realized_v_out_usd == pytest.approx(98.9 * 1.25 * 0.90, abs=1e-3)
+
+
+async def _async_list(items: list[ExecutionCandidatePacket]) -> list[ExecutionCandidatePacket]:
+    return items

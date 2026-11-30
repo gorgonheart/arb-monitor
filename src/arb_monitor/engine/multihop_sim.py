@@ -233,11 +233,14 @@ def simulate_multihop_path(
             ladder = _lookup_dex_ladder(leg, edge_data)
             tier = ladder.quote_for_input(current_amount) if ladder is not None else None
             if ladder is None or tier is None or tier.amount_out <= 0.0:
-                dex_reason = (
-                    _lookup_dex_infeasible_reason(leg, edge_data)
-                    if ladder is None
-                    else "insufficient_dex_liquidity"
-                )
+                dex_reason = _lookup_dex_infeasible_reason(leg, edge_data)
+                if ladder is not None and dex_reason not in (
+                    "quote_rate_limited",
+                    "quote_circuit_open",
+                    "quote_timeout",
+                    "quote_upstream_error",
+                ):
+                    dex_reason = "insufficient_dex_liquidity"
                 return _infeasible(
                     capital_usd,
                     dex_reason,

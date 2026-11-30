@@ -6,7 +6,7 @@ import asyncio
 import json
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -22,6 +22,7 @@ from arb_monitor.engine.multihop_sim import _DEX_FAILURE_REASONS, _USD_STABLE_SY
 from arb_monitor.engine.spread_calc import _walk_asks_for_usd, _walk_bids_for_tokens
 from arb_monitor.mapping.builder import load_mapping_parquet
 from arb_monitor.mapping.chain_normalizer import ChainRegistry, normalize_contract_address
+from arb_monitor.models.alert import SecurityReport
 from arb_monitor.models.asset import VenueAssetMapping
 from arb_monitor.models.handoff import (
     ExecutionCandidatePacket,
@@ -70,6 +71,7 @@ class PaperDriftSimulator:
         max_wait_s: int = 900,
         atomic_reaction_delay_s: float = 3.0,
         mappings: Sequence[VenueAssetMapping] | None = None,
+        security_by_contract: Mapping[tuple[str, str], SecurityReport] | None = None,
         fetch_candidates_fn: Callable[[], Awaitable[list[ExecutionCandidatePacket]]] | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
@@ -108,6 +110,10 @@ class PaperDriftSimulator:
                 self._decimals_by_contract[(m.chain_id, norm_c)] = m.decimals
             if m.venue_type == "CEX" and m.venue_symbol:
                 self._cex_multipliers[(m.venue_name, m.venue_symbol)] = m.unit_multiplier
+        self._security_by_contract: dict[tuple[str, str], SecurityReport] = {
+            (cid, normalize_contract_address(cid, addr)): rep
+            for (cid, addr), rep in (security_by_contract or {}).items()
+        }
 
     def _try_load_mappings(self) -> list[VenueAssetMapping]:
         mapping_path = self.sink.base_dir / "mapping" / "asset_mapping.parquet"
@@ -262,7 +268,23 @@ class PaperDriftSimulator:
                 )
                 return 0.0, 0.0, mapped
             extra_fee = 0.0 if ladder.quote_includes_dex_fee else 0.003
-            realized_out = tier.amount_out * (1.0 - extra_fee)
+            sec_in = self._security_by_contract.get(
+                (chain_id, normalize_contract_address(chain_id, leg.in_contract))
+            )
+            sec_out = self._security_by_contract.get(
+                (chain_id, normalize_contract_address(chain_id, leg.out_contract))
+            )
+            buy_tax = (
+                sec_out.buy_tax
+                if (sec_out is not None and leg.out_asset.strip().upper() not in _USD_STABLE_SYMBOLS)
+                else 0.0
+            )
+            sell_tax = (
+                sec_in.sell_tax
+                if (sec_in is not None and leg.in_asset.strip().upper() not in _USD_STABLE_SYMBOLS)
+                else 0.0
+            )
+            realized_out = tier.amount_out * (1.0 - extra_fee) * (1.0 - buy_tax) * (1.0 - sell_tax)
             gas_usd = tier.gas_cost_usd if tier.gas_cost_usd > 0.0 else leg.fee_usd
             return realized_out, gas_usd, None
 
@@ -284,7 +306,11 @@ class PaperDriftSimulator:
 
         if not use_trial or not selected_legs or abs(capital_usd - packet.optimal_capital_usd) < 1e-6:
             predicted_net_profit_usd = packet.expected_net_profit_usd
-            predicted_net_spread_pct = packet.expected_net_spread_pct
+            predicted_net_spread_pct = (
+                predicted_net_profit_usd / capital_usd
+                if capital_usd > 0.0
+                else packet.expected_net_spread_pct
+            )
         else:
             pred_fixed = sum(
                 leg.fee_usd
@@ -475,7 +501,7 @@ class PaperDriftSimulator:
             prev_ts = self.last_traded_at.get(sig)
             if prev_ts is not None and (now - prev_ts).total_seconds() < self.min_repeat_interval_s:
                 continue
-            if len(self.in_flight_signatures) + len(to_run) >= self.max_concurrent_trades:
+            if len(self.in_flight_signatures) >= self.max_concurrent_trades:
                 break
             if max_new_trades is not None and len(to_run) >= max_new_trades:
                 break

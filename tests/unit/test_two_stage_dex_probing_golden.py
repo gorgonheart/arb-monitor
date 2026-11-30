@@ -429,3 +429,283 @@ async def test_two_stage_dex_probing_matches_full_ladder_and_halves_quote_calls(
         base_impact = max((leg.price_impact_pct for leg in base_pkt.legs), default=0.0)
         two_impact = max((leg.price_impact_pct for leg in two_pkt.legs), default=0.0)
         assert two_impact == pytest.approx(base_impact)
+
+
+@pytest.mark.asyncio
+async def test_two_stage_preserves_fixed_cost_5000_and_small_pool_routes_and_nonstandard_probe(
+    tmp_path: Path,
+) -> None:
+    reg = ChainRegistry.from_yaml(REPO_ROOT / "config" / "chain_registry.yaml")
+    fixed_addr = _make_tok_addr(301)
+    small_addr = _make_tok_addr(302)
+    noise_addrs = {f"n{i}": _make_tok_addr(400 + i) for i in range(6)}
+
+    def _build_settings(data_dir: Path, enable_two_stage: bool) -> AppSettings:
+        s = AppSettings.from_yaml(CONFIG_PATH)
+        s.storage.data_dir = str(data_dir)
+        s.enabled_chains = ["eip155:1"]
+        s.cexs = [
+            CEXVenueConfig(id="binance", ccxt_id="binance", enabled=True, taker_fee=0.001, rate_limit_rps=100.0)
+        ]
+        s.thresholds.min_duration_minutes = 1
+        s.thresholds.max_stage2_candidates_per_cycle = 20
+        s.thresholds.quote_anchor_sizes_usd = [100.0, 500.0, 5000.0]
+        s.thresholds.ladder_sizes_usd = [100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0]
+        s.thresholds.amm_fallback_chains = []
+        s.aggregators.enable_kyberswap = True
+        s.aggregators.provider_rate_limits = {"kyberswap": 1000.0, "lifi": 1000.0}
+        s.llm.enabled = False
+        s.scheduler.enable_two_stage_dex_probing = enable_two_stage
+        # Non-standard probe capital not in quote_anchor_sizes_usd
+        s.scheduler.two_stage_probe_capital_usd = 300.0
+        return s
+
+    mappings: list[VenueAssetMapping] = [
+        VenueAssetMapping(
+            canonical_id="usdt",
+            venue_type="CEX",
+            venue_name="binance",
+            venue_symbol="USDT",
+            base_symbol="USDT",
+            chain_id="eip155:1",
+            contract_address=ETH_USDT,
+            decimals=6,
+            deposit_enabled=True,
+            withdraw_enabled=True,
+            wallet_status_verified=True,
+        ),
+        # Fixed-cost-heavy route: withdraw fee = 18 tokens ($18 at $1), min_withdraw = 10 (< $300 probe!)
+        VenueAssetMapping(
+            canonical_id="fixed5k",
+            venue_type="CEX",
+            venue_name="binance",
+            venue_symbol="FIXED5K/USDT",
+            base_symbol="FIXED5K",
+            chain_id="eip155:1",
+            contract_address=fixed_addr,
+            decimals=6,
+            deposit_enabled=True,
+            withdraw_enabled=True,
+            withdraw_fee_tokens=30.0,
+            min_withdraw_tokens=10.0,
+            wallet_status_verified=True,
+        ),
+        VenueAssetMapping(
+            canonical_id="fixed5k",
+            venue_type="DEX",
+            venue_name="uniswap",
+            venue_symbol="FIXED5K",
+            base_symbol="FIXED5K",
+            chain_id="eip155:1",
+            contract_address=fixed_addr,
+            decimals=6,
+            pool_address=_make_tok_addr(950),
+            wallet_status_verified=True,
+        ),
+        # Small micro-pool ($8k liq): +25% at $100, -8% at $300/$500
+        VenueAssetMapping(
+            canonical_id="smallpool",
+            venue_type="CEX",
+            venue_name="binance",
+            venue_symbol="SMALL/USDT",
+            base_symbol="SMALL",
+            chain_id="eip155:1",
+            contract_address=small_addr,
+            decimals=6,
+            deposit_enabled=True,
+            withdraw_enabled=True,
+            withdraw_fee_tokens=0.0,
+            min_withdraw_tokens=1.0,
+            wallet_status_verified=True,
+        ),
+        VenueAssetMapping(
+            canonical_id="smallpool",
+            venue_type="DEX",
+            venue_name="uniswap",
+            venue_symbol="SMALL",
+            base_symbol="SMALL",
+            chain_id="eip155:1",
+            contract_address=small_addr,
+            decimals=6,
+            pool_address=_make_tok_addr(951),
+            wallet_status_verified=True,
+        ),
+    ]
+    for name, addr in noise_addrs.items():
+        idx = int(name.removeprefix("n"))
+        mappings.extend(
+            [
+                VenueAssetMapping(
+                    canonical_id=name,
+                    venue_type="CEX",
+                    venue_name="binance",
+                    venue_symbol=f"{name.upper()}/USDT",
+                    base_symbol=name.upper(),
+                    chain_id="eip155:1",
+                    contract_address=addr,
+                    decimals=6,
+                    deposit_enabled=True,
+                    withdraw_enabled=True,
+                    withdraw_fee_tokens=0.0,
+                    min_withdraw_tokens=1.0,
+                    wallet_status_verified=True,
+                ),
+                VenueAssetMapping(
+                    canonical_id=name,
+                    venue_type="DEX",
+                    venue_name="uniswap",
+                    venue_symbol=name.upper(),
+                    base_symbol=name.upper(),
+                    chain_id="eip155:1",
+                    contract_address=addr,
+                    decimals=6,
+                    pool_address=_make_tok_addr(1100 + idx),
+                    wallet_status_verified=True,
+                ),
+            ]
+        )
+
+    class _BinanceStub:
+        async def fetch_currencies(self) -> dict[str, Any]:
+            return {}
+
+        async def load_markets(self) -> dict[str, Any]:
+            return {}
+
+        async def fetch_tickers(self, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            out = {
+                "FIXED5K/USDT": {"last": 1.0, "bid": 1.0, "ask": 1.0, "quoteVolume": 500_000.0},
+                "SMALL/USDT": {"last": 1.0, "bid": 1.0, "ask": 1.0, "quoteVolume": 500_000.0},
+            }
+            for name in noise_addrs:
+                out[f"{name.upper()}/USDT"] = {"last": 1.0, "bid": 1.0, "ask": 1.0, "quoteVolume": 500_000.0}
+            return out
+
+        async def fetch_order_book(self, symbol: str, limit: int = 50) -> dict[str, Any]:
+            return {"bids": [[1.0, 50_000.0]], "asks": [[1.0, 50_000.0]]}
+
+        async def fetch_trades(self, symbol: str) -> list[dict[str, Any]]:
+            return [{"cost": 50_000.0}]
+
+        async def close(self) -> None:
+            return None
+
+    ds_pools = [
+        {
+            "chainId": "ethereum",
+            "dexId": "uniswap",
+            "pairAddress": _make_tok_addr(950),
+            "baseToken": {"address": fixed_addr, "symbol": "FIXED5K"},
+            "quoteToken": {"address": ETH_USDT, "symbol": "USDT"},
+            "priceUsd": "1.25",
+            "liquidity": {"usd": 500_000.0},
+            "volume": {"h24": 500_000.0, "h1": 20_000.0},
+        },
+        {
+            "chainId": "ethereum",
+            "dexId": "uniswap",
+            "pairAddress": _make_tok_addr(951),
+            "baseToken": {"address": small_addr, "symbol": "SMALL"},
+            "quoteToken": {"address": ETH_USDT, "symbol": "USDT"},
+            "priceUsd": "0.80",
+            "liquidity": {"usd": 8_000.0},
+            "volume": {"h24": 50_000.0, "h1": 5_000.0},
+        },
+    ]
+    for name, addr in noise_addrs.items():
+        idx = int(name.removeprefix("n"))
+        ds_pools.append(
+            {
+                "chainId": "ethereum",
+                "dexId": "uniswap",
+                "pairAddress": _make_tok_addr(1100 + idx),
+                "baseToken": {"address": addr, "symbol": name.upper()},
+                "quoteToken": {"address": ETH_USDT, "symbol": "USDT"},
+                "priceUsd": "0.80",
+                "liquidity": {"usd": 200_000.0},
+                "volume": {"h24": 100_000.0, "h1": 10_000.0},
+            }
+        )
+
+    def _quote_handler(request: httpx.Request) -> httpx.Response:
+        tok_in = request.url.params["tokenIn"].lower()
+        tok_out = request.url.params["tokenOut"].lower()
+        amt_raw = int(request.url.params["amountIn"])
+        amt_usd = amt_raw / 1_000_000.0
+        if tok_in == fixed_addr.lower():
+            # +6.0% gross at $5k -> ~$263 (+5.25%), vs at $300 -> -$12.2 (-4.07% < -2%)
+            out_raw = int(round(amt_raw * 1.06))
+        elif tok_out == small_addr.lower():
+            # Profitable at $100 (+30%), -8% at $300/$500
+            out_raw = int(round(amt_raw * (1.30 if amt_usd <= 150.0 else 0.92)))
+        else:
+            out_raw = int(round(amt_raw * 0.92))
+        return httpx.Response(
+            200,
+            json={"code": 0, "data": {"routeSummary": {"amountOut": str(out_raw), "gasUsd": "0.20"}}},
+        )
+
+    async def _run_one(sub_dir: Path, two_stage: bool) -> HandoffCycleSnapshot:
+        settings = _build_settings(sub_dir, two_stage)
+        sink = BufferedParquetSink(sub_dir)
+        pipeline = MonitorPipeline(
+            settings=settings,
+            chain_registry=reg,
+            cex_collectors=[
+                CEXCollector(
+                    settings.cexs[0],
+                    exchange_client=_BinanceStub(),
+                    chain_registry=reg,
+                    retry_wait_min_s=0.0,
+                    retry_wait_max_s=0.0,
+                )
+            ],
+            dex_screener=DexScreenerCollector(
+                client=httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=ds_pools)))
+            ),
+            dex_quote=DexQuoteCollector(
+                client=httpx.AsyncClient(transport=httpx.MockTransport(_quote_handler)),
+                owns_client=True,
+                rate_limit_rps=1000.0,
+                max_retries=0,
+                enable_kyberswap=True,
+                provider_rate_limits={"kyberswap": 1000.0, "lifi": 1000.0},
+            ),
+            bridge_collector=LifiBridgeCollector(
+                client=httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(404)))
+            ),
+            goplus_collector=GoPlusSecurityCollector(
+                client=httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json={"result": {}})))
+            ),
+            sink=sink,
+            repo=DuckDBRepository(sub_dir, sink=sink),
+            fsm=AnomalyFSM(
+                cooldown_minutes=settings.fsm.cooldown_minutes,
+                uncertain_cooldown_minutes=settings.fsm.uncertain_cooldown_minutes,
+                spread_jump_threshold=settings.fsm.spread_jump_threshold,
+                resolve_after_minutes=settings.fsm.resolve_after_minutes,
+            ),
+            ai_analyst=AIAnalyst(settings.llm.model_copy(update={"enabled": False})),
+            webhook_notifier=WebhookNotifier(WebhookConfig()),
+            mapping_fetcher=lambda: _async_val(mappings),
+            clock=lambda: NOW,
+        )
+        summary = await pipeline.run_cycle(now_ts=NOW)
+        await pipeline.close()
+        assert summary.handoff_snapshot_path is not None
+        return HandoffCycleSnapshot.model_validate_json(
+            Path(summary.handoff_snapshot_path).read_text(encoding="utf-8")
+        )
+
+    base_snap = await _run_one(tmp_path / "base", False)
+    two_snap = await _run_one(tmp_path / "two", True)
+    base_by_cid = {p.target_canonical_id: p for p in base_snap.all_candidates}
+    two_by_cid = {p.target_canonical_id: p for p in two_snap.all_candidates}
+
+    for cid in ("fixed5k", "smallpool"):
+        assert base_by_cid[cid].optimal_capital_usd > 0.0
+        assert two_by_cid[cid].handoff_tier == base_by_cid[cid].handoff_tier
+        assert two_by_cid[cid].optimal_capital_usd == pytest.approx(base_by_cid[cid].optimal_capital_usd)
+        assert two_by_cid[cid].expected_net_profit_usd == pytest.approx(
+            base_by_cid[cid].expected_net_profit_usd
+        )

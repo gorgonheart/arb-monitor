@@ -290,3 +290,13 @@ async def test_duckdb_repository_reads_mixed_old_and_new_cycle_telemetry_schemas
     assert report.total_collector_cooldown_count == 2
     assert report.rate_limited_cycles == 1
     assert report.rate_limited_cycle_ratio == pytest.approx(0.5)
+
+
+def test_classify_exception_maps_httpx_and_ccxt_timeouts_to_timeout() -> None:
+    import ccxt
+    from arb_monitor.collectors.base import _classify_exception
+
+    assert _classify_exception(httpx.ReadTimeout("read timed out")) == "timeout"
+    assert _classify_exception(httpx.ConnectTimeout("connect timed out")) == "timeout"
+    assert _classify_exception(ccxt.RequestTimeout("exchange timeout")) == "timeout"
+    assert _classify_exception(httpx.ConnectError("connection reset")) == "transport"
