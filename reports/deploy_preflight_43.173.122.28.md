@@ -317,3 +317,113 @@ EVM ladder depth is steady per minute after the restart: `uniswap 169`, `pancake
 | 3 | Respect long-window 429, no instant retry | done (§8.2) |
 | 4 | Two-stage anchor probing ($500 first) | **not started** |
 | 5 | Split `quote_rate_limited` / `circuit_open` from real illiquidity in telemetry | **not started** |
+
+## 10. Status check at 19:50 (2h37m after the taker restart)
+
+| Item | Value |
+| --- | --- |
+| pm2 | online, 2h37m uptime, 3 manual restarts, 0 unstable |
+| CPU / RSS / threads | 3.3% / 618 MB / 30 |
+| Host | load 0.00, 1.29 GB of 7.7 GB used, disk 68% |
+| Cycles | 180 in the 3h report window, no gap > 90 s |
+| regular p50 / p95 | 14.81 s / 33.42 s (gate 120 s) |
+| discovery max | 72.44 s |
+| `collector_call_failed` / `circuit_open` / HTTP 4xx | **0 / 0 / 3** (1×400, 2×404, debug-level `domain_miss`) |
+| error.log | only the `KeyboardInterrupt` from the 17:12 pm2 restart |
+| Edge cache hit rate | 77.75% |
+| Data | 38 MB, 147–148 files/dataset, coarse_quotes 923,602 rows, candidate_packets 7,686 |
+
+`diagnostics.report` → `reports/m1_server_3h_report.md`: only failing gate is **span 2.98 h < 24 h**;
+p95, binance coverage (96.84%) and error budget all pass.
+
+Funnel over the window: 540 QUARANTINED (all SNDKB) + 2,632 REJECTED, **0 actionable**. Hard rejects:
+`insufficient_liquidity` 2,166 · `insufficient_buy_liquidity` 245 · `insufficient_sell_liquidity` 119 ·
+`bridge_latency_exceeded` 101 · `TRANSFER_PAUSABLE` 19 · `no_bridge_route` 1 ·
+**`insufficient_dex_liquidity` 0** — the last one is the proof that EVM ladder fetching is healthy now.
+Rejected net spread p50 −0.0042%, p90 +0.0184%, max +0.0383%: the market simply has no dislocation.
+
+Two things worth flagging:
+
+1. **`aster` executability is 0%** (57 quoted, 0 verified) — not an M1 gate (only binance is required) but
+   any path using aster legs is unexecutable in practice.
+2. SSH from the workstation twice returned `Connection closed by 43.173.122.28 port 22` under rapid
+   successive connections, then recovered — sshd `MaxStartups`/rate limiting, not a service fault.
+
+## 11. 0x quote-only notice — mitigation (19:49–20:00)
+
+### 11.1 Why 0x flagged us
+
+The collector calls `0x /swap/allowance-holder/price` once per ladder anchor, and the ladder carries
+**4 anchors** (`100 / 500 / 5000` + `max_ladder×1.10 = 5500`). Every EVM edge therefore costs 4 0x
+requests per cycle, on `eip155:1/56/42161/8453`, and the shadow run **never submits a trade** — which is
+exactly the pattern 0x meters ("quotes without trades"). Estimates at 60 s cadence: ~60–90 0x requests
+per cycle, i.e. 3.6k–5.4k per hour, ~0.1 M per day, with a 100% quote-to-trade ratio of zero.
+
+### 11.2 Immediate action (done, 19:51)
+
+| Step | Result |
+| --- | --- |
+| Comment out `ARB_MONITOR__AGGREGATORS__ZEROX_API_KEY` in the deployed `.env` (backup `.env.bak-1951`) | key no longer active |
+| `pm2 restart arb-monitor` | pid 916486, online |
+| `/proc/<pid>/environ` check | **0 occurrences** of `ZEROX_API_KEY` — 0x traffic is now zero |
+| Log 19:51→20:00 | 0 `collector_call_failed`, 0 `circuit_open`, 2× `HTTP 404` (lifi_bridge no-route, debug) |
+
+Cost of dropping 0x on the **old build**: `stage2_prefetch_s` 9.9 s → **22.4 s** (cycle ~26 s), because all
+EVM ladders now queue on KyberSwap's shared 2.5 rps budget instead of being spread over 0x's 4 rps first.
+No 429 appeared, but 2.5 rps is 83 % of Kyber's 3 rps ceiling — sustained for 24 h that is an avoidable risk.
+
+### 11.3 Code: kill switch + verified new build
+
+`aggregators.enable_zerox` (default `true`) now gates the 0x branch, wired through `pipeline.py`, with a
+regression test (`test_zerox_disabled_never_calls_provider_even_with_a_key`). Local suite **197 passed**.
+
+`HEAD` (`b24f0be`, by the other session) already contains the two hardening items that were open:
+
+- `f2cde27` two-stage DEX anchor probing (`enable_two_stage_dex_probing`, probe at $500, expand only when
+  the coarse spread clears `two_stage_coarse_min_net_spread_pct`) + a full-ladder golden test;
+- `2a79adf` stateless quote failure reasons (`FetchFailureReason`) + 429 telemetry + `union_by_name`
+  Parquet evolution, i.e. the §5 blindness fix.
+
+That build was verified on the server in an isolated copy (`/tmp/arb-new`, existing venv, `PYTHONPATH`
+override): **196 passed**, 1 failure only because the temp copy lacks `.gitignore`.
+
+### 11.4 Recommendation
+
+Deploy `HEAD` with `enable_zerox: false`:
+
+1. requests per DEX edge drop **4 → 1** (two-stage), so Kyber load falls ~70 % to ~0.7 rps — the 0x removal
+   stops being a throughput penalty and `stage2_prefetch` should return to ~7–8 s;
+2. `collector_429_count` / failure reasons finally show up in telemetry, so the next quota problem is
+   visible instead of silent;
+3. 0x stays off for the whole shadow run — re-enable (`enable_zerox: true`) only when the loop actually
+   submits trades, which is what their terms price the free key against.
+
+Deploying changes collector behaviour, so the M1 24 h window should be counted from the deploy timestamp
+(the 12:35→19:44 and 19:51→deploy segments are different regimes anyway).
+
+---
+
+## 12. M3 Data Readiness (20:16) — deploy gate
+
+Full analysis: [`m3_data_readiness_2026-11-30.md`](./m3_data_readiness_2026-11-30.md). Query window
+12:35→20:10 (7h35m, 4 regimes), DuckDB over the live `timeseries/`.
+
+**Blocking finding**: `TIER_A_TRIAL_EXEC = TIER_B = WATCHLIST = 0` for the entire window. All 8,172 packets
+are REJECTED (6,864) or QUARANTINED (1,270, all SNDKB fake +6.94 % spreads). Max **crypto** net spread ever
+observed is **4.55 bps** (GRAM, 857 rows), against `min_handoff_net_spread_pct=0.15 %` and
+`net_spread_pct=0.20 %`. `min_net_profit_usd=25` at `trial_capital_usd=100` would require a 25 % spread —
+the threshold set is internally inconsistent, so no tier can ever be produced by this market.
+
+**Second blocker**: `packet_json.legs` / `trial_legs` are empty arrays for every REJECTED packet (hard reject
+runs before leg specs are built), while `PaperDriftSimulator` locks t0/t_exit via exactly those legs.
+Relaxing the tier gate alone will not produce paper trades.
+
+**Data that *is* usable for M3 tuning**: `estimated_total_duration_s` (CEX_DEX 68 s, DEX_DEX_XCHAIN 140 s,
+MULTI_HOP p50 160 s / max 499 s, DEX_CEX 317 s), `consecutive_duration_min` (p90 60 min, only GRAM is
+persistent), path-signature recurrence (p50 gap 1.0 min, no same-minute duplicates), and the raw→net cost
+drag in `verified_anomalies` (0.055 pp MULTI_HOP, 0.428 pp DEX_CEX).
+
+**Gate decision**: deploy `b24f0be` with `enable_zerox: false` and **do not start** `arb_monitor.paper run`
+(Route A). M1 24 h window restarts at deploy time. M3 thresholds stay frozen until the evaluated universe is
+widened (Bybit/Bitget/Ethereum + larger `max_stage2_candidates_per_cycle`), otherwise a "positive expectancy"
+would only be noise or tokenized-stock artefacts.
