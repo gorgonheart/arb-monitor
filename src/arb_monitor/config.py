@@ -153,6 +153,9 @@ class SchedulerConfig(BaseModel):
     failed_discovery_retry_minutes: float = 10.0
     stage0_lifi_timeout_s: float = 180.0
     stage0_coingecko_timeout_s: float = 90.0
+    enable_two_stage_dex_probing: bool = True
+    two_stage_probe_capital_usd: float = 500.0
+    two_stage_coarse_min_net_spread_pct: float = -0.02
 
 
 class ConsoleConfig(BaseModel):
@@ -167,12 +170,17 @@ class AggregatorsConfig(BaseModel):
     """Optional API keys and endpoints for DEX aggregators and cross-chain bridge APIs."""
 
     zerox_api_key: str | None = None
+    # 0x v2 rejects burn/placeholder takers; set a real wallet address to enable 0x quotes.
+    zerox_taker_address: str | None = None
     oneinch_api_key: str | None = None
     lifi_api_key: str | None = None
     coingecko_api_key: str | None = None
     trongrid_api_key: str | None = None
     enable_kyberswap: bool = True
     jupiter_base_url: str = "https://lite-api.jup.ag/swap/v1"
+    # Per-provider request budgets (requests/second) shared across all chains. Upstream quotas
+    # are per provider, so leaving these unset lets each chain run its own full-rate limiter.
+    provider_rate_limits: dict[str, float] = Field(default_factory=dict)
 
 
 class OpsHealthConfig(BaseModel):

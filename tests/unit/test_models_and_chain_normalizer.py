@@ -279,7 +279,7 @@ def test_settings_example_loads_initial_4_cexs_and_4_chains(monkeypatch):
     assert all_cex_ids == ["binance", "okx", "gate", "mexc"]
     assert hybrid_ids == ["hyperliquid", "aster", "backpack"]
     gate_cfg = next(c for c in settings.cexs if c.id == "gate")
-    assert gate_cfg.ccxt_id == "gateio"
+    assert gate_cfg.ccxt_id == "gate"
     assert gate_cfg.coingecko_exchange_id == "gate"
     assert gate_cfg.taker_fee == pytest.approx(0.002)
     assert settings.enabled_chains == [
@@ -300,6 +300,17 @@ def test_settings_example_loads_initial_4_cexs_and_4_chains(monkeypatch):
     monkeypatch.setenv("ARB_MONITOR__THRESHOLDS__NET_SPREAD_PCT", "0.25")
     overridden = AppSettings.from_yaml(Path("config/settings.example.yaml"))
     assert overridden.thresholds.net_spread_pct == pytest.approx(0.25)
+
+
+def test_pyproject_declares_required_runtime_dependencies() -> None:
+    import tomllib
+
+    data = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+    deps = data["project"]["dependencies"]
+    joined = "\n".join(deps)
+    for pkg in ("rich", "fastapi", "uvicorn", "python-dotenv"):
+        assert pkg in joined
+    assert any(d.startswith("ccxt>=4.0,<5.0") for d in deps)
 
 
 def test_domain_models_smoke_construction():

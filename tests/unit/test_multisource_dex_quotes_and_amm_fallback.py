@@ -108,6 +108,87 @@ async def test_kyberswap_primary_and_isolated_breaker_fallback_to_lifi() -> None
 
 
 @pytest.mark.asyncio
+async def test_zerox_key_with_rejected_taker_falls_through_to_kyberswap() -> None:
+    """0x v2 400s on a burn-address taker; that must not black out the other EVM sources."""
+    eth_chain = CHAIN_REGISTRY.get_chain("eip155:1")
+    assert eth_chain is not None
+    tok = "0x6982508145454ce325ddbe47a25d4ec3d2311933"
+    seen_hosts: list[str] = []
+    seen_headers: dict[str, str] = {}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen_hosts.append(request.url.host)
+        if request.url.host == "api.0x.org":
+            return httpx.Response(
+                400,
+                json={
+                    "name": "INPUT_INVALID",
+                    "details": [{"field": "taker", "reason": "Invalid ethereum user address."}],
+                },
+            )
+        if request.url.host == "aggregator-api.kyberswap.com":
+            seen_headers.update(request.headers)
+            amt_in = int(request.url.params["amountIn"])
+            return httpx.Response(
+                200,
+                json={"code": 0, "data": {"routeSummary": {"amountOut": str(amt_in * 2), "gasUsd": "0.18"}}},
+            )
+        return httpx.Response(404)
+
+    collector = DexQuoteCollector(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
+        owns_client=True,
+        rate_limit_rps=100.0,
+        max_retries=0,
+        enable_kyberswap=True,
+        zerox_api_key="zx-key",
+    )
+    try:
+        ladder = await collector.fetch_buy_ladder(eth_chain, tok, 6, anchor_sizes_usd=[100.0])
+    finally:
+        await collector.close()
+
+    assert ladder is not None
+    assert ladder.tiers[0].amount_out > 0
+    assert seen_hosts == ["api.0x.org", "aggregator-api.kyberswap.com"]
+    assert seen_headers.get("x-client-id") == "arb-monitor"
+
+
+@pytest.mark.asyncio
+async def test_zerox_valid_taker_short_circuits_before_kyberswap() -> None:
+    eth_chain = CHAIN_REGISTRY.get_chain("eip155:1")
+    assert eth_chain is not None
+    tok = "0x6982508145454ce325ddbe47a25d4ec3d2311933"
+    seen_hosts: list[str] = []
+    seen_taker: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen_hosts.append(request.url.host)
+        seen_taker.append(request.url.params.get("taker", ""))
+        amt_in = int(request.url.params["sellAmount"])
+        return httpx.Response(200, json={"buyAmount": str(amt_in * 2), "gasCostUsd": "0.12"})
+
+    collector = DexQuoteCollector(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
+        owns_client=True,
+        rate_limit_rps=100.0,
+        max_retries=0,
+        enable_kyberswap=True,
+        zerox_api_key="zx-key",
+        zerox_taker_address="0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045",
+    )
+    try:
+        ladder = await collector.fetch_buy_ladder(eth_chain, tok, 6, anchor_sizes_usd=[100.0])
+    finally:
+        await collector.close()
+
+    assert ladder is not None
+    assert seen_hosts == ["api.0x.org"]
+    assert seen_taker == ["0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"]
+    assert ladder.tiers[0].gas_cost_usd == pytest.approx(0.12)
+
+
+@pytest.mark.asyncio
 async def test_trongrid_sunswap_v2_direct_and_wtrx_two_hop_quote() -> None:
     tron_chain = CHAIN_REGISTRY.get_chain("tron:mainnet")
     assert tron_chain is not None
@@ -475,3 +556,60 @@ async def test_cex_wallet_refresh_failure_backs_off_instead_of_retrying_every_cy
         await collector.close()
 
     assert exchange.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_zerox_uses_readonly_price_endpoint_optional_taker_and_liquidity_available_fallthrough() -> None:
+    eth_chain = CHAIN_REGISTRY.get_chain("eip155:1")
+    assert eth_chain is not None
+    tok = "0x6982508145454ce325ddbe47a25d4ec3d2311933"
+    seen_requests: list[tuple[str, str, dict[str, str]]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append((request.url.host, request.url.path, dict(request.url.params)))
+        if request.url.host == "api.0x.org":
+            return httpx.Response(200, json={"liquidityAvailable": False, "buyAmount": "0"})
+        if request.url.host == "aggregator-api.kyberswap.com":
+            amt_in = int(request.url.params["amountIn"])
+            return httpx.Response(
+                200,
+                json={"code": 0, "data": {"routeSummary": {"amountOut": str(amt_in * 3), "gasUsd": "0.15"}}},
+            )
+        return httpx.Response(404)
+
+    collector = DexQuoteCollector(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
+        owns_client=True,
+        rate_limit_rps=100.0,
+        max_retries=0,
+        enable_kyberswap=True,
+        zerox_api_key="zx-key",
+    )
+    try:
+        ladder = await collector.fetch_buy_ladder(eth_chain, tok, 6, anchor_sizes_usd=[100.0])
+    finally:
+        await collector.close()
+
+    assert ladder is not None
+    assert ladder.tiers[0].amount_out == pytest.approx(300.0)
+    assert len(seen_requests) == 2
+    zx_host, zx_path, zx_params = seen_requests[0]
+    assert zx_host == "api.0x.org"
+    assert zx_path == "/swap/allowance-holder/price"
+    assert "taker" not in zx_params
+    assert seen_requests[1][0] == "aggregator-api.kyberswap.com"
+
+
+def test_ccxt_gateio_alias_falls_back_to_gate_when_missing(monkeypatch) -> None:
+    import arb_monitor.collectors.cex_ccxt as cex_mod
+
+    class _FakeGate:
+        def __init__(self, options: dict[str, Any]) -> None:
+            self.options = options
+
+    class _FakeCcxtAsync:
+        gate = _FakeGate
+
+    monkeypatch.setattr(cex_mod, "ccxt_async", _FakeCcxtAsync)
+    client = CEXCollector._build_ccxt_client(CEXVenueConfig(id="gate", ccxt_id="gateio"))
+    assert isinstance(client, _FakeGate)

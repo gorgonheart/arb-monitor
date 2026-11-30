@@ -574,3 +574,56 @@ async def test_wallet_coverage_grades_quoted_assets_not_full_universe(tmp_path: 
     assert binance["quoted_verified"] == 2
     assert binance["ratio"] == pytest.approx(1.0)
     assert binance["legacy_ratio"] == pytest.approx(0.2)
+
+
+@pytest.mark.asyncio
+async def test_shadow_run_report_handles_restarted_duplicate_cycle_numbers_in_same_partition(
+    tmp_path: Path,
+) -> None:
+    sink = BufferedParquetSink(base_dir=tmp_path, max_rows=5000, flush_interval_s=300.0)
+    t0 = datetime(2026, 11, 30, 10, 0, tzinfo=timezone.utc)
+    # 2 restarts on the same day, each starting at cycle_number=1..5
+    offsets_and_cycles = [
+        (0, 1, 10.0),
+        (1, 2, 12.0),
+        (2, 3, 14.0),
+        (3, 4, 16.0),
+        (4, 5, 18.0),
+        (10, 1, 20.0),
+        (11, 2, 22.0),
+        (12, 3, 24.0),
+        (13, 4, 26.0),
+        (14, 5, 28.0),
+    ]
+    for offset_min, cyc, dur in offsets_and_cycles:
+        await sink.enqueue_cycle_telemetry(
+            CycleTelemetryRecord(
+                ts=t0 + timedelta(minutes=offset_min),
+                cycle_number=cyc,
+                cycle_duration_s=dur,
+                is_discovery_cycle=False,
+                coarse_quotes_count=100,
+                stage1_noise_pools_filtered=1,
+                stage1_paths_count=5,
+                stage2_evaluated_count=5,
+                edge_cache_hits=3,
+                edge_cache_misses=2,
+                edge_cache_hit_rate=0.6,
+                tier_a_count=0,
+                tier_b_count=0,
+                watchlist_count=0,
+                quarantined_count=0,
+                rejected_count=0,
+                ai_calls_count=0,
+                alerts_dispatched=0,
+                collector_error_count=0,
+                wallet_verified_json="{}",
+            )
+        )
+    await sink.flush_all()
+
+    report = generate_shadow_run_report(tmp_path, hours=24.0)
+    assert report.total_cycles == 10
+    assert report.observed_span_hours == pytest.approx(14.0 / 60.0, abs=1e-4)
+    assert report.regular_cycle_p50_s == pytest.approx(19.0)
+    assert report.regular_cycle_p95_s == pytest.approx(27.1)

@@ -123,6 +123,9 @@ class CycleTelemetryRecord(BaseModel):
     ai_calls_count: int
     alerts_dispatched: int
     collector_error_count: int
+    collector_429_count: int = 0
+    collector_cooldown_count: int = 0
+    rate_limited_edge_count: int = 0
     wallet_verified_json: str
 
 

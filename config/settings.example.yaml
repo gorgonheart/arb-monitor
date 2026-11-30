@@ -16,7 +16,7 @@ cexs:
     timeout_s: 20.0
 
   - id: "gate"
-    ccxt_id: "gateio"
+    ccxt_id: "gate"
     coingecko_exchange_id: "gate"
     enabled: false
     taker_fee: 0.002
@@ -213,12 +213,21 @@ scheduler:
   failed_discovery_retry_minutes: 10.0
   stage0_lifi_timeout_s: 180.0
   stage0_coingecko_timeout_s: 90.0
+  enable_two_stage_dex_probing: true
+  two_stage_probe_capital_usd: 500.0
+  two_stage_coarse_min_net_spread_pct: -0.02
 
 aggregators:
   coingecko_api_key: null
   trongrid_api_key: null
   enable_kyberswap: true
   jupiter_base_url: "https://lite-api.jup.ag/swap/v1"
+  # Upstream quotas are per provider (all chains share one budget). Without these the
+  # per-chain 5 rps default fans out to 20 rps and trips 429s on every provider.
+  provider_rate_limits:
+    kyberswap: 2.5
+    lifi: 2.0
+    zerox: 4.0
 
 console:
   enabled: false

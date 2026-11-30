@@ -1,0 +1,558 @@
+"""Read-only M3 paper-execution drift simulator locking t0 entry and requoting exit at t_exit."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+import uuid
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+from typing import Literal
+
+import httpx
+import structlog
+
+from arb_monitor.collectors.cex_ccxt import CEXCollector
+from arb_monitor.collectors.dex_quote import DexQuoteCollector
+from arb_monitor.config import AppSettings
+from arb_monitor.engine.multihop_sim import _DEX_FAILURE_REASONS, _USD_STABLE_SYMBOLS
+from arb_monitor.engine.spread_calc import _walk_asks_for_usd, _walk_bids_for_tokens
+from arb_monitor.mapping.builder import load_mapping_parquet
+from arb_monitor.mapping.chain_normalizer import ChainRegistry, normalize_contract_address
+from arb_monitor.models.alert import SecurityReport
+from arb_monitor.models.asset import VenueAssetMapping
+from arb_monitor.models.handoff import (
+    ExecutionCandidatePacket,
+    ExecutionLegSpec,
+    HandoffCycleSnapshot,
+)
+from arb_monitor.paper.models import PaperTradeLegEval, PaperTradeRecord
+from arb_monitor.paper.storage import PaperTradeSink
+
+_SETTLEMENT_KINDS = frozenset(
+    {"ONCHAIN_WITHDRAW", "ONCHAIN_DEPOSIT", "ONCHAIN_TRANSFER", "CROSSCHAIN_BRIDGE"}
+)
+
+
+def _ensure_utc(ts: datetime) -> datetime:
+    if ts.tzinfo is None:
+        return ts.replace(tzinfo=timezone.utc)
+    return ts.astimezone(timezone.utc)
+
+
+def _default_decimals_for_chain(chain_id: str) -> int:
+    if chain_id == "solana:mainnet":
+        return 9
+    if chain_id == "tron:mainnet":
+        return 6
+    return 18
+
+
+class PaperDriftSimulator:
+    """Strictly read-only paper-execution drift simulator over M2 candidate packets."""
+
+    def __init__(
+        self,
+        *,
+        settings: AppSettings,
+        chain_registry: ChainRegistry,
+        cex_collectors: dict[str, CEXCollector],
+        dex_quote: DexQuoteCollector,
+        sink: PaperTradeSink,
+        api_base_url: str | None = None,
+        handoff_file: Path | None = None,
+        allowed_tiers: Sequence[str] = ("TIER_A_TRIAL_EXEC",),
+        capital_mode: Literal["trial", "optimal"] = "trial",
+        min_repeat_interval_s: float = 300.0,
+        max_concurrent_trades: int = 5,
+        max_wait_s: int = 900,
+        atomic_reaction_delay_s: float = 3.0,
+        mappings: Sequence[VenueAssetMapping] | None = None,
+        security_by_contract: Mapping[tuple[str, str], SecurityReport] | None = None,
+        fetch_candidates_fn: Callable[[], Awaitable[list[ExecutionCandidatePacket]]] | None = None,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    ) -> None:
+        self.settings = settings
+        self.chain_registry = chain_registry
+        self.cex_collectors = dict(cex_collectors)
+        self.dex_quote = dex_quote
+        self.sink = sink
+        self.api_base_url = api_base_url.rstrip("/") if api_base_url else None
+        self.handoff_file = Path(handoff_file) if handoff_file else None
+        self.allowed_tiers = tuple(t.strip() for t in allowed_tiers if t and t.strip())
+        self.capital_mode = capital_mode
+        self.min_repeat_interval_s = max(0.0, float(min_repeat_interval_s))
+        self.max_concurrent_trades = max(1, int(max_concurrent_trades))
+        self.max_wait_s = max(1, int(max_wait_s))
+        self.atomic_reaction_delay_s = max(0.0, float(atomic_reaction_delay_s))
+        self._fetch_candidates_fn = fetch_candidates_fn
+        self._sleep_fn = sleep_fn
+        self._clock = clock
+        self._logger = structlog.get_logger().bind(component="paper_drift_simulator")
+
+        self.in_flight_signatures: set[str] = set()
+        self.last_traded_at: dict[str, datetime] = {}
+        self._semaphore = asyncio.Semaphore(self.max_concurrent_trades)
+
+        resolved_mappings = list(mappings) if mappings is not None else self._try_load_mappings()
+        self._decimals_by_contract: dict[tuple[str, str], int] = {}
+        self._cex_multipliers: dict[tuple[str, str], Decimal] = {}
+        for chain_id, c_info in self.chain_registry.chains.items():
+            norm_qt = normalize_contract_address(chain_id, c_info.quote_token.address)
+            self._decimals_by_contract[(chain_id, norm_qt)] = c_info.quote_token.decimals
+        for m in resolved_mappings:
+            if m.chain_id and m.contract_address:
+                norm_c = normalize_contract_address(m.chain_id, m.contract_address)
+                self._decimals_by_contract[(m.chain_id, norm_c)] = m.decimals
+            if m.venue_type == "CEX" and m.venue_symbol:
+                self._cex_multipliers[(m.venue_name, m.venue_symbol)] = m.unit_multiplier
+        self._security_by_contract: dict[tuple[str, str], SecurityReport] = {
+            (cid, normalize_contract_address(cid, addr)): rep
+            for (cid, addr), rep in (security_by_contract or {}).items()
+        }
+
+    def _try_load_mappings(self) -> list[VenueAssetMapping]:
+        mapping_path = self.sink.base_dir / "mapping" / "asset_mapping.parquet"
+        if not mapping_path.exists():
+            return []
+        try:
+            return load_mapping_parquet(mapping_path)
+        except Exception:
+            return []
+
+    def _resolve_token_decimals(
+        self,
+        chain_id: str,
+        contract: str | None,
+        symbol: str,
+    ) -> int:
+        if contract:
+            norm_c = normalize_contract_address(chain_id, contract)
+            dec = self._decimals_by_contract.get((chain_id, norm_c))
+            if dec is not None:
+                return dec
+        c_info = self.chain_registry.get_chain(chain_id)
+        if c_info is not None and symbol.strip().upper() in _USD_STABLE_SYMBOLS:
+            return c_info.quote_token.decimals
+        return _default_decimals_for_chain(chain_id)
+
+    async def fetch_candidates(self, *, limit: int = 20) -> list[ExecutionCandidatePacket]:
+        """Fetch eligible candidate packets from callback, HTTP API, or handoff JSON."""
+        if self._fetch_candidates_fn is not None:
+            packets = await self._fetch_candidates_fn()
+            if not self.allowed_tiers:
+                return list(packets)[:limit]
+            return [p for p in packets if p.handoff_tier in self.allowed_tiers][:limit]
+
+        if self.api_base_url:
+            tiers_param = ",".join(self.allowed_tiers) if self.allowed_tiers else ""
+            async with httpx.AsyncClient(trust_env=False, timeout=10.0) as client:
+                resp = await client.get(
+                    f"{self.api_base_url}/api/v1/candidates/top",
+                    params={"tiers": tiers_param, "limit": limit},
+                )
+                resp.raise_for_status()
+                payload = resp.json()
+            raw_list = payload.get("candidates") or []
+            return [ExecutionCandidatePacket.model_validate(item) for item in raw_list]
+
+        if self.handoff_file and self.handoff_file.exists():
+            snap = HandoffCycleSnapshot.model_validate_json(
+                self.handoff_file.read_text(encoding="utf-8")
+            )
+            source = snap.all_candidates if snap.all_candidates else snap.top_candidates
+            filtered = [
+                p
+                for p in source
+                if not self.allowed_tiers or p.handoff_tier in self.allowed_tiers
+            ]
+            filtered.sort(key=lambda p: (p.rank, -p.actionability_score))
+            return filtered[:limit]
+
+        return []
+
+    @staticmethod
+    def _split_legs(
+        legs: Sequence[ExecutionLegSpec],
+    ) -> tuple[list[ExecutionLegSpec], list[ExecutionLegSpec], list[ExecutionLegSpec]]:
+        first_settlement_idx = next(
+            (idx for idx, leg in enumerate(legs) if leg.kind in _SETTLEMENT_KINDS),
+            None,
+        )
+        if first_settlement_idx is None:
+            if not legs:
+                return [], [], []
+            return [legs[0]], [], list(legs[1:])
+
+        entry_legs = list(legs[:first_settlement_idx])
+        transit_end = first_settlement_idx
+        while transit_end < len(legs) and legs[transit_end].kind in _SETTLEMENT_KINDS:
+            transit_end += 1
+        transit_legs = list(legs[first_settlement_idx:transit_end])
+        exit_legs = list(legs[transit_end:])
+        return entry_legs, transit_legs, exit_legs
+
+    async def _requote_exit_leg(
+        self,
+        leg: ExecutionLegSpec,
+        current_amount: float,
+        t_exit_ts: datetime,
+    ) -> tuple[float, float, str | None]:
+        """Re-fetch live liquidity at t_exit for one leg; return (out_amount, fixed_fee_usd, failure_reason)."""
+        if leg.kind in ("CEX_SPOT_SELL", "CEX_SPOT_BUY"):
+            cex = self.cex_collectors.get(leg.venue)
+            if cex is None:
+                return 0.0, 0.0, "missing_cex_collector"
+            quote_sym = leg.pair_or_route.split("/", 1)[1].strip().upper() if "/" in leg.pair_or_route else "USDT"
+            q_rate = (
+                1.0
+                if quote_sym in _USD_STABLE_SYMBOLS
+                else cex.last_quote_usd_rates.get(quote_sym, 1.0)
+            )
+            mult = self._cex_multipliers.get((leg.venue, leg.pair_or_route), Decimal("1"))
+            usd_book, raw_book, _ = await cex.fetch_raw_orderbook_and_vol15m(
+                symbol=leg.pair_or_route,
+                quote_usd_rate=q_rate,
+                unit_multiplier=mult,
+                now_ts=t_exit_ts,
+            )
+            is_usd_quote = (
+                (leg.out_asset if leg.kind == "CEX_SPOT_SELL" else leg.in_asset).strip().upper()
+                in _USD_STABLE_SYMBOLS
+            )
+            book = usd_book if is_usd_quote else raw_book
+            if leg.kind == "CEX_SPOT_SELL":
+                if book is None or not book.bids:
+                    return 0.0, 0.0, "insufficient_sell_liquidity"
+                gross_out = _walk_bids_for_tokens(book.bids, current_amount)
+                if gross_out is None or gross_out <= 0.0:
+                    return 0.0, 0.0, "insufficient_sell_liquidity"
+            else:
+                if book is None or not book.asks:
+                    return 0.0, 0.0, "insufficient_buy_liquidity"
+                gross_out = _walk_asks_for_usd(book.asks, current_amount)
+                if gross_out is None or gross_out <= 0.0:
+                    return 0.0, 0.0, "insufficient_buy_liquidity"
+            realized_out = gross_out * (1.0 - cex.cfg.taker_fee)
+            return realized_out, 0.0, None
+
+        if leg.kind == "DEX_SWAP":
+            chain_id = leg.chain_id or ""
+            chain_info = self.chain_registry.get_chain(chain_id)
+            if chain_info is None or not leg.in_contract or not leg.out_contract:
+                return 0.0, 0.0, "insufficient_dex_liquidity"
+            in_dec = self._resolve_token_decimals(chain_id, leg.in_contract, leg.in_asset)
+            out_dec = self._resolve_token_decimals(chain_id, leg.out_contract, leg.out_asset)
+            side: Literal["BUY", "SELL"] = (
+                "SELL" if leg.out_asset.strip().upper() in _USD_STABLE_SYMBOLS else "BUY"
+            )
+            ladder, reason = await self.dex_quote.fetch_pair_ladder_with_reason(
+                chain_info,
+                from_token=leg.in_contract,
+                from_decimals=in_dec,
+                to_token=leg.out_contract,
+                to_decimals=out_dec,
+                anchor_inputs=[current_amount],
+                side=side,
+            )
+            tier = ladder.quote_for_input(current_amount) if ladder is not None else None
+            if ladder is None or tier is None or tier.amount_out <= 0.0:
+                mapped = (
+                    _DEX_FAILURE_REASONS.get(reason or "", "insufficient_dex_liquidity")
+                    if ladder is None
+                    else "insufficient_dex_liquidity"
+                )
+                return 0.0, 0.0, mapped
+            extra_fee = 0.0 if ladder.quote_includes_dex_fee else 0.003
+            sec_in = self._security_by_contract.get(
+                (chain_id, normalize_contract_address(chain_id, leg.in_contract))
+            )
+            sec_out = self._security_by_contract.get(
+                (chain_id, normalize_contract_address(chain_id, leg.out_contract))
+            )
+            buy_tax = (
+                sec_out.buy_tax
+                if (sec_out is not None and leg.out_asset.strip().upper() not in _USD_STABLE_SYMBOLS)
+                else 0.0
+            )
+            sell_tax = (
+                sec_in.sell_tax
+                if (sec_in is not None and leg.in_asset.strip().upper() not in _USD_STABLE_SYMBOLS)
+                else 0.0
+            )
+            realized_out = tier.amount_out * (1.0 - extra_fee) * (1.0 - buy_tax) * (1.0 - sell_tax)
+            gas_usd = tier.gas_cost_usd if tier.gas_cost_usd > 0.0 else leg.fee_usd
+            return realized_out, gas_usd, None
+
+        if leg.kind in _SETTLEMENT_KINDS:
+            return current_amount, leg.fee_usd, None
+
+        return 0.0, 0.0, f"unsupported_leg_kind:{leg.kind}"
+
+    async def execute_paper_trade(self, packet: ExecutionCandidatePacket) -> PaperTradeRecord:
+        """Lock t0 entry/transit legs, sleep transit duration, requote exit legs, and persist."""
+        t0_ts = _ensure_utc(self._clock())
+        use_trial = self.capital_mode == "trial" and bool(packet.trial_legs)
+        selected_legs = packet.trial_legs if use_trial else packet.legs
+        capital_usd = (
+            packet.recommended_trial_capital_usd if use_trial else packet.optimal_capital_usd
+        )
+        if capital_usd <= 0.0 and selected_legs:
+            capital_usd = selected_legs[0].in_amount
+
+        if not use_trial or not selected_legs or abs(capital_usd - packet.optimal_capital_usd) < 1e-6:
+            predicted_net_profit_usd = packet.expected_net_profit_usd
+            predicted_net_spread_pct = (
+                predicted_net_profit_usd / capital_usd
+                if capital_usd > 0.0
+                else packet.expected_net_spread_pct
+            )
+        else:
+            pred_fixed = sum(
+                leg.fee_usd
+                for leg in selected_legs
+                if leg.kind not in ("CEX_SPOT_BUY", "CEX_SPOT_SELL")
+            )
+            pred_v_out = selected_legs[-1].expected_out_amount
+            predicted_net_profit_usd = pred_v_out - capital_usd - pred_fixed
+            predicted_net_spread_pct = (
+                predicted_net_profit_usd / capital_usd if capital_usd > 0.0 else 0.0
+            )
+
+        entry_legs, transit_legs, exit_legs = self._split_legs(selected_legs)
+        if transit_legs:
+            transit_wait_s = float(min(self.max_wait_s, sum(l.estimated_seconds for l in transit_legs)))
+        else:
+            transit_wait_s = float(min(self.max_wait_s, self.atomic_reaction_delay_s))
+
+        leg_evals: list[PaperTradeLegEval] = []
+        fixed_cost_usd = 0.0
+        current_amount = capital_usd
+
+        for leg in entry_legs:
+            current_amount = leg.expected_out_amount
+            if leg.kind not in ("CEX_SPOT_BUY", "CEX_SPOT_SELL"):
+                fixed_cost_usd += leg.fee_usd
+            leg_evals.append(
+                PaperTradeLegEval(
+                    step=leg.step,
+                    kind=leg.kind,
+                    venue=leg.venue,
+                    chain_id=leg.chain_id,
+                    pair_or_route=leg.pair_or_route,
+                    phase="ENTRY_LOCKED",
+                    in_amount=leg.in_amount,
+                    predicted_out_amount=leg.expected_out_amount,
+                    realized_out_amount=leg.expected_out_amount,
+                    fee_usd=leg.fee_usd,
+                    estimated_seconds=leg.estimated_seconds,
+                    status="ok",
+                )
+            )
+
+        for leg in transit_legs:
+            current_amount = leg.expected_out_amount
+            if leg.kind not in ("CEX_SPOT_BUY", "CEX_SPOT_SELL"):
+                fixed_cost_usd += leg.fee_usd
+            leg_evals.append(
+                PaperTradeLegEval(
+                    step=leg.step,
+                    kind=leg.kind,
+                    venue=leg.venue,
+                    chain_id=leg.chain_id,
+                    pair_or_route=leg.pair_or_route,
+                    phase="TRANSIT",
+                    in_amount=leg.in_amount,
+                    predicted_out_amount=leg.expected_out_amount,
+                    realized_out_amount=leg.expected_out_amount,
+                    fee_usd=leg.fee_usd,
+                    estimated_seconds=leg.estimated_seconds,
+                    status="ok",
+                )
+            )
+
+        if transit_wait_s > 0.0:
+            await self._sleep_fn(transit_wait_s)
+        t_exit_ts = _ensure_utc(self._clock())
+
+        exit_feasible = True
+        exit_infeasible_reason: str | None = None
+        for leg in exit_legs:
+            if not exit_feasible:
+                leg_evals.append(
+                    PaperTradeLegEval(
+                        step=leg.step,
+                        kind=leg.kind,
+                        venue=leg.venue,
+                        chain_id=leg.chain_id,
+                        pair_or_route=leg.pair_or_route,
+                        phase="EXIT_REQUOTED",
+                        in_amount=0.0,
+                        predicted_out_amount=leg.expected_out_amount,
+                        realized_out_amount=0.0,
+                        fee_usd=0.0,
+                        estimated_seconds=leg.estimated_seconds,
+                        status="skipped_prior_exit_failure",
+                    )
+                )
+                continue
+
+            out_amt, leg_fixed_fee, fail_reason = await self._requote_exit_leg(
+                leg, current_amount, t_exit_ts
+            )
+            if fail_reason is not None:
+                exit_feasible = False
+                exit_infeasible_reason = fail_reason
+                leg_evals.append(
+                    PaperTradeLegEval(
+                        step=leg.step,
+                        kind=leg.kind,
+                        venue=leg.venue,
+                        chain_id=leg.chain_id,
+                        pair_or_route=leg.pair_or_route,
+                        phase="EXIT_REQUOTED",
+                        in_amount=current_amount,
+                        predicted_out_amount=leg.expected_out_amount,
+                        realized_out_amount=0.0,
+                        fee_usd=0.0,
+                        estimated_seconds=leg.estimated_seconds,
+                        status=fail_reason,
+                    )
+                )
+                current_amount = 0.0
+            else:
+                fixed_cost_usd += leg_fixed_fee
+                leg_evals.append(
+                    PaperTradeLegEval(
+                        step=leg.step,
+                        kind=leg.kind,
+                        venue=leg.venue,
+                        chain_id=leg.chain_id,
+                        pair_or_route=leg.pair_or_route,
+                        phase="EXIT_REQUOTED",
+                        in_amount=current_amount,
+                        predicted_out_amount=leg.expected_out_amount,
+                        realized_out_amount=out_amt,
+                        fee_usd=leg_fixed_fee if leg_fixed_fee > 0.0 else leg.fee_usd,
+                        estimated_seconds=leg.estimated_seconds,
+                        status="ok",
+                    )
+                )
+                current_amount = out_amt
+
+        realized_v_out_usd = current_amount if exit_feasible else 0.0
+        realized_net_profit_usd = realized_v_out_usd - capital_usd - fixed_cost_usd
+        realized_net_spread_pct = (
+            realized_net_profit_usd / capital_usd if capital_usd > 0.0 else 0.0
+        )
+        drift_usd = realized_net_profit_usd - predicted_net_profit_usd
+        drift_bps = (realized_net_spread_pct - predicted_net_spread_pct) * 10_000.0
+        win = bool(exit_feasible and realized_net_profit_usd > 0.0)
+
+        record = PaperTradeRecord(
+            trade_id=f"paper-{uuid.uuid4().hex[:12]}",
+            candidate_id=packet.candidate_id,
+            path_signature=packet.path_signature,
+            route_type=packet.route_type,
+            target_canonical_id=packet.target_canonical_id,
+            target_symbol=packet.target_symbol,
+            handoff_tier=packet.handoff_tier,
+            capital_mode="trial" if use_trial else "optimal",
+            t0_ts=t0_ts,
+            t_exit_ts=t_exit_ts,
+            simulated_transit_s=transit_wait_s,
+            capital_usd=capital_usd,
+            predicted_net_spread_pct=predicted_net_spread_pct,
+            predicted_net_profit_usd=predicted_net_profit_usd,
+            realized_v_out_usd=realized_v_out_usd,
+            realized_net_spread_pct=realized_net_spread_pct,
+            realized_net_profit_usd=realized_net_profit_usd,
+            drift_usd=drift_usd,
+            drift_bps=drift_bps,
+            exit_feasible=exit_feasible,
+            exit_infeasible_reason=exit_infeasible_reason,
+            win=win,
+            legs_json=json.dumps([e.model_dump(mode="json") for e in leg_evals]),
+        )
+        await self.sink.write_trade(record)
+        return record
+
+    async def _run_guarded_trade(self, packet: ExecutionCandidatePacket) -> PaperTradeRecord:
+        try:
+            async with self._semaphore:
+                return await self.execute_paper_trade(packet)
+        finally:
+            self.in_flight_signatures.discard(packet.path_signature)
+
+    async def poll_and_simulate_once(self, *, max_new_trades: int | None = None) -> list[PaperTradeRecord]:
+        """Poll candidates once, deduplicate in-flight/cooldown signatures, and simulate eligible trades."""
+        now = _ensure_utc(self._clock())
+        candidates = await self.fetch_candidates()
+        to_run: list[ExecutionCandidatePacket] = []
+
+        for pkt in candidates:
+            sig = pkt.path_signature
+            if sig in self.in_flight_signatures:
+                continue
+            prev_ts = self.last_traded_at.get(sig)
+            if prev_ts is not None and (now - prev_ts).total_seconds() < self.min_repeat_interval_s:
+                continue
+            if len(self.in_flight_signatures) >= self.max_concurrent_trades:
+                break
+            if max_new_trades is not None and len(to_run) >= max_new_trades:
+                break
+            self.in_flight_signatures.add(sig)
+            self.last_traded_at[sig] = now
+            to_run.append(pkt)
+
+        if not to_run:
+            return []
+
+        results = await asyncio.gather(
+            *(self._run_guarded_trade(pkt) for pkt in to_run),
+            return_exceptions=True,
+        )
+        records: list[PaperTradeRecord] = []
+        for res in results:
+            if isinstance(res, BaseException):
+                self._logger.warning("paper_trade_execution_failed", error=str(res))
+                continue
+            records.append(res)
+        return records
+
+    async def run_loop(
+        self,
+        *,
+        poll_interval_s: float = 10.0,
+        max_trades: int | None = None,
+        max_duration_hours: float | None = None,
+    ) -> list[PaperTradeRecord]:
+        """Continuously poll and run paper trades until max_trades or max_duration_hours."""
+        start_mono = time.monotonic()
+        max_dur_s = (max_duration_hours * 3600.0) if (max_duration_hours and max_duration_hours > 0) else None
+        all_records: list[PaperTradeRecord] = []
+
+        while True:
+            remaining = (max_trades - len(all_records)) if max_trades is not None else None
+            if remaining is not None and remaining <= 0:
+                break
+            if max_dur_s is not None and (time.monotonic() - start_mono) >= max_dur_s:
+                break
+
+            try:
+                batch = await self.poll_and_simulate_once(max_new_trades=remaining)
+                all_records.extend(batch)
+            except Exception as exc:
+                self._logger.warning("paper_poll_failed", error=str(exc))
+
+            if max_trades is not None and len(all_records) >= max_trades:
+                break
+            if max_dur_s is not None and (time.monotonic() - start_mono) >= max_dur_s:
+                break
+            await self._sleep_fn(max(0.1, float(poll_interval_s)))
+
+        return all_records

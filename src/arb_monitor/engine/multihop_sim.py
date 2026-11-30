@@ -29,6 +29,8 @@ class ResolvedEdgeData(BaseModel):
     cex_books_raw: dict[tuple[str, str], OrderBookSnapshot] = Field(default_factory=dict)
     dex_ladders: dict[tuple[str, str, str], DexQuoteLadder] = Field(default_factory=dict)
     bridge_ladders: dict[tuple[str, str, str, str], BridgeQuoteLadder] = Field(default_factory=dict)
+    dex_ladder_failures: dict[tuple[str, str, str], str] = Field(default_factory=dict)
+    bridge_ladder_failures: dict[tuple[str, str, str, str], str] = Field(default_factory=dict)
     security_by_contract: dict[tuple[str, str], SecurityReport] = Field(default_factory=dict)
 
 
@@ -77,6 +79,39 @@ def _lookup_dex_ladder(
         if by_sell is not None:
             return by_sell
     return None
+
+
+_DEX_FAILURE_REASONS: dict[str, str] = {
+    "rate_limited": "quote_rate_limited",
+    "circuit_open": "quote_circuit_open",
+    "timeout": "quote_timeout",
+    "transport": "quote_upstream_error",
+    "http_5xx": "quote_upstream_error",
+    "no_route": "insufficient_dex_liquidity",
+    "parse": "insufficient_dex_liquidity",
+}
+
+_BRIDGE_FAILURE_REASONS: dict[str, str] = {
+    "rate_limited": "bridge_rate_limited",
+    "circuit_open": "bridge_circuit_open",
+    "timeout": "bridge_timeout",
+    "transport": "bridge_upstream_error",
+    "http_5xx": "bridge_upstream_error",
+    "no_route": "no_bridge_route",
+    "parse": "no_bridge_route",
+}
+
+
+def _lookup_dex_infeasible_reason(leg: PathLegSpec, edge_data: ResolvedEdgeData) -> str:
+    chain_id = leg.chain_id or ""
+    in_c = leg.in_contract or ""
+    out_c = leg.out_contract or ""
+    raw_reason = edge_data.dex_ladder_failures.get((chain_id, in_c, out_c))
+    if raw_reason is None and leg.in_symbol.strip().upper() in _USD_STABLE_SYMBOLS and out_c:
+        raw_reason = edge_data.dex_ladder_failures.get((chain_id, out_c, "BUY"))
+    if raw_reason is None and leg.out_symbol.strip().upper() in _USD_STABLE_SYMBOLS and in_c:
+        raw_reason = edge_data.dex_ladder_failures.get((chain_id, in_c, "SELL"))
+    return _DEX_FAILURE_REASONS.get(raw_reason or "", "insufficient_dex_liquidity")
 
 
 def simulate_multihop_path(
@@ -198,9 +233,17 @@ def simulate_multihop_path(
             ladder = _lookup_dex_ladder(leg, edge_data)
             tier = ladder.quote_for_input(current_amount) if ladder is not None else None
             if ladder is None or tier is None or tier.amount_out <= 0.0:
+                dex_reason = _lookup_dex_infeasible_reason(leg, edge_data)
+                if ladder is not None and dex_reason not in (
+                    "quote_rate_limited",
+                    "quote_circuit_open",
+                    "quote_timeout",
+                    "quote_upstream_error",
+                ):
+                    dex_reason = "insufficient_dex_liquidity"
                 return _infeasible(
                     capital_usd,
-                    "insufficient_dex_liquidity",
+                    dex_reason,
                     q_bought=q_bought,
                     q_arrived=q_arrived,
                     total_fixed_cost_usd=total_fixed_cost_usd,
@@ -295,9 +338,17 @@ def simulate_multihop_path(
             br_ladder = edge_data.bridge_ladders.get(br_key)
             br_tier = br_ladder.quote_for_input(current_amount) if br_ladder is not None else None
             if br_ladder is None or br_tier is None:
+                bridge_reason = (
+                    _BRIDGE_FAILURE_REASONS.get(
+                        edge_data.bridge_ladder_failures.get(br_key, ""),
+                        "no_bridge_route",
+                    )
+                    if br_ladder is None
+                    else "no_bridge_route"
+                )
                 return _infeasible(
                     capital_usd,
-                    "no_bridge_route",
+                    bridge_reason,
                     q_bought=q_bought,
                     q_arrived=q_arrived,
                     total_fixed_cost_usd=total_fixed_cost_usd,

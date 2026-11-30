@@ -64,6 +64,10 @@ class ShadowRunReport(BaseModel):
     max_error_cycle_ratio: float = MAX_ERROR_CYCLE_RATIO
     error_cycle_ratio: float = 0.0
     error_cycles: int = 0
+    total_collector_429_count: int = 0
+    total_collector_cooldown_count: int = 0
+    rate_limited_cycles: int = 0
+    rate_limited_cycle_ratio: float = 0.0
     stale_required_venues: list[str] = Field(default_factory=list)
     discovery_cycle_max_s: float
     avg_edge_cache_hit_rate: float
@@ -244,6 +248,13 @@ def generate_shadow_run_report(
 
     telemetry_df = repo.query_cycle_telemetry(hours=hours, limit=100000)
     telemetry_rows = telemetry_df.to_dicts()
+    telemetry_rows.sort(
+        key=lambda r: (
+            _ensure_utc(r["ts"])
+            if r.get("ts") is not None
+            else datetime.min.replace(tzinfo=timezone.utc)
+        )
+    )
 
     total_cycles = len(telemetry_rows)
     window_cutoff: datetime | None = None
@@ -285,6 +296,22 @@ def generate_shadow_run_report(
             1 for r in telemetry_rows if int(r.get("collector_error_count", 0)) > 0
         )
         error_cycle_ratio = round(error_cycles / total_cycles, 4) if total_cycles > 0 else 0.0
+        total_collector_429_count = sum(
+            int(r.get("collector_429_count") or 0) for r in telemetry_rows
+        )
+        total_collector_cooldown_count = sum(
+            int(r.get("collector_cooldown_count") or 0) for r in telemetry_rows
+        )
+        rate_limited_cycles = sum(
+            1
+            for r in telemetry_rows
+            if int(r.get("collector_429_count") or 0) > 0
+            or int(r.get("collector_cooldown_count") or 0) > 0
+            or int(r.get("rate_limited_edge_count") or 0) > 0
+        )
+        rate_limited_cycle_ratio = (
+            round(rate_limited_cycles / total_cycles, 4) if total_cycles > 0 else 0.0
+        )
     else:
         observed_span_hours = 0.0
         regular_cycle_p50_s = 0.0
@@ -295,6 +322,10 @@ def generate_shadow_run_report(
         total_collector_errors = 0
         error_cycles = 0
         error_cycle_ratio = 0.0
+        total_collector_429_count = 0
+        total_collector_cooldown_count = 0
+        rate_limited_cycles = 0
+        rate_limited_cycle_ratio = 0.0
 
     wallet_verified_by_venue = _compute_wallet_coverage(
         base_dir, telemetry_rows, hours=hours, repo=repo
@@ -510,6 +541,10 @@ def generate_shadow_run_report(
         max_error_cycle_ratio=max_error_cycle_ratio,
         error_cycle_ratio=error_cycle_ratio,
         error_cycles=error_cycles,
+        total_collector_429_count=total_collector_429_count,
+        total_collector_cooldown_count=total_collector_cooldown_count,
+        rate_limited_cycles=rate_limited_cycles,
+        rate_limited_cycle_ratio=rate_limited_cycle_ratio,
         stale_required_venues=stale_required_venues,
         discovery_cycle_max_s=discovery_cycle_max_s,
         avg_edge_cache_hit_rate=avg_edge_cache_hit_rate,
@@ -560,6 +595,8 @@ def render_shadow_report_markdown(report: ShadowRunReport) -> str:
         f"| Stage 1 Noise Pools Filtered | {report.total_noise_pools_filtered} |",
         f"| Total Collector Errors | {report.total_collector_errors} |",
         f"| Error Cycles (collector_error_count > 0) | {report.error_cycles} / {report.total_cycles} ({report.error_cycle_ratio:.1%}) |",
+        f"| Total Collector 429s / Cooldowns | {report.total_collector_429_count} / {report.total_collector_cooldown_count} |",
+        f"| Rate-Limited Cycles | {report.rate_limited_cycles} / {report.total_cycles} ({report.rate_limited_cycle_ratio:.1%}) |",
         "",
         "## 2. Wallet Verification Coverage",
         "",
