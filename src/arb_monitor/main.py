@@ -13,6 +13,7 @@ from rich.console import Console
 from rich.table import Table
 
 from arb_monitor.config import AppSettings
+from arb_monitor.ops import resolve_proxy_routes
 from arb_monitor.pipeline import CycleSummary, FixturePipelineFactory, MonitorPipeline
 from arb_monitor.runtime import configure_event_loop_policy, load_env_file
 from arb_monitor.ui.server import create_console_app
@@ -175,7 +176,18 @@ async def async_main(argv: Sequence[str] | None = None) -> int:
             repo_root=repo_root,
         )
     else:
-        pipeline = MonitorPipeline.from_settings(settings, repo_root=repo_root)
+        resolved_proxies: dict[str, str | None] | None = None
+        if settings.proxies.auto_discover and (
+            settings.proxies.default == "auto"
+            or any(v == "auto" for v in settings.proxies.routes.values())
+        ):
+            plan = await resolve_proxy_routes(settings)
+            resolved_proxies = plan.routes
+        pipeline = MonitorPipeline.from_settings(
+            settings,
+            repo_root=repo_root,
+            resolved_proxies=resolved_proxies,
+        )
 
     server_task: asyncio.Task[None] | None = None
     if args.serve or settings.console.enabled:

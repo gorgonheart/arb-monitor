@@ -96,6 +96,55 @@ async def test_connectivity_guard_wait_until_online_backs_off_and_stops_on_succe
 
 
 @pytest.mark.asyncio
+async def test_connectivity_guard_uses_per_site_proxy_and_trust_env_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9999")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9999")
+
+    seen_calls: list[tuple[str, str | None, bool | None]] = []
+
+    class _MockClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self._proxy = kwargs.get("proxy")
+            self._trust_env = kwargs.get("trust_env")
+
+        async def __aenter__(self) -> "_MockClient":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def get(self, url: str) -> httpx.Response:
+            seen_calls.append((url, self._proxy, self._trust_env))
+            return httpx.Response(503 if "binance" in url else 200)
+
+    monkeypatch.setattr("arb_monitor.ops.connectivity.httpx.AsyncClient", _MockClient)
+
+    binance_url = "https://api.binance.com/api/v3/ping"
+    dex_url = "https://api.dexscreener.com/tokens/v1/solana/So11111111111111111111111111111111111111112"
+    guard = ConnectivityGuard(
+        OpsHealthConfig(
+            network_probe_urls=[binance_url, dex_url],
+            offline_backoff_initial_s=0.1,
+            offline_backoff_max_s=0.2,
+        ),
+        proxy="http://127.0.0.1:8888",
+        site_proxies={
+            "binance": "http://127.0.0.1:7897",
+            "dexscreener": None,
+        },
+    )
+
+    await guard.wait_until_online()
+    assert guard.last_wait_recovered is True
+    assert seen_calls == [
+        (binance_url, "http://127.0.0.1:7897", False),
+        (dex_url, None, False),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_pipeline_offline_disconnect_pauses_without_recording_error_telemetry_and_resumes(
     tmp_path: Path,
 ) -> None:

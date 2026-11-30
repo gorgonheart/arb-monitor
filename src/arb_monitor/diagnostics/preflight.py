@@ -18,6 +18,7 @@ from arb_monitor.config import AppSettings
 from arb_monitor.mapping.chain_normalizer import ChainRegistry
 from arb_monitor.mapping.hybrid_dex_networks import enrich_hybrid_dex_networks
 from arb_monitor.mapping.sources import parse_ccxt_currencies
+from arb_monitor.ops import redact_proxy_url, resolve_proxy_routes
 from arb_monitor.runtime import configure_event_loop_policy, load_env_file, route_structlog_to_stderr
 
 
@@ -45,6 +46,7 @@ class PreflightReport(BaseModel):
     llm_ready: bool = False
     search_ready: bool = False
     webhook_ready: bool = False
+    proxy_routes: dict[str, str] = Field(default_factory=dict)
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -72,7 +74,18 @@ async def run_preflight(
     offline: bool = False,
 ) -> PreflightReport:
     """Validate read-only credentials, proxies, and downstream config without exposing secrets."""
-    default_proxy = settings.proxies.get("default")
+    resolved_routes: dict[str, str | None] = {}
+    if (
+        not offline
+        and settings.proxies.auto_discover
+        and (
+            settings.proxies.default == "auto"
+            or any(v == "auto" for v in settings.proxies.routes.values())
+        )
+    ):
+        plan = await resolve_proxy_routes(settings)
+        resolved_routes = plan.routes
+
     chain_registry = None if offline else _resolve_chain_registry(settings, config_path)
     warnings: list[str] = []
     venues: list[VenuePreflightStatus] = []
@@ -81,7 +94,16 @@ async def run_preflight(
         has_key = bool(cex.api_key and cex.api_key.strip())
         has_secret = bool(cex.api_secret and cex.api_secret.strip())
         has_password = bool(cex.password and cex.password.strip())
-        eff_proxy = cex.proxy if cex.proxy is not None else (settings.proxies.get(cex.id) or default_proxy)
+        cex_key = cex.id.strip().lower()
+        eff_proxy = (
+            cex.proxy
+            if cex.proxy is not None
+            else (
+                resolved_routes[cex_key]
+                if cex_key in resolved_routes
+                else settings.proxies.resolve_static(cex_key)
+            )
+        )
         proxy_configured = bool(eff_proxy and eff_proxy.strip())
 
         if cex.enabled and cex.requires_auth and (not has_key or not has_secret):
@@ -176,6 +198,21 @@ async def run_preflight(
     if not webhook_ready:
         warnings.append("No Telegram or Feishu webhook credentials configured.")
 
+    if resolved_routes:
+        redacted_routes = {
+            site: redact_proxy_url(url) for site, url in sorted(resolved_routes.items())
+        }
+    else:
+        redacted_routes = {
+            cex.id: redact_proxy_url(
+                cex.proxy
+                if cex.proxy is not None
+                else settings.proxies.resolve_static(cex.id)
+            )
+            for cex in settings.cexs
+            if cex.enabled
+        }
+
     return PreflightReport(
         config_path=str(config_path),
         observation_only=True,
@@ -183,6 +220,7 @@ async def run_preflight(
         llm_ready=llm_ready,
         search_ready=search_ready,
         webhook_ready=webhook_ready,
+        proxy_routes=redacted_routes,
         warnings=warnings,
     )
 

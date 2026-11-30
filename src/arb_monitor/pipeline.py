@@ -6,7 +6,7 @@ import asyncio
 import json
 import os
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -368,6 +368,7 @@ class MonitorPipeline:
         before_cycle_hook: Callable[[int, datetime], None] | None = None,
         connectivity_guard: ConnectivityGuard | None = None,
         enable_connectivity_guard_in_tests: bool = False,
+        resolved_proxies: Mapping[str, str | None] | None = None,
     ) -> None:
         self.settings = settings
         self.chain_registry = chain_registry
@@ -411,10 +412,14 @@ class MonitorPipeline:
         self._last_dex_tasks_count = 0
         self._last_dex_quotes_count = 0
         self._goplus_ttl_cache = GoPlusTTLCache(ttl_s=settings.scheduler.goplus_cache_ttl_s)
+        self._resolved_proxies: dict[str, str | None] = {
+            str(k).strip().lower(): v for k, v in (resolved_proxies or {}).items() if k and str(k).strip()
+        }
         self.health_monitor = HealthMonitor(settings.ops)
         self.connectivity_guard = connectivity_guard or ConnectivityGuard(
             settings.ops,
-            proxy=settings.proxies.get("default"),
+            proxy=settings.proxies.resolve_static("default"),
+            site_proxies=self._resolved_proxies,
         )
         self._enable_connectivity_guard_in_tests = enable_connectivity_guard_in_tests
         self._last_transport_failed_sources: list[str] = []
@@ -446,6 +451,7 @@ class MonitorPipeline:
         settings: AppSettings,
         *,
         repo_root: Path | None = None,
+        resolved_proxies: Mapping[str, str | None] | None = None,
     ) -> "MonitorPipeline":
         """Build a live read-only MonitorPipeline from AppSettings."""
         root = repo_root or Path.cwd()
@@ -454,8 +460,30 @@ class MonitorPipeline:
             registry_path = root / registry_path
         chain_registry = ChainRegistry.from_yaml(registry_path)
 
+        resolved_map: dict[str, str | None] = {
+            str(k).strip().lower(): v
+            for k, v in (resolved_proxies or {}).items()
+            if k and str(k).strip()
+        }
         proxies = settings.proxies
-        default_proxy = proxies.get("default")
+
+        def _site_proxy(site: str) -> str | None:
+            key = site.strip().lower()
+            if key in resolved_map:
+                return resolved_map[key]
+            return proxies.resolve_static(key)
+
+        def _provider_proxy(provider: str) -> str | None:
+            key = provider.strip().lower()
+            if key in resolved_map:
+                return resolved_map[key]
+            if key in proxies.routes:
+                return proxies.resolve_static(key)
+            if "dex_quote" in resolved_map:
+                return resolved_map["dex_quote"]
+            if "dex_quote" in proxies.routes:
+                return proxies.resolve_static("dex_quote")
+            return proxies.resolve_static(key)
 
         cex_collectors = [
             CEXCollector(
@@ -464,7 +492,7 @@ class MonitorPipeline:
                         "proxy": (
                             cex_cfg.proxy
                             if cex_cfg.proxy is not None
-                            else (proxies.get(cex_cfg.id) or default_proxy)
+                            else _site_proxy(cex_cfg.id)
                         )
                     }
                 ),
@@ -476,8 +504,12 @@ class MonitorPipeline:
         ]
 
         dex_screener = DexScreenerCollector(
-            proxy=proxies.get("dexscreener") or default_proxy,
+            proxy=_site_proxy("dexscreener"),
         )
+        provider_proxies = {
+            provider: _provider_proxy(provider)
+            for provider in ("jupiter", "kyberswap", "lifi", "trongrid", "zerox", "oneinch")
+        }
         dex_quote = DexQuoteCollector(
             jupiter_base_url=settings.aggregators.jupiter_base_url,
             zerox_api_key=settings.aggregators.zerox_api_key,
@@ -485,17 +517,17 @@ class MonitorPipeline:
             lifi_api_key=settings.aggregators.lifi_api_key,
             trongrid_api_key=settings.aggregators.trongrid_api_key,
             enable_kyberswap=settings.aggregators.enable_kyberswap,
-            proxy=proxies.get("dex_quote")
-            or proxies.get("jupiter")
-            or proxies.get("lifi")
-            or default_proxy,
+            proxy=_provider_proxy("dex_quote")
+            or provider_proxies.get("jupiter")
+            or provider_proxies.get("lifi"),
+            provider_proxies=provider_proxies,
         )
         bridge_collector = LifiBridgeCollector(
             api_key=settings.aggregators.lifi_api_key,
-            proxy=proxies.get("lifi") or default_proxy,
+            proxy=_site_proxy("lifi"),
         )
         goplus_collector = GoPlusSecurityCollector(
-            proxy=proxies.get("goplus") or default_proxy,
+            proxy=_site_proxy("goplus"),
             max_combined_tax_threshold=settings.thresholds.max_combined_tax,
         )
 
@@ -516,11 +548,11 @@ class MonitorPipeline:
         )
         ai_analyst = AIAnalyst(
             config=settings.llm,
-            proxy=proxies.get("llm") or default_proxy,
+            proxy=_site_proxy("llm"),
         )
         webhook_notifier = WebhookNotifier(
             config=settings.webhook,
-            proxy=proxies.get("webhook") or default_proxy,
+            proxy=_site_proxy("webhook"),
         )
 
         return cls(
@@ -536,13 +568,21 @@ class MonitorPipeline:
             fsm=fsm,
             ai_analyst=ai_analyst,
             webhook_notifier=webhook_notifier,
+            resolved_proxies=resolved_map,
         )
 
     async def _fetch_live_mappings(self) -> list[VenueAssetMapping]:
         proxies = self.settings.proxies
-        default_proxy = proxies.get("default")
-        cg_proxy = proxies.get("coingecko") or default_proxy
-        lifi_proxy = proxies.get("lifi") or default_proxy
+        cg_proxy = (
+            self._resolved_proxies["coingecko"]
+            if "coingecko" in self._resolved_proxies
+            else proxies.resolve_static("coingecko")
+        )
+        lifi_proxy = (
+            self._resolved_proxies["lifi"]
+            if "lifi" in self._resolved_proxies
+            else proxies.resolve_static("lifi")
+        )
 
         cex_networks: list[RawCEXCurrencyNetwork] = []
         cg_coins: list[RawCoinGeckoCoin] = []
@@ -555,10 +595,12 @@ class MonitorPipeline:
         async with (
             httpx.AsyncClient(
                 proxy=cg_proxy,
+                trust_env=False,
                 timeout=httpx.Timeout(connect=15.0, read=cg_timeout, write=30.0, pool=30.0),
             ) as cg_client,
             httpx.AsyncClient(
                 proxy=lifi_proxy,
+                trust_env=False,
                 timeout=httpx.Timeout(connect=15.0, read=lifi_timeout, write=30.0, pool=30.0),
             ) as lifi_client,
         ):

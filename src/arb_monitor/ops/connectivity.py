@@ -4,12 +4,31 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from urllib.parse import urlsplit
 
 import httpx
 import structlog
 
 from arb_monitor.config import OpsHealthConfig
+
+_URL_HOST_TO_SITE = (
+    ("binance", "binance"),
+    ("okx", "okx"),
+    ("gateio", "gate"),
+    ("mexc", "mexc"),
+    ("hyperliquid", "hyperliquid"),
+    ("asterdex", "aster"),
+    ("backpack", "backpack"),
+    ("dexscreener", "dexscreener"),
+    ("jup.ag", "jupiter"),
+    ("jupiter", "jupiter"),
+    ("kyberswap", "kyberswap"),
+    ("li.quest", "lifi"),
+    ("gopluslabs", "goplus"),
+    ("trongrid", "trongrid"),
+    ("coingecko", "coingecko"),
+)
 
 
 def is_global_network_outage(
@@ -33,19 +52,35 @@ class ConnectivityGuard:
         config: OpsHealthConfig,
         *,
         proxy: str | None = None,
+        site_proxies: Mapping[str, str | None] | None = None,
         probe_fn: Callable[[str], Awaitable[bool]] | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.config = config
         self.proxy = proxy
+        self.site_proxies: dict[str, str | None] = {
+            str(k).strip().lower(): v for k, v in (site_proxies or {}).items() if k and str(k).strip()
+        }
         self._probe_fn = probe_fn
         self._sleep_fn = sleep_fn
         self.last_wait_recovered: bool = False
         self._logger = structlog.get_logger().bind(component="connectivity_guard")
 
+    def proxy_for_url(self, url: str) -> str | None:
+        """Resolve per-site proxy for a probe URL, falling back to default guard proxy."""
+        host = (urlsplit(url).hostname or "").lower()
+        for needle, site in _URL_HOST_TO_SITE:
+            if needle in host and site in self.site_proxies:
+                return self.site_proxies[site]
+        return self.proxy
+
     async def _default_probe(self, url: str) -> bool:
         try:
-            async with httpx.AsyncClient(proxy=self.proxy, timeout=5.0) as client:
+            async with httpx.AsyncClient(
+                proxy=self.proxy_for_url(url),
+                timeout=5.0,
+                trust_env=False,
+            ) as client:
                 resp = await client.get(url)
                 return resp.status_code < 500
         except (httpx.HTTPError, asyncio.TimeoutError, OSError):

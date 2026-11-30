@@ -332,6 +332,7 @@ class WebhookNotifier:
         outcomes: list[bool] = []
         async with httpx.AsyncClient(
             proxy=self.proxy,
+            trust_env=False,
             timeout=10.0,
             verify=_get_shared_ssl_context(),
         ) as client:

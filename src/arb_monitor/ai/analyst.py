@@ -286,6 +286,7 @@ class AIAnalyst:
         try:
             async with httpx.AsyncClient(
                 proxy=self.proxy,
+                trust_env=False,
                 timeout=self.config.timeout_s,
                 verify=_get_shared_ssl_context(),
             ) as client:

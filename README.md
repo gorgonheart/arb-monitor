@@ -38,6 +38,14 @@ For per-CEX read-only metadata credentials (`fetch_currencies` wallet verificati
 
 For optional CoinGecko Demo API rate-limit relief during Stage 0 rebuilds, set `ARB_MONITOR__AGGREGATORS__COINGECKO_API_KEY`, and for optional higher TronGrid throughput on SunSwap V2 quotes, set `ARB_MONITOR__AGGREGATORS__TRONGRID_API_KEY`. Stage 0 also writes a runtime freshness sidecar `data/mapping/mapping_freshness.json` under git-ignored `data/` (`{"stale_venues": [...], "ts": "..."}`); it is safe to delete (a missing file assumes all mappings are fresh), and `diagnostics/report.py` rejects any required venue listed there until a clean Stage 0 rebuild clears it.
 
+### Per-Site Proxy Routing & Auto-Discovery (`proxies:`)
+
+`config/settings.example.yaml` supports three-state per-site egress policies (`"auto"`, `"direct"`, or an explicit proxy URL such as `"http://127.0.0.1:7897"`):
+
+- `"auto"`: At live startup (`main.py` and online `preflight`), `arb_monitor.ops.resolve_proxy_routes` discovers live local proxy ports (`discover_ports`, `candidates`, and proxy env vars) and concurrently probes each site over `direct` vs discovered proxies, selecting `direct` unless a proxy beats it by more than `prefer_direct_margin_ms` (default `300.0ms`) or `direct` fails/geo-blocks (e.g., Binance `HTTP 451`).
+- `"direct"`: Forces direct egress with strict `trust_env=False` (and CCXT `aiohttp_trust_env=False`) so shell `HTTP_PROXY`/`HTTPS_PROXY` env vars never hijack direct requests.
+- `"<proxy_url>"`: Pins that site to the specified proxy URL. Legacy flat `proxies: {default: null, binance: "..."}` dicts remain supported and deserialize with `auto_discover: false`. Offline `--dry-run` and `--offline` modes never perform live proxy probing.
+
 See the Phase 3 M1–M4 roadmap and Milestone 1 design in [Phase 3 Roadmap & M1 Design](docs/superpowers/specs/2026-11-27-arb-monitor-phase3-roadmap-and-m1-design.md), the [M1 Closure & M2 Core Hardening Design](docs/superpowers/specs/2026-11-28-arb-monitor-m1-close-and-m2-hardening-design.md), the [On-Chain Scaling, Tron & Network-Resilient Runtime Design](docs/superpowers/specs/2026-11-29-arb-monitor-onchain-scaling-and-tron-design.md), and the Hybrid DEX integration design in [Hybrid Orderbook DEX Design](docs/superpowers/specs/2026-11-27-arb-monitor-hybrid-dex-crosschain-design.md).
 
 ### Hybrid Orderbook DEXs (`HYBRID_DEX`) & Cross-Chain Hubs
@@ -100,6 +108,15 @@ CLI options:
 - `GET /api/v1/mappings/summary` — L1–L3 asset mapping and per-venue/chain wallet verification stats
 
 ## Phase 3 M1 Diagnostics, Calibration & Storage CLIs
+
+### Per-Site Proxy Probe CLI
+
+Discover local proxies, probe per-site direct vs proxy reachability, and optionally export `--json` or `--export-yaml` (with embedded credentials redacted):
+
+```powershell
+$env:PYTHONPATH="E:/arbitrage/src"
+& "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.diagnostics.proxy_probe --config config/settings.example.yaml --export-yaml
+```
 
 ### Read-Only Preflight Checker
 
