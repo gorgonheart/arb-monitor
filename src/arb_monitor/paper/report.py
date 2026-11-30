@@ -1,0 +1,220 @@
+"""M3 paper-execution drift report generator and M3 exit-gate evaluator."""
+
+from __future__ import annotations
+
+import json
+import math
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from arb_monitor.paper.storage import query_paper_trades
+
+MIN_M3_TRADES = 30
+
+
+class M3ExitGateVerdict(BaseModel):
+    """Mandatory Milestone 3 exit criteria evaluation."""
+
+    min_trades_ok: bool
+    positive_expectancy_ok: bool
+    passed: bool
+
+
+class PaperDriftReport(BaseModel):
+    """Aggregated M3 empirical drift, win rate, and route-type attribution summary."""
+
+    generated_at: datetime
+    data_dir: str
+    window_hours: float
+    total_trades: int
+    multihop_trades: int
+    feasible_exits: int
+    win_count: int
+    win_rate: float
+    mean_predicted_profit_usd: float
+    mean_realized_profit_usd: float
+    cumulative_realized_profit_usd: float
+    mean_drift_bps: float
+    median_drift_bps: float
+    p10_drift_bps: float
+    by_route_type: dict[str, dict[str, float | int]] = Field(default_factory=dict)
+    exit_failure_counts: dict[str, int] = Field(default_factory=dict)
+    exit_gate: M3ExitGateVerdict
+
+
+def _quantile(sorted_vals: list[float], q: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return round(float(sorted_vals[0]), 4)
+    pos = (len(sorted_vals) - 1) * q
+    lo = math.floor(pos)
+    hi = math.ceil(pos)
+    if lo == hi:
+        return round(float(sorted_vals[lo]), 4)
+    frac = pos - lo
+    val = sorted_vals[lo] + frac * (sorted_vals[hi] - sorted_vals[lo])
+    return round(float(val), 4)
+
+
+def generate_paper_drift_report(
+    data_dir: Path,
+    *,
+    hours: float = 168.0,
+    min_trades: int = MIN_M3_TRADES,
+) -> PaperDriftReport:
+    """Read Hive-partitioned paper_trades via DuckDB and evaluate the M3 Exit Gate."""
+    base_dir = Path(data_dir)
+    df = query_paper_trades(base_dir, hours=hours)
+    rows = df.to_dicts()
+
+    total_trades = len(rows)
+    if total_trades == 0:
+        return PaperDriftReport(
+            generated_at=datetime.now(timezone.utc),
+            data_dir=str(base_dir),
+            window_hours=hours,
+            total_trades=0,
+            multihop_trades=0,
+            feasible_exits=0,
+            win_count=0,
+            win_rate=0.0,
+            mean_predicted_profit_usd=0.0,
+            mean_realized_profit_usd=0.0,
+            cumulative_realized_profit_usd=0.0,
+            mean_drift_bps=0.0,
+            median_drift_bps=0.0,
+            p10_drift_bps=0.0,
+            by_route_type={},
+            exit_failure_counts={},
+            exit_gate=M3ExitGateVerdict(
+                min_trades_ok=False,
+                positive_expectancy_ok=False,
+                passed=False,
+            ),
+        )
+
+    multihop_trades = sum(1 for r in rows if str(r.get("route_type")) == "MULTI_HOP")
+    feasible_exits = sum(1 for r in rows if bool(r.get("exit_feasible")))
+    win_count = sum(1 for r in rows if bool(r.get("win")))
+    win_rate = round(win_count / total_trades, 4)
+
+    pred_profits = [float(r.get("predicted_net_profit_usd") or 0.0) for r in rows]
+    real_profits = [float(r.get("realized_net_profit_usd") or 0.0) for r in rows]
+    drifts = sorted(float(r.get("drift_bps") or 0.0) for r in rows)
+
+    mean_predicted_profit_usd = round(sum(pred_profits) / total_trades, 4)
+    cumulative_realized_profit_usd = round(sum(real_profits), 4)
+    mean_realized_profit_usd = round(cumulative_realized_profit_usd / total_trades, 4)
+    mean_drift_bps = round(sum(drifts) / total_trades, 4)
+    median_drift_bps = _quantile(drifts, 0.50)
+    p10_drift_bps = _quantile(drifts, 0.10)
+
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    failure_counter: Counter[str] = Counter()
+    for r in rows:
+        grouped[str(r.get("route_type") or "UNKNOWN")].append(r)
+        if not bool(r.get("exit_feasible")):
+            reason = str(r.get("exit_infeasible_reason") or "unknown")
+            failure_counter[reason] += 1
+
+    by_route_type: dict[str, dict[str, float | int]] = {}
+    for route_type, items in sorted(grouped.items()):
+        cnt = len(items)
+        wins = sum(1 for x in items if bool(x.get("win")))
+        r_prof = sum(float(x.get("realized_net_profit_usd") or 0.0) for x in items)
+        r_drift = sum(float(x.get("drift_bps") or 0.0) for x in items)
+        by_route_type[route_type] = {
+            "trades": cnt,
+            "wins": wins,
+            "win_rate": round(wins / cnt, 4),
+            "mean_realized_profit_usd": round(r_prof / cnt, 4),
+            "mean_drift_bps": round(r_drift / cnt, 4),
+        }
+
+    min_trades_ok = total_trades >= max(1, int(min_trades))
+    positive_expectancy_ok = mean_realized_profit_usd > 0.0
+    passed = min_trades_ok and positive_expectancy_ok
+
+    return PaperDriftReport(
+        generated_at=datetime.now(timezone.utc),
+        data_dir=str(base_dir),
+        window_hours=hours,
+        total_trades=total_trades,
+        multihop_trades=multihop_trades,
+        feasible_exits=feasible_exits,
+        win_count=win_count,
+        win_rate=win_rate,
+        mean_predicted_profit_usd=mean_predicted_profit_usd,
+        mean_realized_profit_usd=mean_realized_profit_usd,
+        cumulative_realized_profit_usd=cumulative_realized_profit_usd,
+        mean_drift_bps=mean_drift_bps,
+        median_drift_bps=median_drift_bps,
+        p10_drift_bps=p10_drift_bps,
+        by_route_type=by_route_type,
+        exit_failure_counts=dict(failure_counter),
+        exit_gate=M3ExitGateVerdict(
+            min_trades_ok=min_trades_ok,
+            positive_expectancy_ok=positive_expectancy_ok,
+            passed=passed,
+        ),
+    )
+
+
+def render_paper_report_markdown(report: PaperDriftReport) -> str:
+    """Render a PaperDriftReport into a GFM Markdown summary."""
+    lines: list[str] = [
+        "# M3 Paper-Execution Drift Report",
+        "",
+        f"- **Generated At (UTC)**: `{report.generated_at.isoformat()}`",
+        f"- **Data Directory**: `{report.data_dir}`",
+        f"- **Window**: `{report.window_hours:.1f}h`",
+        "",
+        "## 1. Execution Drift & Win-Rate Summary",
+        "",
+        "| Metric | Value |",
+        "| :--- | ---: |",
+        f"| Total Paper Trades | {report.total_trades} |",
+        f"| Multi-Hop Trades | {report.multihop_trades} |",
+        f"| Feasible Exits | {report.feasible_exits} |",
+        f"| Win Count / Rate | {report.win_count} ({report.win_rate * 100:.2f}%) |",
+        f"| Mean Predicted Profit (USD) | ${report.mean_predicted_profit_usd:.4f} |",
+        f"| Mean Realized Profit (USD) | ${report.mean_realized_profit_usd:.4f} |",
+        f"| Cumulative Realized Profit (USD) | ${report.cumulative_realized_profit_usd:.4f} |",
+        f"| Mean Drift (bps) | {report.mean_drift_bps:.2f} |",
+        f"| Median Drift (bps) | {report.median_drift_bps:.2f} |",
+        f"| p10 Drift (bps) | {report.p10_drift_bps:.2f} |",
+        "",
+        "## 2. Breakdown by Route Type",
+        "",
+    ]
+    if report.by_route_type:
+        lines.extend(
+            [
+                "| Route Type | Trades | Wins | Win Rate | Mean Realized Profit (USD) | Mean Drift (bps) |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for route_type, stats in sorted(report.by_route_type.items()):
+            lines.append(
+                f"| {route_type} | {int(stats['trades'])} | {int(stats['wins'])} | "
+                f"{float(stats['win_rate']) * 100:.2f}% | "
+                f"${float(stats['mean_realized_profit_usd']):.4f} | "
+                f"{float(stats['mean_drift_bps']):.2f} |"
+            )
+    else:
+        lines.append("_No paper trades recorded yet._")
+
+    lines.extend(["", "## 3. Exit Failure Attribution & M3 Exit Gate", ""])
+    lines.append(
+        f"- **Exit Failure Counts**: `{json.dumps(report.exit_failure_counts, sort_keys=True)}`"
+    )
+    lines.append(f"- **Min Trades OK**: `{report.exit_gate.min_trades_ok}`")
+    lines.append(f"- **Positive Expectancy OK**: `{report.exit_gate.positive_expectancy_ok}`")
+    lines.append(f"- **Exit Gate Passed**: `{report.exit_gate.passed}`")
+    lines.append("")
+    return "\n".join(lines)

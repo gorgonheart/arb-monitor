@@ -129,11 +129,31 @@ $env:PYTHONPATH="E:/arbitrage/src"
 
 ### Automated 24–72h Shadow-Run Calibration Report
 
-Analyze `cycle_telemetry`, `candidate_packets`, `verified_anomalies`, and `asset_mapping.parquet` via DuckDB + Polars and evaluate M1 Exit Criteria (`>= 24h`, `regular_cycle_p95_s < 120s`, Binance-first CEX wallet verification with stale-mapping rejection, and `<= 2%` error-cycle budget):
+Analyze `cycle_telemetry`, `candidate_packets`, `verified_anomalies`, and `asset_mapping.parquet` via DuckDB + Polars (with schema-safe `union_by_name=True` evolution for `collector_429_count` / `collector_cooldown_count` / `rate_limited_edge_count` and restart-safe `ts ASC` ordering) and evaluate M1 Exit Criteria (`>= 24h`, `regular_cycle_p95_s < 120s`, Binance-first CEX wallet verification with stale-mapping rejection, and `<= 2%` error-cycle budget):
 
 ```powershell
 $env:PYTHONPATH="E:/arbitrage/src"
 & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.diagnostics.report --data-dir data --hours 72 --max-regular-p95-s 120 --required-cex-venues binance --min-cex-verified-ratio 0.0 --max-error-cycle-ratio 0.02 --output reports/m1_shadow_report.md
+```
+
+### Stage 2 Two-Stage DEX Anchor Probing (`scheduler:`)
+
+`config/settings.example.yaml` enables `enable_two_stage_dex_probing: true` (`two_stage_probe_capital_usd: 500.0`, `two_stage_coarse_min_net_spread_pct: -0.02`): Wave A probes each non-promoted DEX edge at `$500` (while routes with `ONCHAIN_WITHDRAW.min_amount_tokens * ref_price > $500` are promoted directly to the full ladder), and Wave B expands the full anchor ladder only for paths passing the coarse probe gate.
+
+## Phase 3 M3 Read-Only Paper-Execution Drift Simulator
+
+Run the standalone read-only `PaperDriftSimulator` against `GET /api/v1/candidates/top` or `data/handoff/latest_candidates.json` (zero private keys, zero order/withdraw calls):
+
+```powershell
+$env:PYTHONPATH="E:/arbitrage/src"
+& "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.paper run --config config/settings.example.yaml --api-url http://127.0.0.1:8787 --tiers TIER_A_TRIAL_EXEC --capital-mode trial --data-dir data --poll-interval-s 10
+```
+
+Evaluate empirical exit drift and the M3 Exit Gate (`>= 30` paper trades, positive mean realized profit):
+
+```powershell
+$env:PYTHONPATH="E:/arbitrage/src"
+& "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.paper report --data-dir data --hours 168 --min-trades 30 --output reports/m3_paper_report.md
 ```
 
 ### Daily Parquet Compaction CLI
