@@ -18,7 +18,11 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from arb_monitor.paper.models import PaperTradeRecord
-from arb_monitor.storage.repository import _list_pruned_parquet_files
+from arb_monitor.storage.repository import (
+    _list_pruned_parquet_files,
+    _missing_field_projection,
+    _present_field_projection,
+)
 
 PAPER_TRADES_ARROW_SCHEMA = pa.schema(
     [
@@ -41,6 +45,7 @@ PAPER_TRADES_ARROW_SCHEMA = pa.schema(
         pa.field("realized_net_profit_usd", pa.float64(), nullable=False),
         pa.field("drift_usd", pa.float64(), nullable=False),
         pa.field("drift_bps", pa.float64(), nullable=False),
+        pa.field("exit_quote_rtt_ms", pa.float64(), nullable=False),
         pa.field("exit_feasible", pa.bool_(), nullable=False),
         pa.field("exit_infeasible_reason", pa.string(), nullable=True),
         pa.field("win", pa.bool_(), nullable=False),
@@ -76,6 +81,7 @@ def _record_to_row(record: PaperTradeRecord) -> dict[str, Any]:
         "realized_net_profit_usd": float(record.realized_net_profit_usd),
         "drift_usd": float(record.drift_usd),
         "drift_bps": float(record.drift_bps),
+        "exit_quote_rtt_ms": float(record.exit_quote_rtt_ms),
         "exit_feasible": bool(record.exit_feasible),
         "exit_infeasible_reason": record.exit_infeasible_reason,
         "win": bool(record.win),
@@ -147,7 +153,16 @@ def query_paper_trades(base_dir: Path, *, hours: float | None = None) -> pl.Data
         conn.read_parquet(
             file_paths, hive_partitioning=True, union_by_name=True
         ).create_view("paper_trades")
-        select_cols = ", ".join(field.name for field in PAPER_TRADES_ARROW_SCHEMA)
+        disk_cols = {
+            str(row[0])
+            for row in conn.execute("DESCRIBE paper_trades").fetchall()
+        }
+        select_cols = ", ".join(
+            _present_field_projection(field)
+            if field.name in disk_cols
+            else _missing_field_projection(field)
+            for field in PAPER_TRADES_ARROW_SCHEMA
+        )
         if hours is not None and hours > 0.0:
             max_rows = conn.execute("SELECT MAX(t0_ts) FROM paper_trades").fetchall()
             max_ts = max_rows[0][0] if max_rows else None

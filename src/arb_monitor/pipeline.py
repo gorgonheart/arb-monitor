@@ -515,6 +515,7 @@ class MonitorPipeline:
             jupiter_base_url=settings.aggregators.jupiter_base_url,
             zerox_api_key=settings.aggregators.zerox_api_key,
             zerox_taker_address=settings.aggregators.zerox_taker_address,
+            enable_zerox=settings.aggregators.enable_zerox,
             oneinch_api_key=settings.aggregators.oneinch_api_key,
             lifi_api_key=settings.aggregators.lifi_api_key,
             trongrid_api_key=settings.aggregators.trongrid_api_key,
@@ -3055,11 +3056,26 @@ class MonitorPipeline:
                 offline_paused=True,
             )
 
+        norm_denylist_symbols = {s.strip().upper() for s in thresholds.symbol_denylist if s and s.strip()}
+        norm_denylist_cids = {c.strip().lower() for c in thresholds.canonical_id_denylist if c and c.strip()}
+        denylisted_filtered_count = sum(
+            1
+            for q in raw_coarse_quotes
+            if q.symbol.strip().upper() in norm_denylist_symbols
+            or q.canonical_id.strip().lower() in norm_denylist_cids
+        )
         coarse_quotes, noise_filtered = filter_noisy_stage1_quotes(
             raw_coarse_quotes,
             min_sane_price_usd=thresholds.min_sane_price_usd,
             max_dex_cex_price_ratio=thresholds.max_stage1_dex_cex_price_ratio,
+            symbol_denylist=thresholds.symbol_denylist,
+            canonical_id_denylist=thresholds.canonical_id_denylist,
         )
+        if denylisted_filtered_count > 0:
+            self._logger.info(
+                "stage1_denylist_filtered",
+                denylisted_filtered_count=denylisted_filtered_count,
+            )
         await self.sink.enqueue_coarse_quotes(coarse_quotes)
         stage1_s = round(time.monotonic() - t_stage1, 4)
 
@@ -3209,6 +3225,15 @@ class MonitorPipeline:
                 if reason and reason not in sim_infeasible_reasons:
                     sim_infeasible_reasons.append(reason)
 
+            feasible_sims = [m for m in multi_sims if m.simulation.feasible]
+            best_feasible_sim = (
+                max(
+                    feasible_sims,
+                    key=lambda m: (m.simulation.net_profit_usd, -m.simulation.capital_usd),
+                )
+                if feasible_sims
+                else None
+            )
             optimal_sim = next(
                 (
                     m
@@ -3219,16 +3244,23 @@ class MonitorPipeline:
                 ),
                 None,
             )
+            if optimal_sim is None:
+                optimal_sim = best_feasible_sim
+            trial_cap_target = (
+                min(thresholds.trial_capital_usd, optimal_sim.simulation.capital_usd)
+                if optimal_sim is not None and optimal_sim.simulation.feasible
+                else 0.0
+            )
             trial_sim = (
                 simulate_multihop_path(
-                    min(thresholds.trial_capital_usd, capacity.optimal_size_usd),
+                    trial_cap_target,
                     path,
                     resolved_edges,
                     max_single_bridge_seconds=thresholds.max_single_bridge_seconds,
                     max_total_path_duration_s=thresholds.max_total_path_duration_s,
                     leg_slippage_guard_bps=thresholds.leg_slippage_guard_bps,
                 )
-                if capacity.optimal_size_usd > 0.0
+                if trial_cap_target > 0.0
                 else None
             )
 

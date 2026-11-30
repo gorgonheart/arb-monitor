@@ -52,6 +52,7 @@ async def test_dex_quote_fallthrough_preserves_rate_limited_over_no_route_and_ne
         failure_threshold=5,
         enable_kyberswap=True,
         zerox_api_key="zx-key",
+        enable_zerox=True,
     )
     try:
         bad_res, ok_res = await asyncio.gather(

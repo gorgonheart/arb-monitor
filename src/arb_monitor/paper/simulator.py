@@ -35,6 +35,13 @@ from arb_monitor.paper.storage import PaperTradeSink
 _SETTLEMENT_KINDS = frozenset(
     {"ONCHAIN_WITHDRAW", "ONCHAIN_DEPOSIT", "ONCHAIN_TRANSFER", "CROSSCHAIN_BRIDGE"}
 )
+DEFAULT_ROUTE_MAX_WAIT_S: dict[str, int] = {
+    "CEX_CEX": 120,
+    "CEX_DEX": 200,
+    "DEX_CEX": 300,
+    "DEX_DEX_CROSSCHAIN": 450,
+    "MULTI_HOP": 600,
+}
 
 
 def _ensure_utc(ts: datetime) -> datetime:
@@ -69,6 +76,7 @@ class PaperDriftSimulator:
         min_repeat_interval_s: float = 300.0,
         max_concurrent_trades: int = 5,
         max_wait_s: int = 900,
+        route_max_wait_s: Mapping[str, int] | None = None,
         atomic_reaction_delay_s: float = 3.0,
         mappings: Sequence[VenueAssetMapping] | None = None,
         security_by_contract: Mapping[tuple[str, str], SecurityReport] | None = None,
@@ -88,6 +96,10 @@ class PaperDriftSimulator:
         self.min_repeat_interval_s = max(0.0, float(min_repeat_interval_s))
         self.max_concurrent_trades = max(1, int(max_concurrent_trades))
         self.max_wait_s = max(1, int(max_wait_s))
+        self.route_max_wait_s = {
+            **DEFAULT_ROUTE_MAX_WAIT_S,
+            **{k: max(1, int(v)) for k, v in (route_max_wait_s or {}).items()},
+        }
         self.atomic_reaction_delay_s = max(0.0, float(atomic_reaction_delay_s))
         self._fetch_candidates_fn = fetch_candidates_fn
         self._sleep_fn = sleep_fn
@@ -324,8 +336,12 @@ class PaperDriftSimulator:
             )
 
         entry_legs, transit_legs, exit_legs = self._split_legs(selected_legs)
+        effective_wait_cap = min(
+            self.max_wait_s,
+            self.route_max_wait_s.get(packet.route_type, self.max_wait_s),
+        )
         if transit_legs:
-            transit_wait_s = float(min(self.max_wait_s, sum(l.estimated_seconds for l in transit_legs)))
+            transit_wait_s = float(min(effective_wait_cap, sum(l.estimated_seconds for l in transit_legs)))
         else:
             transit_wait_s = float(min(self.max_wait_s, self.atomic_reaction_delay_s))
 
@@ -381,6 +397,8 @@ class PaperDriftSimulator:
 
         exit_feasible = True
         exit_infeasible_reason: str | None = None
+        exit_requote_t0 = time.perf_counter()
+        ran_exit_requote = False
         for leg in exit_legs:
             if not exit_feasible:
                 leg_evals.append(
@@ -401,6 +419,7 @@ class PaperDriftSimulator:
                 )
                 continue
 
+            ran_exit_requote = True
             out_amt, leg_fixed_fee, fail_reason = await self._requote_exit_leg(
                 leg, current_amount, t_exit_ts
             )
@@ -446,6 +465,11 @@ class PaperDriftSimulator:
 
         realized_v_out_usd = current_amount if exit_feasible else 0.0
         realized_net_profit_usd = realized_v_out_usd - capital_usd - fixed_cost_usd
+        exit_quote_rtt_ms = (
+            round(max(0.0, (time.perf_counter() - exit_requote_t0) * 1000.0), 6)
+            if ran_exit_requote
+            else 0.0
+        )
         realized_net_spread_pct = (
             realized_net_profit_usd / capital_usd if capital_usd > 0.0 else 0.0
         )
@@ -473,6 +497,7 @@ class PaperDriftSimulator:
             realized_net_profit_usd=realized_net_profit_usd,
             drift_usd=drift_usd,
             drift_bps=drift_bps,
+            exit_quote_rtt_ms=exit_quote_rtt_ms,
             exit_feasible=exit_feasible,
             exit_infeasible_reason=exit_infeasible_reason,
             win=win,

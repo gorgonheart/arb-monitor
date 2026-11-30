@@ -51,6 +51,7 @@ class PaperTradeRecord(BaseModel):
     realized_net_profit_usd: float
     drift_usd: float
     drift_bps: float
+    exit_quote_rtt_ms: float = 0.0
     exit_feasible: bool
     exit_infeasible_reason: str | None = None
     win: bool

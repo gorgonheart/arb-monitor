@@ -395,3 +395,298 @@ async def test_paper_simulator_allows_full_max_concurrent_trades_and_uses_capita
 
 async def _async_list(items: list[ExecutionCandidatePacket]) -> list[ExecutionCandidatePacket]:
     return items
+
+
+@pytest.mark.asyncio
+async def test_pipeline_populates_legs_for_low_spread_watchlist_and_paper_simulator_executes(
+    tmp_path: Path,
+) -> None:
+    from arb_monitor.ai.analyst import AIAnalyst
+    from arb_monitor.collectors.bridge_lifi import LifiBridgeCollector
+    from arb_monitor.collectors.dex_screener import DexScreenerCollector
+    from arb_monitor.collectors.security_goplus import GoPlusSecurityCollector
+    from arb_monitor.config import WebhookConfig
+    from arb_monitor.models.handoff import HandoffCycleSnapshot
+    from arb_monitor.notifier.webhook import WebhookNotifier
+    from arb_monitor.pipeline import MonitorPipeline
+    from arb_monitor.state import AnomalyFSM
+    from arb_monitor.storage.repository import DuckDBRepository
+    from arb_monitor.storage.sink import BufferedParquetSink
+
+    reg = ChainRegistry.from_yaml(REPO_ROOT / "config" / "chain_registry.yaml")
+    settings = AppSettings.from_yaml(REPO_ROOT / "config" / "settings.example.yaml")
+    settings.storage.data_dir = str(tmp_path)
+    settings.enabled_chains = ["eip155:1"]
+    settings.cexs = [
+        CEXVenueConfig(id="binance", ccxt_id="binance", enabled=True, taker_fee=0.001, rate_limit_rps=100.0)
+    ]
+    settings.thresholds.min_duration_minutes = 1
+    settings.thresholds.multihop_coarse_spread_pct = 0.02
+    settings.thresholds.coarse_spread_pct = 0.02
+    settings.thresholds.amm_fallback_chains = []
+    settings.aggregators.enable_kyberswap = True
+    settings.aggregators.provider_rate_limits = {"kyberswap": 1000.0, "lifi": 1000.0}
+    settings.llm.enabled = False
+
+    now = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+    mappings = [
+        VenueAssetMapping(
+            canonical_id="usdt",
+            venue_type="CEX",
+            venue_name="binance",
+            venue_symbol="USDT",
+            base_symbol="USDT",
+            chain_id="eip155:1",
+            contract_address=ETH_USDT,
+            decimals=6,
+            deposit_enabled=True,
+            withdraw_enabled=True,
+            wallet_status_verified=True,
+        ),
+        VenueAssetMapping(
+            canonical_id="tok",
+            venue_type="CEX",
+            venue_name="binance",
+            venue_symbol="TOK/USDT",
+            base_symbol="TOK",
+            chain_id="eip155:1",
+            contract_address=TOK_ADDR,
+            decimals=6,
+            deposit_enabled=True,
+            withdraw_enabled=True,
+            withdraw_fee_tokens=0.0,
+            min_withdraw_tokens=1.0,
+            wallet_status_verified=True,
+        ),
+        VenueAssetMapping(
+            canonical_id="tok",
+            venue_type="DEX",
+            venue_name="uniswap",
+            venue_symbol="TOK",
+            base_symbol="TOK",
+            chain_id="eip155:1",
+            contract_address=TOK_ADDR,
+            decimals=6,
+            pool_address="0x7777777777777777777777777777777777777777",
+            wallet_status_verified=True,
+        ),
+    ]
+
+    class _BinanceStub:
+        async def fetch_currencies(self) -> dict[str, Any]:
+            return {}
+
+        async def load_markets(self) -> dict[str, Any]:
+            return {}
+
+        async def fetch_tickers(self, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            return {"TOK/USDT": {"last": 1.0, "bid": 1.0, "ask": 1.0, "quoteVolume": 500_000.0}}
+
+        async def fetch_order_book(self, symbol: str, limit: int = 50) -> dict[str, Any]:
+            return {"bids": [[1.0, 50_000.0]], "asks": [[1.0, 50_000.0]]}
+
+        async def fetch_trades(self, symbol: str) -> list[dict[str, Any]]:
+            return [{"cost": 50_000.0}]
+
+        async def close(self) -> None:
+            return None
+
+    ds_pools = [
+        {
+            "chainId": "ethereum",
+            "dexId": "uniswap",
+            "pairAddress": "0x7777777777777777777777777777777777777777",
+            "baseToken": {"address": TOK_ADDR, "symbol": "TOK"},
+            "quoteToken": {"address": ETH_USDT, "symbol": "USDT"},
+            "priceUsd": "1.05",
+            "liquidity": {"usd": 500_000.0},
+            "volume": {"h24": 500_000.0, "h1": 20_000.0},
+        }
+    ]
+
+    def _quote_handler(request: httpx.Request) -> httpx.Response:
+        amt = int(request.url.params["amountIn"])
+        # +4.65% gross DEX sell -> ~0.045 net spread (below 0.05 marginal & 0.20 TIER_A)
+        out_raw = int(round(amt * 1.0465))
+        return httpx.Response(
+            200,
+            json={"code": 0, "data": {"routeSummary": {"amountOut": str(out_raw), "gasUsd": "0.05"}}},
+        )
+
+    dex_quote = DexQuoteCollector(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(_quote_handler)),
+        owns_client=True,
+        rate_limit_rps=1000.0,
+        max_retries=0,
+        enable_kyberswap=True,
+        provider_rate_limits={"kyberswap": 1000.0, "lifi": 1000.0},
+    )
+    sink = BufferedParquetSink(tmp_path)
+    pipeline = MonitorPipeline(
+        settings=settings,
+        chain_registry=reg,
+        cex_collectors=[
+            CEXCollector(
+                settings.cexs[0],
+                exchange_client=_BinanceStub(),
+                chain_registry=reg,
+                retry_wait_min_s=0.0,
+                retry_wait_max_s=0.0,
+            )
+        ],
+        dex_screener=DexScreenerCollector(
+            client=httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=ds_pools)))
+        ),
+        dex_quote=dex_quote,
+        bridge_collector=LifiBridgeCollector(
+            client=httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(404)))
+        ),
+        goplus_collector=GoPlusSecurityCollector(
+            client=httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json={"result": {}})))
+        ),
+        sink=sink,
+        repo=DuckDBRepository(tmp_path, sink=sink),
+        fsm=AnomalyFSM(
+            cooldown_minutes=settings.fsm.cooldown_minutes,
+            uncertain_cooldown_minutes=settings.fsm.uncertain_cooldown_minutes,
+            spread_jump_threshold=settings.fsm.spread_jump_threshold,
+            resolve_after_minutes=settings.fsm.resolve_after_minutes,
+        ),
+        ai_analyst=AIAnalyst(settings.llm.model_copy(update={"enabled": False})),
+        webhook_notifier=WebhookNotifier(WebhookConfig()),
+        mapping_fetcher=lambda: _async_val(mappings),
+        clock=lambda: now,
+    )
+    summary = await pipeline.run_cycle(now_ts=now)
+    assert summary.handoff_snapshot_path is not None
+    snap = HandoffCycleSnapshot.model_validate_json(
+        Path(summary.handoff_snapshot_path).read_text(encoding="utf-8")
+    )
+    tok_pkt = next(p for p in snap.all_candidates if p.target_canonical_id == "tok")
+    assert tok_pkt.handoff_tier == "WATCHLIST"
+    assert len(tok_pkt.legs) >= 2
+    assert len(tok_pkt.trial_legs) >= 2
+
+    # Feed directly into PaperDriftSimulator and confirm end-to-end execution
+    async def fake_sleep(_sec: float) -> None:
+        return None
+
+    paper_sim = PaperDriftSimulator(
+        settings=settings,
+        chain_registry=reg,
+        cex_collectors={},
+        dex_quote=dex_quote,
+        sink=PaperTradeSink(tmp_path / "paper"),
+        mappings=mappings,
+        sleep_fn=fake_sleep,
+        clock=lambda: now,
+    )
+    try:
+        rec = await paper_sim.execute_paper_trade(tok_pkt)
+    finally:
+        await pipeline.close()
+
+    assert rec.exit_feasible is True
+    assert rec.realized_net_profit_usd > 0.0
+
+
+async def _async_val(val: Any) -> Any:
+    return val
+
+
+@pytest.mark.asyncio
+async def test_paper_simulator_clamps_per_route_max_wait_and_records_exit_rtt_and_legacy_parquet(
+    tmp_path: Path,
+) -> None:
+    import time
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from arb_monitor.paper.storage import PAPER_TRADES_ARROW_SCHEMA
+
+    t0 = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+    slept: list[float] = []
+
+    async def fake_sleep(sec: float) -> None:
+        slept.append(float(sec))
+
+    def _dex_handler(request: httpx.Request) -> httpx.Response:
+        time.sleep(0.01)
+        amt = int(request.url.params["amountIn"])
+        return httpx.Response(
+            200,
+            json={"code": 0, "data": {"routeSummary": {"amountOut": str(int(amt * 1.2)), "gasUsd": "0.1"}}},
+        )
+
+    dex_quote = DexQuoteCollector(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(_dex_handler)),
+        owns_client=True,
+        rate_limit_rps=100.0,
+        max_retries=0,
+        enable_kyberswap=True,
+    )
+    pkt = _make_multihop_packet(ts=t0)
+    # Set transit estimated_seconds = 800 (> MULTI_HOP cap 600s, < global 900s)
+    long_legs = [
+        pkt.legs[0],
+        pkt.legs[1].model_copy(update={"estimated_seconds": 800}),
+        pkt.legs[2],
+    ]
+    long_pkt = pkt.model_copy(update={"route_type": "MULTI_HOP", "legs": long_legs, "trial_legs": long_legs})
+
+    # Seed a legacy paper_trades Parquet file missing exit_quote_rtt_ms in the same dt= partition
+    part_dir = tmp_path / "timeseries" / "paper_trades" / "dt=2026-11-30"
+    part_dir.mkdir(parents=True, exist_ok=True)
+    legacy_schema = pa.schema([f for f in PAPER_TRADES_ARROW_SCHEMA if f.name != "exit_quote_rtt_ms"])
+    legacy_row = {
+        "trade_id": "legacy-1",
+        "candidate_id": "cand-0",
+        "path_signature": "sig-0",
+        "route_type": "CEX_DEX",
+        "target_canonical_id": "tok",
+        "target_symbol": "TOK",
+        "handoff_tier": "WATCHLIST",
+        "capital_mode": "trial",
+        "t0_ts": datetime(2026, 11, 30, 11, 0, tzinfo=timezone.utc),
+        "t_exit_ts": datetime(2026, 11, 30, 11, 1, tzinfo=timezone.utc),
+        "simulated_transit_s": 60.0,
+        "capital_usd": 100.0,
+        "predicted_net_spread_pct": 0.05,
+        "predicted_net_profit_usd": 5.0,
+        "realized_v_out_usd": 104.0,
+        "realized_net_spread_pct": 0.04,
+        "realized_net_profit_usd": 4.0,
+        "drift_usd": -1.0,
+        "drift_bps": -100.0,
+        "exit_feasible": True,
+        "exit_infeasible_reason": None,
+        "win": True,
+        "legs_json": "[]",
+    }
+    pq.write_table(
+        pa.Table.from_pylist([legacy_row], schema=legacy_schema),
+        part_dir / "part-legacy-1.parquet",
+    )
+
+    sim = PaperDriftSimulator(
+        settings=AppSettings(),
+        chain_registry=CHAIN_REGISTRY,
+        cex_collectors={},
+        dex_quote=dex_quote,
+        sink=PaperTradeSink(tmp_path),
+        sleep_fn=fake_sleep,
+        clock=lambda: t0,
+    )
+    try:
+        rec = await sim.execute_paper_trade(long_pkt)
+    finally:
+        await dex_quote.close()
+
+    assert slept == [600.0]
+    assert rec.simulated_transit_s == pytest.approx(600.0)
+    assert rec.exit_quote_rtt_ms > 0.0
+
+    df = query_paper_trades(tmp_path)
+    assert len(df) == 2
+    by_id = {r["trade_id"]: r for r in df.to_dicts()}
+    assert by_id["legacy-1"]["exit_quote_rtt_ms"] == pytest.approx(0.0)
+    assert by_id[rec.trade_id]["exit_quote_rtt_ms"] == pytest.approx(rec.exit_quote_rtt_ms)

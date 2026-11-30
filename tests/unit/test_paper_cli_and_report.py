@@ -87,16 +87,31 @@ def test_paper_drift_report_passing_m3_exit_gate(tmp_path: Path) -> None:
     lo, hi = int(pos), min(len(expected_drifts) - 1, int(pos) + 1)
     frac = pos - lo
     expected_p10 = expected_drifts[lo] + frac * (expected_drifts[hi] - expected_drifts[lo])
+    pos90 = (len(expected_drifts) - 1) * 0.90
+    lo90, hi90 = int(pos90), min(len(expected_drifts) - 1, int(pos90) + 1)
+    frac90 = pos90 - lo90
+    expected_p90 = expected_drifts[lo90] + frac90 * (expected_drifts[hi90] - expected_drifts[lo90])
 
     assert report.mean_drift_bps == pytest.approx(expected_mean_drift, abs=1e-3)
     assert report.p10_drift_bps == pytest.approx(expected_p10, abs=1e-3)
+    assert report.p90_drift_bps == pytest.approx(expected_p90, abs=1e-3)
     assert "MULTI_HOP" in report.by_route_type
     assert "CEX_DEX" in report.by_route_type
 
     md = render_paper_report_markdown(report)
     assert "M3 Paper-Execution Drift Report" in md
+    assert "p90 Drift (bps)" in md
     assert "MULTI_HOP" in md
     assert "Exit Gate Passed" in md
+
+
+def test_paper_cli_run_defaults_min_repeat_interval_s_to_90() -> None:
+    from arb_monitor.paper.cli import build_arg_parser
+
+    args = build_arg_parser().parse_args(["run"])
+    assert args.min_repeat_interval_s == pytest.approx(90.0)
+    assert args.capital_mode == "trial"
+    assert args.tiers == "TIER_A_TRIAL_EXEC"
 
 
 def test_paper_drift_report_fails_negative_expectancy(tmp_path: Path) -> None:

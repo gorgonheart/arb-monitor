@@ -168,6 +168,8 @@ thresholds:
   amm_fallback_chains:
     - "tron:mainnet"
   amm_fallback_haircut_bps: 50
+  symbol_denylist:
+    - "SNDKB"
 
 storage:
   data_dir: "data"
@@ -220,6 +222,7 @@ scheduler:
 aggregators:
   coingecko_api_key: null
   trongrid_api_key: null
+  enable_zerox: false
   enable_kyberswap: true
   jupiter_base_url: "https://lite-api.jup.ag/swap/v1"
   # Upstream quotas are per provider (all chains share one budget). Without these the

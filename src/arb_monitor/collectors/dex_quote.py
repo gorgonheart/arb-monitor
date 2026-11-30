@@ -54,6 +54,7 @@ class DexQuoteCollector(AbstractBaseCollector):
         lifi_base_url: str = "https://li.quest/v1",
         zerox_api_key: str | None = None,
         zerox_taker_address: str | None = None,
+        enable_zerox: bool = False,
         oneinch_api_key: str | None = None,
         lifi_api_key: str | None = None,
         trongrid_api_key: str | None = None,
@@ -97,6 +98,7 @@ class DexQuoteCollector(AbstractBaseCollector):
         self.oneinch_base_url = oneinch_base_url.rstrip("/")
         self.lifi_base_url = lifi_base_url.rstrip("/")
         self.zerox_api_key = zerox_api_key
+        self.enable_zerox = enable_zerox
         self.oneinch_api_key = oneinch_api_key
         self.lifi_api_key = lifi_api_key
         self.trongrid_api_key = trongrid_api_key
@@ -263,7 +265,7 @@ class DexQuoteCollector(AbstractBaseCollector):
         )
         reasons: list[FetchFailureReason | None] = []
 
-        if self.zerox_api_key:
+        if self.enable_zerox and self.zerox_api_key:
             zx_params: dict[str, str] = {
                 "chainId": evm_chain_id,
                 "sellToken": from_token,

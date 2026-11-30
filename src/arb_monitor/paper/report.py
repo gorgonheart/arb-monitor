@@ -41,6 +41,7 @@ class PaperDriftReport(BaseModel):
     mean_drift_bps: float
     median_drift_bps: float
     p10_drift_bps: float
+    p90_drift_bps: float = 0.0
     by_route_type: dict[str, dict[str, float | int]] = Field(default_factory=dict)
     exit_failure_counts: dict[str, int] = Field(default_factory=dict)
     exit_gate: M3ExitGateVerdict
@@ -89,6 +90,7 @@ def generate_paper_drift_report(
             mean_drift_bps=0.0,
             median_drift_bps=0.0,
             p10_drift_bps=0.0,
+            p90_drift_bps=0.0,
             by_route_type={},
             exit_failure_counts={},
             exit_gate=M3ExitGateVerdict(
@@ -113,6 +115,7 @@ def generate_paper_drift_report(
     mean_drift_bps = round(sum(drifts) / total_trades, 4)
     median_drift_bps = _quantile(drifts, 0.50)
     p10_drift_bps = _quantile(drifts, 0.10)
+    p90_drift_bps = _quantile(drifts, 0.90)
 
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     failure_counter: Counter[str] = Counter()
@@ -155,6 +158,7 @@ def generate_paper_drift_report(
         mean_drift_bps=mean_drift_bps,
         median_drift_bps=median_drift_bps,
         p10_drift_bps=p10_drift_bps,
+        p90_drift_bps=p90_drift_bps,
         by_route_type=by_route_type,
         exit_failure_counts=dict(failure_counter),
         exit_gate=M3ExitGateVerdict(
@@ -188,6 +192,7 @@ def render_paper_report_markdown(report: PaperDriftReport) -> str:
         f"| Mean Drift (bps) | {report.mean_drift_bps:.2f} |",
         f"| Median Drift (bps) | {report.median_drift_bps:.2f} |",
         f"| p10 Drift (bps) | {report.p10_drift_bps:.2f} |",
+        f"| p90 Drift (bps) | {report.p90_drift_bps:.2f} |",
         "",
         "## 2. Breakdown by Route Type",
         "",
