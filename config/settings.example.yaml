@@ -78,14 +78,32 @@ enabled_chains:
   - "eip155:999"
 
 proxies:
-  default: null
-  dexscreener: null
-  lifi: null
-  goplus: null
-  jupiter: null
-  coingecko: null
-  llm: null
-  webhook: null
+  auto_discover: true
+  candidates: []
+  discover_ports:
+    - 7897
+    - 7890
+    - 7891
+    - 10808
+    - 10809
+    - 1080
+  probe_timeout_s: 5.0
+  prefer_direct_margin_ms: 300.0
+  default: "auto"
+  routes:
+    binance: "auto"
+    hyperliquid: "auto"
+    aster: "auto"
+    backpack: "auto"
+    dexscreener: "auto"
+    jupiter: "auto"
+    kyberswap: "auto"
+    lifi: "auto"
+    goplus: "auto"
+    trongrid: "auto"
+    coingecko: "auto"
+    llm: "auto"
+    webhook: "auto"
 
 thresholds:
   coarse_spread_pct: 0.15

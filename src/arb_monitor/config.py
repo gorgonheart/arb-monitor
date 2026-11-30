@@ -3,10 +3,10 @@
 import os
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
 
@@ -193,6 +193,122 @@ class OpsHealthConfig(BaseModel):
     offline_min_failing_sources: int = 2
 
 
+_PROXIES_STRUCTURED_NON_DEFAULT_KEYS = frozenset(
+    {
+        "auto_discover",
+        "candidates",
+        "discover_ports",
+        "probe_timeout_s",
+        "prefer_direct_margin_ms",
+        "routes",
+    }
+)
+
+
+def _normalize_proxy_policy(value: Any) -> str:
+    """Normalize a raw proxy policy value to 'direct', 'auto', or a trimmed URL."""
+    if value is None:
+        return "direct"
+    text = str(value).strip()
+    if not text or text.lower() in {"none", "null", "direct"}:
+        return "direct"
+    if text.lower() == "auto":
+        return "auto"
+    return text
+
+
+class ProxiesConfig(BaseModel):
+    """Three-state per-site proxy routing and local proxy auto-discovery settings."""
+
+    auto_discover: bool = True
+    candidates: list[str] = Field(default_factory=list)
+    discover_ports: list[int] = Field(
+        default_factory=lambda: [7897, 7890, 7891, 10808, 10809, 1080]
+    )
+    probe_timeout_s: float = 5.0
+    prefer_direct_margin_ms: float = 300.0
+    default: str = "direct"
+    routes: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _adapt_legacy_flat_dict(cls, raw: Any) -> Any:
+        """Adapt legacy flat {default: ..., binance: ...} dicts into ProxiesConfig."""
+        if raw is None:
+            return {}
+        if not isinstance(raw, Mapping):
+            return raw
+
+        data = dict(raw)
+        has_structured = any(k in _PROXIES_STRUCTURED_NON_DEFAULT_KEYS for k in data)
+        extra_keys = set(data.keys()) - _PROXIES_STRUCTURED_NON_DEFAULT_KEYS - {"default"}
+
+        if extra_keys or (not has_structured and "default" in data):
+            adapted_routes: dict[str, str] = {}
+            existing_routes = data.get("routes")
+            if isinstance(existing_routes, Mapping):
+                for rk, rv in existing_routes.items():
+                    if rk and str(rk).strip():
+                        adapted_routes[str(rk).strip().lower()] = _normalize_proxy_policy(rv)
+            for key, val in data.items():
+                if key in _PROXIES_STRUCTURED_NON_DEFAULT_KEYS or key == "default":
+                    continue
+                if key and str(key).strip():
+                    adapted_routes[str(key).strip().lower()] = _normalize_proxy_policy(val)
+
+            adapted: dict[str, Any] = {
+                "auto_discover": bool(data.get("auto_discover", False)),
+                "default": _normalize_proxy_policy(data.get("default")),
+                "routes": adapted_routes,
+            }
+            for opt_key in (
+                "candidates",
+                "discover_ports",
+                "probe_timeout_s",
+                "prefer_direct_margin_ms",
+            ):
+                if opt_key in data and data[opt_key] is not None:
+                    adapted[opt_key] = data[opt_key]
+            return adapted
+
+        if "default" in data:
+            data["default"] = _normalize_proxy_policy(data.get("default"))
+        if "routes" in data:
+            raw_routes = data.get("routes") or {}
+            if isinstance(raw_routes, Mapping):
+                data["routes"] = {
+                    str(k).strip().lower(): _normalize_proxy_policy(v)
+                    for k, v in raw_routes.items()
+                    if k and str(k).strip()
+                }
+        return data
+
+    def policy_for(self, site: str) -> str:
+        """Return 'direct', 'auto', or explicit proxy URL configured for a site."""
+        site_key = site.strip().lower()
+        if site_key in self.routes:
+            return _normalize_proxy_policy(self.routes[site_key])
+        return _normalize_proxy_policy(self.default)
+
+    def resolve_static(self, site: str) -> str | None:
+        """Return explicit proxy URL for site, or None when policy is 'direct' or 'auto'."""
+        policy = self.policy_for(site)
+        if policy in {"direct", "auto"}:
+            return None
+        return policy
+
+    def get(self, key: str, default: str | None = None) -> str | None:
+        """Dict-compatible lookup returning static proxy URL for key, or default if direct/auto."""
+        norm_key = key.strip().lower()
+        if norm_key == "default":
+            val = _normalize_proxy_policy(self.default)
+            return default if val in {"direct", "auto"} else val
+        if norm_key in self.routes:
+            val = _normalize_proxy_policy(self.routes[norm_key])
+            return default if val in {"direct", "auto"} else val
+        return default
+
+
 class AppSettings(BaseSettings):
     """Top-level application settings loaded from YAML with ARB_MONITOR__ env overrides."""
 
@@ -204,7 +320,7 @@ class AppSettings(BaseSettings):
 
     cexs: list[CEXVenueConfig] = Field(default_factory=list)
     enabled_chains: list[str] = Field(default_factory=list)
-    proxies: dict[str, str | None] = Field(default_factory=dict)
+    proxies: ProxiesConfig = Field(default_factory=ProxiesConfig)
     thresholds: ThresholdsConfig = Field(default_factory=ThresholdsConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
     fsm: FSMConfig = Field(default_factory=FSMConfig)
