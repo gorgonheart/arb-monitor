@@ -78,7 +78,10 @@ def score_and_classify_candidate(
     if latency_rejected_reason:
         hard_reject_reasons.append(latency_rejected_reason)
 
-    if capacity.optimal_size_usd <= 0.0:
+    has_feasible_positive = any(
+        sim.feasible and sim.net_spread_pct > 0.0 for sim in capacity.simulations
+    )
+    if capacity.optimal_size_usd <= 0.0 and not has_feasible_positive:
         unique_infeasible: list[str] = []
         for reason in infeasible_reasons:
             cleaned = reason.strip() if isinstance(reason, str) else ""
@@ -198,14 +201,17 @@ def score_and_classify_candidate(
     )
 
     # HandoffTier Classification
-    if (
-        not hard_reject_passed
-        or trigger_net_spread_pct < thresholds.min_handoff_net_spread_pct
-        or capacity.max_single_profit_usd < thresholds.min_net_profit_usd
-    ):
+    if not hard_reject_passed:
         tier: HandoffTier = "REJECTED"
     elif dislocation_list:
         tier = "QUARANTINED"
+    elif trigger_net_spread_pct <= 0.0:
+        tier = "REJECTED"
+    elif (
+        trigger_net_spread_pct < thresholds.min_handoff_net_spread_pct
+        or capacity.max_single_profit_usd < thresholds.min_net_profit_usd
+    ):
+        tier = "WATCHLIST"
     elif (
         stability.consecutive_duration_min >= thresholds.min_duration_minutes
         and wallet_status_verified
@@ -262,9 +268,26 @@ def build_execution_candidate_packet(
         ),
         None,
     )
-    optimal_cap = capacity.optimal_size_usd
+    optimal_cap = (
+        capacity.optimal_size_usd
+        if capacity.optimal_size_usd > 0.0
+        else (
+            optimal_sim.simulation.capital_usd
+            if (optimal_sim is not None and optimal_sim.simulation.feasible)
+            else 0.0
+        )
+    )
     trial_cap = (
         min(thresholds.trial_capital_usd, optimal_cap) if optimal_cap > 0.0 else 0.0
+    )
+    est_profit_usd = (
+        capacity.max_single_profit_usd
+        if capacity.optimal_size_usd > 0.0
+        else (
+            optimal_sim.simulation.net_profit_usd
+            if (optimal_sim is not None and optimal_sim.simulation.feasible)
+            else 0.0
+        )
     )
     est_duration = (
         optimal_sim.estimated_total_duration_s
@@ -272,8 +295,16 @@ def build_execution_candidate_packet(
         else path.estimated_total_duration_s
     )
 
-    legs = _to_execution_legs(optimal_sim.leg_results) if optimal_sim is not None else []
-    trial_legs = _to_execution_legs(trial_sim.leg_results) if trial_sim is not None else []
+    legs = (
+        _to_execution_legs(optimal_sim.leg_results)
+        if (optimal_sim is not None and optimal_sim.simulation.feasible)
+        else []
+    )
+    trial_legs = (
+        _to_execution_legs(trial_sim.leg_results)
+        if (trial_sim is not None and trial_sim.simulation.feasible)
+        else []
+    )
 
     preconditions = [
         f"bridge_latency_<=_{thresholds.max_single_bridge_seconds}s",
@@ -312,7 +343,7 @@ def build_execution_candidate_packet(
         raw_spread_pct=path.raw_spread_pct,
         net_spread_500_pct=net_500,
         expected_net_spread_pct=trigger_net_spread_pct,
-        expected_net_profit_usd=capacity.max_single_profit_usd,
+        expected_net_profit_usd=est_profit_usd,
         projected_arrival_spread_pct=projected_arrival_spread_pct,
         consecutive_duration_min=stability.consecutive_duration_min,
         decay_slope_10m=stability.decay_slope_10m,

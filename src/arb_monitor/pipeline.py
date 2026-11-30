@@ -3225,6 +3225,15 @@ class MonitorPipeline:
                 if reason and reason not in sim_infeasible_reasons:
                     sim_infeasible_reasons.append(reason)
 
+            feasible_sims = [m for m in multi_sims if m.simulation.feasible]
+            best_feasible_sim = (
+                max(
+                    feasible_sims,
+                    key=lambda m: (m.simulation.net_profit_usd, -m.simulation.capital_usd),
+                )
+                if feasible_sims
+                else None
+            )
             optimal_sim = next(
                 (
                     m
@@ -3235,16 +3244,23 @@ class MonitorPipeline:
                 ),
                 None,
             )
+            if optimal_sim is None:
+                optimal_sim = best_feasible_sim
+            trial_cap_target = (
+                min(thresholds.trial_capital_usd, optimal_sim.simulation.capital_usd)
+                if optimal_sim is not None and optimal_sim.simulation.feasible
+                else 0.0
+            )
             trial_sim = (
                 simulate_multihop_path(
-                    min(thresholds.trial_capital_usd, capacity.optimal_size_usd),
+                    trial_cap_target,
                     path,
                     resolved_edges,
                     max_single_bridge_seconds=thresholds.max_single_bridge_seconds,
                     max_total_path_duration_s=thresholds.max_total_path_duration_s,
                     leg_slippage_guard_bps=thresholds.leg_slippage_guard_bps,
                 )
-                if capacity.optimal_size_usd > 0.0
+                if trial_cap_target > 0.0
                 else None
             )
 
