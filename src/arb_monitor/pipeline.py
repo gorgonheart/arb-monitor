@@ -69,6 +69,7 @@ from arb_monitor.models import (
     CoarseQuote,
     CycleTelemetryRecord,
     DexQuoteLadder,
+    DexQuoteTier,
     ExecutionCandidatePacket,
     HandoffCycleSnapshot,
     OrderBookSnapshot,
@@ -2383,9 +2384,34 @@ class MonitorPipeline:
         max_ladder = max((float(u) for u in thresholds.ladder_sizes_usd if u > 0.0), default=max(anchor_usd))
         usd_anchors_with_headroom = sorted({*anchor_usd, max_ladder * 1.10})
 
+        two_stage = bool(self.settings.scheduler.enable_two_stage_dex_probing)
+        probe_usd = float(self.settings.scheduler.two_stage_probe_capital_usd)
+        if probe_usd <= 0.0:
+            two_stage = False
+
+        promoted_paths: set[str] = set()
+        promoted_dex_edges: set[tuple[str, str, str]] = set()
+        if two_stage:
+            for path in paths:
+                high_wd = False
+                for leg in path.legs:
+                    if leg.kind == "ONCHAIN_WITHDRAW" and leg.min_amount_tokens > 0.0:
+                        ref_px = price_by_cid.get(leg.in_asset_id, 0.0)
+                        if ref_px > 0.0 and (leg.min_amount_tokens * ref_px) > probe_usd:
+                            high_wd = True
+                            break
+                if high_wd:
+                    promoted_paths.add(path.path_signature)
+                    for leg in path.legs:
+                        if leg.kind == "DEX_SWAP" and leg.chain_id and leg.in_contract and leg.out_contract:
+                            promoted_dex_edges.add((leg.chain_id, leg.in_contract, leg.out_contract))
+
         # Wave 1: CEX orderbooks, USD/Hub-input DEX swaps, and GoPlus reports
         cex_requests: dict[tuple[str, str], tuple[str, str, float, Decimal]] = {}
         dex_wave1_requests: dict[
+            tuple[str, str, str], tuple[ChainInfo, str, int, str, int, list[float], str]
+        ] = {}
+        dex_full_specs: dict[
             tuple[str, str, str], tuple[ChainInfo, str, int, str, int, list[float], str]
         ] = {}
         dex_leg_meta: dict[tuple[str, str, str], tuple[PathLegSpec, list[float], str]] = {}
@@ -2428,13 +2454,27 @@ class MonitorPipeline:
                             cache.hits += 1
                         else:
                             cache.misses += 1
-                            dex_wave1_requests[d_key] = (
+                            dex_full_specs[d_key] = (
                                 c_info,
                                 leg.in_contract,
                                 leg.in_decimals,
                                 leg.out_contract,
                                 leg.out_decimals,
                                 usd_anchors_with_headroom,
+                                "BUY",
+                            )
+                            wave1_anchors = (
+                                [probe_usd]
+                                if (two_stage and d_key not in promoted_dex_edges)
+                                else usd_anchors_with_headroom
+                            )
+                            dex_wave1_requests[d_key] = (
+                                c_info,
+                                leg.in_contract,
+                                leg.in_decimals,
+                                leg.out_contract,
+                                leg.out_decimals,
+                                wave1_anchors,
                                 "BUY",
                             )
                             dex_leg_meta[d_key] = (leg, usd_anchors_with_headroom, "BUY")
@@ -2446,13 +2486,27 @@ class MonitorPipeline:
                             else:
                                 cache.misses += 1
                                 hub_anchors = sorted({u / in_usd for u in usd_anchors_with_headroom if u > 0.0})
-                                dex_wave1_requests[d_key] = (
+                                dex_full_specs[d_key] = (
                                     c_info,
                                     leg.in_contract,
                                     leg.in_decimals,
                                     leg.out_contract,
                                     leg.out_decimals,
                                     hub_anchors,
+                                    "BUY",
+                                )
+                                wave1_anchors = (
+                                    [probe_usd / in_usd]
+                                    if (two_stage and d_key not in promoted_dex_edges)
+                                    else hub_anchors
+                                )
+                                dex_wave1_requests[d_key] = (
+                                    c_info,
+                                    leg.in_contract,
+                                    leg.in_decimals,
+                                    leg.out_contract,
+                                    leg.out_decimals,
+                                    wave1_anchors,
                                     "BUY",
                                 )
                                 dex_leg_meta[d_key] = (leg, hub_anchors, "BUY")
@@ -2560,13 +2614,27 @@ class MonitorPipeline:
                         c_info = self.chain_registry.get_chain(leg.chain_id)
                         if c_info is not None:
                             cache.misses += 1
-                            dex_wave2_requests[d_key] = (
+                            dex_full_specs[d_key] = (
                                 c_info,
                                 leg.in_contract,
                                 leg.in_decimals,
                                 leg.out_contract,
                                 leg.out_decimals,
                                 tok_anchors,
+                                "SELL",
+                            )
+                            wave2_anchors = (
+                                [(probe_usd / tok_usd) * 1.05]
+                                if (two_stage and d_key not in promoted_dex_edges)
+                                else tok_anchors
+                            )
+                            dex_wave2_requests[d_key] = (
+                                c_info,
+                                leg.in_contract,
+                                leg.in_decimals,
+                                leg.out_contract,
+                                leg.out_decimals,
+                                wave2_anchors,
                                 "SELL",
                             )
                             dex_leg_meta[d_key] = (leg, tok_anchors, "SELL")
@@ -2646,6 +2714,7 @@ class MonitorPipeline:
                         cache.bridge_ladder_failures[key] = reason
 
         amm_fallback_chains = set(thresholds.amm_fallback_chains)
+        amm_fallback_edges: set[tuple[str, str, str]] = set()
         if amm_fallback_chains:
             for d_key, (leg, anchors, side) in dex_leg_meta.items():
                 if cache.dex_ladders.get(d_key) is not None:
@@ -2667,11 +2736,16 @@ class MonitorPipeline:
                     else leg.coarse_rate
                 )
                 tok_addr = (leg.out_contract if side == "BUY" else leg.in_contract) or ""
+                target_anchors = anchors
+                if two_stage and d_key not in promoted_dex_edges and d_key in dex_wave1_requests:
+                    target_anchors = dex_wave1_requests[d_key][5]
+                elif two_stage and d_key not in promoted_dex_edges and d_key in dex_wave2_requests:
+                    target_anchors = dex_wave2_requests[d_key][5]
                 fallback_ladder = build_amm_reserve_fallback_ladder(
                     chain_id=leg.chain_id,
                     token_address=tok_addr,
                     side="BUY" if side == "BUY" else "SELL",
-                    anchor_inputs=anchors,
+                    anchor_inputs=target_anchors,
                     spot_rate_out_per_in=spot_rate,
                     in_token_usd=in_usd,
                     pool_liquidity_usd=float(leg.pool_liquidity_usd or 0.0),
@@ -2681,6 +2755,134 @@ class MonitorPipeline:
                 if fallback_ladder is not None:
                     cache.dex_ladders[d_key] = fallback_ladder
                     cache.dex_ladder_failures.pop(d_key, None)
+                    amm_fallback_edges.add(d_key)
+
+        if two_stage and paths:
+            probe_edge_data = cache.to_resolved_edge_data()
+            passing_paths: list[CandidatePath] = []
+            min_probe_spread = float(self.settings.scheduler.two_stage_coarse_min_net_spread_pct)
+            for path in paths:
+                if path.path_signature in promoted_paths:
+                    passing_paths.append(path)
+                    continue
+                probe_sim = simulate_multihop_path(
+                    probe_usd,
+                    path,
+                    probe_edge_data,
+                    max_single_bridge_seconds=thresholds.max_single_bridge_seconds,
+                    max_total_path_duration_s=thresholds.max_total_path_duration_s,
+                    leg_slippage_guard_bps=thresholds.leg_slippage_guard_bps,
+                )
+                if (
+                    probe_sim.simulation.feasible
+                    and probe_sim.simulation.net_spread_pct >= min_probe_spread
+                ) or probe_sim.simulation.infeasible_reason == "below_min_withdraw":
+                    passing_paths.append(path)
+                else:
+                    cache.wave_a_rejected_signatures.add(path.path_signature)
+
+            expand_keys: list[tuple[str, str, str]] = []
+            seen_expand: set[tuple[str, str, str]] = set()
+            for path in passing_paths:
+                for leg in path.legs:
+                    if leg.kind != "DEX_SWAP" or not (
+                        leg.chain_id and leg.in_contract and leg.out_contract
+                    ):
+                        continue
+                    d_key = (leg.chain_id, leg.in_contract, leg.out_contract)
+                    if (
+                        d_key in seen_expand
+                        or d_key in promoted_dex_edges
+                        or d_key not in dex_full_specs
+                    ):
+                        continue
+                    seen_expand.add(d_key)
+                    expand_keys.append(d_key)
+
+            wave_b_tasks: list[tuple[tuple[str, str, str], Awaitable[tuple[DexQuoteLadder | None, str | None]]]] = []
+            for d_key in expand_keys:
+                if d_key in amm_fallback_edges and d_key in dex_leg_meta:
+                    leg, full_anchors, side = dex_leg_meta[d_key]
+                    in_sym_u = leg.in_symbol.strip().upper()
+                    in_usd = (
+                        1.0
+                        if (in_sym_u in _USD_STABLES or in_sym_u in {"DAI", "USDD"})
+                        else price_by_cid.get(leg.in_asset_id, 0.0)
+                    )
+                    spot_rate = (
+                        leg.coarse_rate / (1.0 - leg.fee_rate)
+                        if 0.0 < leg.fee_rate < 1.0
+                        else leg.coarse_rate
+                    )
+                    tok_addr = (leg.out_contract if side == "BUY" else leg.in_contract) or ""
+                    full_fallback = build_amm_reserve_fallback_ladder(
+                        chain_id=leg.chain_id or "",
+                        token_address=tok_addr,
+                        side="BUY" if side == "BUY" else "SELL",
+                        anchor_inputs=full_anchors,
+                        spot_rate_out_per_in=spot_rate,
+                        in_token_usd=in_usd,
+                        pool_liquidity_usd=float(leg.pool_liquidity_usd or 0.0),
+                        estimated_gas_usd=leg.estimated_gas_usd,
+                        haircut_bps=thresholds.amm_fallback_haircut_bps,
+                    )
+                    if full_fallback is not None:
+                        cache.dex_ladders[d_key] = full_fallback
+                    continue
+
+                c_info, f_tok, f_dec, t_tok, t_dec, full_anchors, side = dex_full_specs[d_key]
+                existing = cache.dex_ladders.get(d_key)
+                existing_inputs = {t.amount_in for t in existing.tiers} if existing is not None else set()
+                remaining = [
+                    a
+                    for a in full_anchors
+                    if not any(abs(a - x) <= 1e-9 * max(1.0, abs(a)) for x in existing_inputs)
+                ]
+                if not remaining:
+                    continue
+                wave_b_tasks.append(
+                    (
+                        d_key,
+                        self._safe_fetch_dex_pair_with_reason(
+                            c_info,
+                            from_token=f_tok,
+                            from_decimals=f_dec,
+                            to_token=t_tok,
+                            to_decimals=t_dec,
+                            anchor_inputs=remaining,
+                            side=side,
+                        ),
+                    )
+                )
+
+            if wave_b_tasks:
+                wave_b_res = await asyncio.gather(
+                    *(t[1] for t in wave_b_tasks),
+                    return_exceptions=True,
+                )
+                for (d_key, _), res in zip(wave_b_tasks, wave_b_res):
+                    if isinstance(res, BaseException):
+                        continue
+                    extra_ladder, extra_reason = res
+                    existing = cache.dex_ladders.get(d_key)
+                    if extra_ladder is not None:
+                        if existing is not None:
+                            merged_by_in: dict[float, DexQuoteTier] = {
+                                tier.amount_in: tier for tier in existing.tiers
+                            }
+                            for tier in extra_ladder.tiers:
+                                merged_by_in[tier.amount_in] = tier
+                            merged_tiers = sorted(
+                                merged_by_in.values(), key=lambda tier: tier.amount_in
+                            )
+                            cache.dex_ladders[d_key] = existing.model_copy(
+                                update={"tiers": merged_tiers}
+                            )
+                        else:
+                            cache.dex_ladders[d_key] = extra_ladder
+                        cache.dex_ladder_failures.pop(d_key, None)
+                    elif existing is None and extra_reason is not None:
+                        cache.dex_ladder_failures[d_key] = extra_reason
 
         return cache
 
@@ -2979,7 +3181,11 @@ class MonitorPipeline:
                 ),
                 None,
             )
-            if sim_500 is not None:
+            if optimal_sim is not None and (
+                sim_500 is None or optimal_sim.simulation.capital_usd < 500.0
+            ):
+                trigger_spread_pct = optimal_sim.simulation.net_spread_pct
+            elif sim_500 is not None:
                 trigger_spread_pct = sim_500.net_spread_pct
             elif optimal_sim is not None:
                 trigger_spread_pct = optimal_sim.simulation.net_spread_pct
@@ -3193,6 +3399,21 @@ class MonitorPipeline:
                 infeasible_reasons=sim_infeasible_reasons if capacity.optimal_size_usd <= 0.0 else (),
                 used_amm_fallback=used_amm_fallback,
             )
+            if path.path_signature in edge_cache.wave_a_rejected_signatures and tier in (
+                "TIER_A_TRIAL_EXEC",
+                "TIER_B_AI_AUDIT_FIRST",
+                "WATCHLIST",
+            ):
+                tier = "REJECTED"
+                reasons_with_probe = list(risk_profile.hard_reject_reasons)
+                if "wave_a_probe_rejected" not in reasons_with_probe:
+                    reasons_with_probe.append("wave_a_probe_rejected")
+                risk_profile = risk_profile.model_copy(
+                    update={
+                        "hard_reject_passed": False,
+                        "hard_reject_reasons": reasons_with_probe,
+                    }
+                )
             if cap_restricted and "VENUE_HOURLY_WITHDRAW_CAP" not in risk_profile.execution_risk_flags:
                 risk_profile = risk_profile.model_copy(
                     update={

@@ -125,6 +125,7 @@ class Stage2EdgeCache:
         self.bridge_ladders: dict[tuple[str, str, str, str], BridgeQuoteLadder | None] = {}
         self.dex_ladder_failures: dict[tuple[str, str, str], str] = {}
         self.bridge_ladder_failures: dict[tuple[str, str, str, str], str] = {}
+        self.wave_a_rejected_signatures: set[str] = set()
         self.security_by_contract: dict[tuple[str, str], SecurityReport | None] = {}
         self._cex_fetched: set[tuple[str, str]] = set()
         self.hits: int = 0

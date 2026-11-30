@@ -163,6 +163,8 @@ async def test_prefetch_edge_cache_isolates_hub_multiplier_and_uses_min_buy_pric
 
     settings = AppSettings.from_yaml(CONFIG_PATH)
     settings.storage.data_dir = str(tmp_path)
+    # Test asserts full-ladder Wave 2 anchor scaling even when stubs return None.
+    settings.scheduler.enable_two_stage_dex_probing = False
     pipeline = FixturePipelineFactory.build(
         settings=settings,
         bundle_path=MULTIHOP_BUNDLE_PATH,
