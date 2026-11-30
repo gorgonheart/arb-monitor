@@ -73,6 +73,48 @@ def _latest_partition_date(table_dir: Path) -> date | None:
     return max(dates) if dates else None
 
 
+def _arrow_type_to_duckdb(arrow_type: pa.DataType) -> str:
+    if pa.types.is_int64(arrow_type):
+        return "BIGINT"
+    if pa.types.is_integer(arrow_type):
+        return "INTEGER"
+    if pa.types.is_floating(arrow_type):
+        return "DOUBLE"
+    if pa.types.is_boolean(arrow_type):
+        return "BOOLEAN"
+    if pa.types.is_timestamp(arrow_type):
+        return "TIMESTAMPTZ"
+    return "VARCHAR"
+
+
+def _present_field_projection(field: pa.Field) -> str:
+    if not field.nullable:
+        sql_type = _arrow_type_to_duckdb(field.type)
+        if pa.types.is_integer(field.type):
+            return f"COALESCE(CAST({field.name} AS {sql_type}), 0) AS {field.name}"
+        if pa.types.is_floating(field.type):
+            return f"COALESCE(CAST({field.name} AS {sql_type}), 0.0) AS {field.name}"
+        if pa.types.is_boolean(field.type):
+            return f"COALESCE(CAST({field.name} AS BOOLEAN), FALSE) AS {field.name}"
+        if pa.types.is_string(field.type):
+            return f"COALESCE(CAST({field.name} AS VARCHAR), '') AS {field.name}"
+    return field.name
+
+
+def _missing_field_projection(field: pa.Field) -> str:
+    sql_type = _arrow_type_to_duckdb(field.type)
+    if not field.nullable:
+        if pa.types.is_integer(field.type):
+            return f"CAST(0 AS {sql_type}) AS {field.name}"
+        if pa.types.is_floating(field.type):
+            return f"CAST(0.0 AS {sql_type}) AS {field.name}"
+        if pa.types.is_boolean(field.type):
+            return f"CAST(FALSE AS BOOLEAN) AS {field.name}"
+        if pa.types.is_string(field.type):
+            return f"'' AS {field.name}"
+    return f"CAST(NULL AS {sql_type}) AS {field.name}"
+
+
 class DuckDBRepository:
     """Ephemeral in-memory DuckDB query runner across Parquet partitions and memory buffers."""
 
@@ -104,10 +146,20 @@ class DuckDBRepository:
         sources: list[str] = []
         if parquet_files:
             file_paths = [p.as_posix() for p in parquet_files]
-            conn.read_parquet(file_paths, hive_partitioning=True).create_view(
-                f"disk_{table_name}"
+            conn.read_parquet(
+                file_paths, hive_partitioning=True, union_by_name=True
+            ).create_view(f"disk_{table_name}")
+            disk_cols = {
+                str(row[0])
+                for row in conn.execute(f"DESCRIBE disk_{table_name}").fetchall()
+            }
+            disk_select_cols = ", ".join(
+                _present_field_projection(field)
+                if field.name in disk_cols
+                else _missing_field_projection(field)
+                for field in schema
             )
-            sources.append(f"SELECT {select_cols} FROM disk_{table_name}")
+            sources.append(f"SELECT {disk_select_cols} FROM disk_{table_name}")
 
         if buffer_rows:
             mem_table = pa.Table.from_pylist(buffer_rows, schema=schema)

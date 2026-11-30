@@ -123,6 +123,8 @@ class Stage2EdgeCache:
         self.cex_vol_15m: dict[tuple[str, str], float] = {}
         self.dex_ladders: dict[tuple[str, str, str], DexQuoteLadder | None] = {}
         self.bridge_ladders: dict[tuple[str, str, str, str], BridgeQuoteLadder | None] = {}
+        self.dex_ladder_failures: dict[tuple[str, str, str], str] = {}
+        self.bridge_ladder_failures: dict[tuple[str, str, str, str], str] = {}
         self.security_by_contract: dict[tuple[str, str], SecurityReport | None] = {}
         self._cex_fetched: set[tuple[str, str]] = set()
         self.hits: int = 0
@@ -140,6 +142,8 @@ class Stage2EdgeCache:
             cex_books_raw=dict(self.cex_books_raw),
             dex_ladders={k: v for k, v in self.dex_ladders.items() if v is not None},
             bridge_ladders={k: v for k, v in self.bridge_ladders.items() if v is not None},
+            dex_ladder_failures=dict(self.dex_ladder_failures),
+            bridge_ladder_failures=dict(self.bridge_ladder_failures),
             security_by_contract={
                 k: v for k, v in self.security_by_contract.items() if v is not None
             },

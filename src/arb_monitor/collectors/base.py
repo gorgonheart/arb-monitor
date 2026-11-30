@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 import ssl
 import time
-from collections.abc import Awaitable, Callable
-from typing import Any, TypeVar
+from collections.abc import Awaitable, Callable, Sequence
+from typing import Any, Literal, TypeVar
 
 import ccxt
 import httpx
@@ -16,8 +18,87 @@ from tenacity import AsyncRetrying, retry_if_exception, stop_after_attempt, wait
 
 T = TypeVar("T")
 
+FetchFailureReason = Literal[
+    "rate_limited",
+    "circuit_open",
+    "timeout",
+    "transport",
+    "http_5xx",
+    "no_route",
+    "parse",
+]
+
+_FAILURE_PRECEDENCE: dict[FetchFailureReason, int] = {
+    "rate_limited": 7,
+    "circuit_open": 6,
+    "timeout": 5,
+    "transport": 4,
+    "http_5xx": 3,
+    "parse": 2,
+    "no_route": 1,
+}
+
+
+def merge_failure_reasons(
+    reasons: Sequence[FetchFailureReason | None],
+) -> FetchFailureReason | None:
+    """Return highest-precedence failure reason across concurrent/fallthrough calls."""
+    best: FetchFailureReason | None = None
+    best_rank = 0
+    for reason in reasons:
+        if reason is None:
+            continue
+        rank = _FAILURE_PRECEDENCE.get(reason, 0)
+        if rank > best_rank:
+            best = reason
+            best_rank = rank
+    return best
+
+
+def _classify_exception(exc: BaseException) -> FetchFailureReason:
+    """Classify a collector exception into a stateless FetchFailureReason."""
+    if isinstance(exc, CollectorHttpError):
+        if exc.status_code == 429:
+            return "rate_limited"
+        if exc.status_code >= 500:
+            return "http_5xx"
+        return "no_route"
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        if status == 429:
+            return "rate_limited"
+        if status >= 500:
+            return "http_5xx"
+        return "no_route"
+    if isinstance(exc, ccxt.RateLimitExceeded):
+        return "rate_limited"
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return "timeout"
+    if isinstance(exc, (json.JSONDecodeError, ValueError, httpx.DecodingError)):
+        return "parse"
+    if isinstance(exc, (httpx.TransportError, ccxt.NetworkError, OSError)):
+        return "transport"
+    return "transport"
+
 _UNSET_PROXY = object()
 _SHARED_SSL_CONTEXT: ssl.SSLContext | None = None
+# Upstream quotas are per provider, not per chain: every collector instance in the process
+# fans out to the same account/IP quota, so the limiter must be shared across instances too.
+# Keyed by (event loop, provider) because an AsyncLimiter may not be reused across loops.
+_SHARED_PROVIDER_LIMITERS: dict[tuple[Any, str], AsyncLimiter] = {}
+
+_RATE_LIMIT_WINDOW_RE = re.compile(
+    r"retry in\s+(\d+(?:\.\d+)?)\s*(second|seconds|minute|minutes|hour|hours)",
+    re.IGNORECASE,
+)
+_RATE_LIMIT_UNIT_S = {
+    "second": 1.0,
+    "seconds": 1.0,
+    "minute": 60.0,
+    "minutes": 60.0,
+    "hour": 3600.0,
+    "hours": 3600.0,
+}
 
 
 def _get_shared_ssl_context() -> ssl.SSLContext:
@@ -77,6 +158,29 @@ def _is_connectivity_transport_error(exc: BaseException, *, has_proxy: bool = Fa
     return False
 
 
+def rate_limit_cooldown_s(
+    exc: BaseException,
+    *,
+    min_cooldown_s: float = 60.0,
+    max_cooldown_s: float = 900.0,
+) -> float | None:
+    """Return the upstream-declared cooldown for a long-window HTTP 429, else None.
+
+    Providers such as LI.FI answer ``429 {"message":"Rate limit exceeded, retry in 21 minutes"}``.
+    Retrying such a response every second wastes quota and keeps renewing the ban window, so the
+    caller trips the partition breaker for the advertised duration instead of retrying.
+    """
+    if not isinstance(exc, CollectorHttpError) or exc.status_code != 429:
+        return None
+    match = _RATE_LIMIT_WINDOW_RE.search(exc.message or "")
+    if match is None:
+        return None
+    seconds = float(match.group(1)) * _RATE_LIMIT_UNIT_S[match.group(2).lower()]
+    if seconds < min_cooldown_s:
+        return None
+    return min(seconds, max_cooldown_s)
+
+
 class CircuitBreaker:
     """Simple consecutive-failure circuit breaker with timed recovery."""
 
@@ -85,13 +189,22 @@ class CircuitBreaker:
         self.recovery_timeout_s = max(0.0, recovery_timeout_s)
         self._failure_count = 0
         self._opened_at: float | None = None
+        self._cooldown_override_s: float | None = None
+
+    @property
+    def _window_s(self) -> float:
+        return (
+            self._cooldown_override_s
+            if self._cooldown_override_s is not None
+            else self.recovery_timeout_s
+        )
 
     @property
     def is_open(self) -> bool:
         """Return True while the breaker is tripped and recovery timeout has not elapsed."""
         if self._opened_at is None:
             return False
-        if (time.monotonic() - self._opened_at) >= self.recovery_timeout_s:
+        if (time.monotonic() - self._opened_at) >= self._window_s:
             return False
         return True
 
@@ -103,6 +216,7 @@ class CircuitBreaker:
         """Reset failure counters after a successful call."""
         self._failure_count = 0
         self._opened_at = None
+        self._cooldown_override_s = None
 
     def record_failure(self) -> None:
         """Increment failures and trip the breaker once threshold is reached."""
@@ -110,10 +224,17 @@ class CircuitBreaker:
         if self._failure_count >= self.failure_threshold:
             self._opened_at = time.monotonic()
 
+    def trip(self, cooldown_s: float) -> None:
+        """Open the breaker immediately for an upstream-requested cooldown window."""
+        self._failure_count = self.failure_threshold
+        self._opened_at = time.monotonic()
+        self._cooldown_override_s = max(0.0, cooldown_s)
+
     def reset(self) -> None:
         """Reset failure counter and close the circuit breaker immediately."""
         self._failure_count = 0
         self._opened_at = None
+        self._cooldown_override_s = None
 
 
 class AbstractBaseCollector:
@@ -134,6 +255,7 @@ class AbstractBaseCollector:
         owns_client: bool | None = None,
         max_connections: int = 100,
         max_keepalive_connections: int = 20,
+        provider_rate_limits: dict[str, float] | None = None,
     ) -> None:
         self.name = name
         self.rate_limit_rps = max(0.1, rate_limit_rps)
@@ -146,6 +268,11 @@ class AbstractBaseCollector:
         self._recovery_timeout_s = recovery_timeout_s
         self.max_connections = max(1, max_connections)
         self.max_keepalive_connections = max(0, max_keepalive_connections)
+        self.provider_rate_limits: dict[str, float] = {
+            str(k).strip().lower(): max(0.1, float(v))
+            for k, v in (provider_rate_limits or {}).items()
+            if str(k).strip()
+        }
 
         self._limiter = self._make_limiter()
         self.circuit_breaker = CircuitBreaker(
@@ -153,17 +280,44 @@ class AbstractBaseCollector:
             recovery_timeout_s=recovery_timeout_s,
         )
         self._partition_breakers: dict[str, CircuitBreaker] = {}
-        self._partition_limiters: dict[str, AsyncLimiter] = {}
+        self._provider_limiters: dict[str, AsyncLimiter] = {}
         self.last_error_was_transport: bool = False
         self.had_transport_error_since_reset: bool = False
+        self.cycle_429_count: int = 0
+        self.cycle_cooldown_count: int = 0
         self._logger = structlog.get_logger().bind(collector=name)
         self._client = client
         self._owns_client = (client is None) if owns_client is None else owns_client
 
-    def _make_limiter(self) -> AsyncLimiter:
-        if self.rate_limit_rps >= 1.0:
-            return AsyncLimiter(max_rate=self.rate_limit_rps, time_period=1.0)
-        return AsyncLimiter(max_rate=1.0, time_period=1.0 / self.rate_limit_rps)
+    def _make_limiter(self, rps: float | None = None) -> AsyncLimiter:
+        effective = self.rate_limit_rps if rps is None else max(0.1, rps)
+        if effective >= 1.0:
+            return AsyncLimiter(max_rate=effective, time_period=1.0)
+        return AsyncLimiter(max_rate=1.0, time_period=1.0 / effective)
+
+    def _provider_limiter(self, provider: str) -> AsyncLimiter:
+        """Return the process-wide limiter for an upstream quota domain.
+
+        Partition keys are ``provider:chain`` (chain-isolated breakers), but upstream quotas are
+        per provider across all chains and across collector instances — so the limiter is shared.
+        """
+        key = provider.strip().lower()
+        if not key:
+            return self._limiter
+        limiter = self._provider_limiters.get(key)
+        if limiter is not None:
+            return limiter
+        loop = asyncio.get_running_loop()
+        shared_key = (loop, key)
+        limiter = _SHARED_PROVIDER_LIMITERS.get(shared_key)
+        if limiter is None:
+            limiter = self._make_limiter(self.provider_rate_limits.get(key))
+            if len(_SHARED_PROVIDER_LIMITERS) > 64:
+                for stale in [k for k in _SHARED_PROVIDER_LIMITERS if k[0].is_closed()]:
+                    del _SHARED_PROVIDER_LIMITERS[stale]
+            _SHARED_PROVIDER_LIMITERS[shared_key] = limiter
+        self._provider_limiters[key] = limiter
+        return limiter
 
     def _get_partition_guards(
         self,
@@ -178,10 +332,8 @@ class AbstractBaseCollector:
                 recovery_timeout_s=self._recovery_timeout_s,
             )
             self._partition_breakers[partition_key] = breaker
-        limiter = self._partition_limiters.get(partition_key)
-        if limiter is None:
-            limiter = self._make_limiter()
-            self._partition_limiters[partition_key] = limiter
+        # Breakers stay chain-isolated; limiters are shared per upstream provider quota.
+        limiter = self._provider_limiter(partition_key.split(":", 1)[0])
         return breaker, limiter
 
     def get_open_partitions(self) -> list[str]:
@@ -199,6 +351,11 @@ class AbstractBaseCollector:
         """Clear both instantaneous and cycle-sticky transport failure flags."""
         self.last_error_was_transport = False
         self.had_transport_error_since_reset = False
+
+    def reset_cycle_telemetry_counters(self) -> None:
+        """Reset per-cycle 429 and cooldown telemetry counters."""
+        self.cycle_429_count = 0
+        self.cycle_cooldown_count = 0
 
     def reset_breakers(self) -> None:
         """Reset default and per-partition circuit breakers plus transport error flags."""
@@ -241,24 +398,27 @@ class AbstractBaseCollector:
             await self._client.aclose()
             self._client = None
 
-    async def _call_with_partition_guards(
+    async def _call_with_partition_guards_result(
         self,
         partition_key: str | None,
         op_name: str,
         coro_factory: Callable[[], Awaitable[T]],
         *,
         has_proxy: bool | None = None,
-    ) -> T | None:
-        """Execute coro_factory under partition-isolated breaker, limiter, timeout, and retry."""
+    ) -> tuple[T | None, FetchFailureReason | None]:
+        """Execute coro_factory under partition guards and return (result, failure_reason)."""
         breaker, limiter = self._get_partition_guards(partition_key)
         if not breaker.allow_request():
+            self.cycle_cooldown_count += 1
             self._logger.warning("collector_circuit_open", op=op_name, partition=partition_key)
-            return None
+            return None, "circuit_open"
 
         retryer = AsyncRetrying(
             stop=stop_after_attempt(1 + self.max_retries),
             wait=wait_random(min=self.retry_wait_min_s, max=self.retry_wait_max_s),
-            retry=retry_if_exception(_is_transient_error),
+            retry=retry_if_exception(
+                lambda exc: _is_transient_error(exc) and rate_limit_cooldown_s(exc) is None
+            ),
             reraise=True,
         )
 
@@ -272,8 +432,11 @@ class AbstractBaseCollector:
                         result = await asyncio.wait_for(coro_factory(), timeout=self.timeout_s)
             self.last_error_was_transport = False
             breaker.record_success()
-            return result
+            return result, None
         except Exception as exc:
+            reason = _classify_exception(exc)
+            if reason == "rate_limited":
+                self.cycle_429_count += 1
             is_conn_err = _is_connectivity_transport_error(
                 exc,
                 has_proxy=effective_has_proxy,
@@ -281,15 +444,19 @@ class AbstractBaseCollector:
             self.last_error_was_transport = is_conn_err
             if is_conn_err:
                 self.had_transport_error_since_reset = True
+            cooldown_s = rate_limit_cooldown_s(exc)
             if _should_record_breaker_failure(exc):
                 breaker.record_failure()
+                if cooldown_s is not None:
+                    breaker.trip(cooldown_s)
                 self._logger.warning(
-                    "collector_call_failed",
+                    "collector_rate_limit_cooldown" if cooldown_s is not None else "collector_call_failed",
                     op=op_name,
                     partition=partition_key,
                     error_type=type(exc).__name__,
                     error=str(exc),
                     circuit_open=breaker.is_open,
+                    **({"cooldown_s": round(cooldown_s, 1)} if cooldown_s is not None else {}),
                 )
             else:
                 self._logger.debug(
@@ -299,7 +466,24 @@ class AbstractBaseCollector:
                     error_type=type(exc).__name__,
                     error=str(exc),
                 )
-            return None
+            return None, reason
+
+    async def _call_with_partition_guards(
+        self,
+        partition_key: str | None,
+        op_name: str,
+        coro_factory: Callable[[], Awaitable[T]],
+        *,
+        has_proxy: bool | None = None,
+    ) -> T | None:
+        """Execute coro_factory under partition-isolated breaker, limiter, timeout, and retry."""
+        result, _ = await self._call_with_partition_guards_result(
+            partition_key,
+            op_name,
+            coro_factory,
+            has_proxy=has_proxy,
+        )
+        return result
 
     async def _call_with_guards(
         self,
@@ -308,6 +492,33 @@ class AbstractBaseCollector:
     ) -> T | None:
         """Execute coro_factory under default circuit breaker, limiter, timeout, and retry."""
         return await self._call_with_partition_guards(None, op_name, coro_factory)
+
+    async def _get_json_with_reason(
+        self,
+        op_name: str,
+        url: str,
+        *,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        partition_key: str | None = None,
+        client_factory: Callable[[], Awaitable[httpx.AsyncClient]] | None = None,
+        has_proxy: bool | None = None,
+    ) -> tuple[Any | None, FetchFailureReason | None]:
+        """Perform a guarded HTTP GET request and return (decoded_json, failure_reason)."""
+
+        async def _req() -> Any:
+            client = await (client_factory() if client_factory is not None else self._ensure_client())
+            resp = await client.get(url, params=params, headers=headers)
+            if resp.status_code >= 400:
+                raise CollectorHttpError(resp.status_code, resp.text[:300])
+            return resp.json()
+
+        return await self._call_with_partition_guards_result(
+            partition_key,
+            op_name,
+            _req,
+            has_proxy=has_proxy,
+        )
 
     async def _get_json(
         self,
@@ -321,15 +532,38 @@ class AbstractBaseCollector:
         has_proxy: bool | None = None,
     ) -> Any | None:
         """Perform a guarded HTTP GET request and return decoded JSON, or None on failure."""
+        payload, _ = await self._get_json_with_reason(
+            op_name,
+            url,
+            params=params,
+            headers=headers,
+            partition_key=partition_key,
+            client_factory=client_factory,
+            has_proxy=has_proxy,
+        )
+        return payload
+
+    async def _post_json_with_reason(
+        self,
+        op_name: str,
+        url: str,
+        *,
+        json_body: dict[str, Any],
+        headers: dict[str, str] | None = None,
+        partition_key: str | None = None,
+        client_factory: Callable[[], Awaitable[httpx.AsyncClient]] | None = None,
+        has_proxy: bool | None = None,
+    ) -> tuple[Any | None, FetchFailureReason | None]:
+        """Perform a guarded HTTP POST JSON request and return (decoded_json, failure_reason)."""
 
         async def _req() -> Any:
             client = await (client_factory() if client_factory is not None else self._ensure_client())
-            resp = await client.get(url, params=params, headers=headers)
+            resp = await client.post(url, json=json_body, headers=headers)
             if resp.status_code >= 400:
                 raise CollectorHttpError(resp.status_code, resp.text[:300])
             return resp.json()
 
-        return await self._call_with_partition_guards(
+        return await self._call_with_partition_guards_result(
             partition_key,
             op_name,
             _req,
@@ -348,17 +582,13 @@ class AbstractBaseCollector:
         has_proxy: bool | None = None,
     ) -> Any | None:
         """Perform a guarded HTTP POST JSON request and return decoded JSON, or None on failure."""
-
-        async def _req() -> Any:
-            client = await (client_factory() if client_factory is not None else self._ensure_client())
-            resp = await client.post(url, json=json_body, headers=headers)
-            if resp.status_code >= 400:
-                raise CollectorHttpError(resp.status_code, resp.text[:300])
-            return resp.json()
-
-        return await self._call_with_partition_guards(
-            partition_key,
+        payload, _ = await self._post_json_with_reason(
             op_name,
-            _req,
+            url,
+            json_body=json_body,
+            headers=headers,
+            partition_key=partition_key,
+            client_factory=client_factory,
             has_proxy=has_proxy,
         )
+        return payload

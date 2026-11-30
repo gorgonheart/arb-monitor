@@ -513,10 +513,12 @@ class MonitorPipeline:
         dex_quote = DexQuoteCollector(
             jupiter_base_url=settings.aggregators.jupiter_base_url,
             zerox_api_key=settings.aggregators.zerox_api_key,
+            zerox_taker_address=settings.aggregators.zerox_taker_address,
             oneinch_api_key=settings.aggregators.oneinch_api_key,
             lifi_api_key=settings.aggregators.lifi_api_key,
             trongrid_api_key=settings.aggregators.trongrid_api_key,
             enable_kyberswap=settings.aggregators.enable_kyberswap,
+            provider_rate_limits=settings.aggregators.provider_rate_limits,
             proxy=_provider_proxy("dex_quote")
             or provider_proxies.get("jupiter")
             or provider_proxies.get("lifi"),
@@ -524,6 +526,7 @@ class MonitorPipeline:
         )
         bridge_collector = LifiBridgeCollector(
             api_key=settings.aggregators.lifi_api_key,
+            provider_rate_limits=settings.aggregators.provider_rate_limits,
             proxy=_site_proxy("lifi"),
         )
         goplus_collector = GoPlusSecurityCollector(
@@ -1415,6 +1418,68 @@ class MonitorPipeline:
             )
             return None, None, 0.0
 
+    async def _safe_fetch_dex_pair_with_reason(
+        self,
+        chain_info: ChainInfo,
+        *,
+        from_token: str,
+        from_decimals: int,
+        to_token: str,
+        to_decimals: int,
+        anchor_inputs: Sequence[float],
+        side: str,
+    ) -> tuple[DexQuoteLadder | None, str | None]:
+        try:
+            if "_safe_fetch_dex_pair" in self.__dict__:
+                ladder = await self._safe_fetch_dex_pair(
+                    chain_info,
+                    from_token=from_token,
+                    from_decimals=from_decimals,
+                    to_token=to_token,
+                    to_decimals=to_decimals,
+                    anchor_inputs=anchor_inputs,
+                    side=side,
+                )
+                return ladder, (None if ladder is not None else "no_route")
+            with_reason = getattr(self.dex_quote, "fetch_pair_ladder_with_reason", None)
+            dex_cls = type(self.dex_quote)
+            overrode_legacy = (
+                issubclass(dex_cls, DexQuoteCollector)
+                and dex_cls.fetch_pair_ladder is not DexQuoteCollector.fetch_pair_ladder
+                and dex_cls.fetch_pair_ladder_with_reason
+                is DexQuoteCollector.fetch_pair_ladder_with_reason
+            )
+            if callable(with_reason) and not overrode_legacy:
+                return await with_reason(
+                    chain_info,
+                    from_token=from_token,
+                    from_decimals=from_decimals,
+                    to_token=to_token,
+                    to_decimals=to_decimals,
+                    anchor_inputs=anchor_inputs,
+                    side=side,  # type: ignore[arg-type]
+                )
+            ladder = await self.dex_quote.fetch_pair_ladder(
+                chain_info,
+                from_token=from_token,
+                from_decimals=from_decimals,
+                to_token=to_token,
+                to_decimals=to_decimals,
+                anchor_inputs=anchor_inputs,
+                side=side,  # type: ignore[arg-type]
+            )
+            return ladder, (None if ladder is not None else "no_route")
+        except Exception as exc:
+            self._current_cycle_error_count += 1
+            self._logger.warning(
+                "stage2_dex_pair_failed",
+                chain=chain_info.chain_id,
+                from_token=from_token,
+                to_token=to_token,
+                error=str(exc),
+            )
+            return None, "transport"
+
     async def _safe_fetch_dex_pair(
         self,
         chain_info: ChainInfo,
@@ -1426,26 +1491,16 @@ class MonitorPipeline:
         anchor_inputs: Sequence[float],
         side: str,
     ) -> DexQuoteLadder | None:
-        try:
-            return await self.dex_quote.fetch_pair_ladder(
-                chain_info,
-                from_token=from_token,
-                from_decimals=from_decimals,
-                to_token=to_token,
-                to_decimals=to_decimals,
-                anchor_inputs=anchor_inputs,
-                side=side,  # type: ignore[arg-type]
-            )
-        except Exception as exc:
-            self._current_cycle_error_count += 1
-            self._logger.warning(
-                "stage2_dex_pair_failed",
-                chain=chain_info.chain_id,
-                from_token=from_token,
-                to_token=to_token,
-                error=str(exc),
-            )
-            return None
+        ladder, _ = await self._safe_fetch_dex_pair_with_reason(
+            chain_info,
+            from_token=from_token,
+            from_decimals=from_decimals,
+            to_token=to_token,
+            to_decimals=to_decimals,
+            anchor_inputs=anchor_inputs,
+            side=side,
+        )
+        return ladder
 
     async def _safe_fetch_cex_depth(
         self,
@@ -1513,6 +1568,66 @@ class MonitorPipeline:
             self._logger.warning("stage2_dex_sell_failed", chain=chain_info.chain_id, error=str(exc))
             return None
 
+    async def _safe_fetch_bridge_with_reason(
+        self,
+        from_chain: ChainInfo,
+        to_chain: ChainInfo,
+        from_token: str,
+        to_token: str,
+        from_decimals: int,
+        to_decimals: int,
+        anchor_token_amounts: Sequence[float],
+    ) -> tuple[BridgeQuoteLadder | None, str | None]:
+        try:
+            if "_safe_fetch_bridge" in self.__dict__:
+                ladder = await self._safe_fetch_bridge(
+                    from_chain=from_chain,
+                    to_chain=to_chain,
+                    from_token=from_token,
+                    to_token=to_token,
+                    from_decimals=from_decimals,
+                    to_decimals=to_decimals,
+                    anchor_token_amounts=anchor_token_amounts,
+                )
+                return ladder, (None if ladder is not None else "no_route")
+            with_reason = getattr(self.bridge_collector, "fetch_bridge_ladder_with_reason", None)
+            br_cls = type(self.bridge_collector)
+            overrode_legacy = (
+                issubclass(br_cls, LifiBridgeCollector)
+                and br_cls.fetch_bridge_ladder is not LifiBridgeCollector.fetch_bridge_ladder
+                and br_cls.fetch_bridge_ladder_with_reason
+                is LifiBridgeCollector.fetch_bridge_ladder_with_reason
+            )
+            if callable(with_reason) and not overrode_legacy:
+                return await with_reason(
+                    from_chain=from_chain,
+                    to_chain=to_chain,
+                    from_token=from_token,
+                    to_token=to_token,
+                    from_decimals=from_decimals,
+                    to_decimals=to_decimals,
+                    anchor_token_amounts=anchor_token_amounts,
+                )
+            ladder = await self.bridge_collector.fetch_bridge_ladder(
+                from_chain=from_chain,
+                to_chain=to_chain,
+                from_token=from_token,
+                to_token=to_token,
+                from_decimals=from_decimals,
+                to_decimals=to_decimals,
+                anchor_token_amounts=anchor_token_amounts,
+            )
+            return ladder, (None if ladder is not None else "no_route")
+        except Exception as exc:
+            self._current_cycle_error_count += 1
+            self._logger.warning(
+                "stage2_bridge_failed",
+                from_chain=from_chain.chain_id,
+                to_chain=to_chain.chain_id,
+                error=str(exc),
+            )
+            return None, "transport"
+
     async def _safe_fetch_bridge(
         self,
         from_chain: ChainInfo,
@@ -1523,25 +1638,16 @@ class MonitorPipeline:
         to_decimals: int,
         anchor_token_amounts: Sequence[float],
     ) -> BridgeQuoteLadder | None:
-        try:
-            return await self.bridge_collector.fetch_bridge_ladder(
-                from_chain=from_chain,
-                to_chain=to_chain,
-                from_token=from_token,
-                to_token=to_token,
-                from_decimals=from_decimals,
-                to_decimals=to_decimals,
-                anchor_token_amounts=anchor_token_amounts,
-            )
-        except Exception as exc:
-            self._current_cycle_error_count += 1
-            self._logger.warning(
-                "stage2_bridge_failed",
-                from_chain=from_chain.chain_id,
-                to_chain=to_chain.chain_id,
-                error=str(exc),
-            )
-            return None
+        ladder, _ = await self._safe_fetch_bridge_with_reason(
+            from_chain=from_chain,
+            to_chain=to_chain,
+            from_token=from_token,
+            to_token=to_token,
+            from_decimals=from_decimals,
+            to_decimals=to_decimals,
+            anchor_token_amounts=anchor_token_amounts,
+        )
+        return ladder
 
     async def _safe_fetch_goplus(
         self,
@@ -2385,7 +2491,7 @@ class MonitorPipeline:
                 (
                     "dex",
                     k,
-                    self._safe_fetch_dex_pair(
+                    self._safe_fetch_dex_pair_with_reason(
                         c_info,
                         from_token=f_tok,
                         from_decimals=f_dec,
@@ -2420,7 +2526,10 @@ class MonitorPipeline:
                     if usd_book is not None and vol_verified:
                         cache.cex_vol_15m[key] = vol_15m
                 elif kind == "dex":
-                    cache.dex_ladders[key] = res
+                    ladder, reason = res
+                    cache.dex_ladders[key] = ladder
+                    if ladder is None and reason is not None:
+                        cache.dex_ladder_failures[key] = reason
                 elif kind == "goplus":
                     cache.security_by_contract[key] = res
                     self._goplus_ttl_cache.put(key, res)
@@ -2492,7 +2601,7 @@ class MonitorPipeline:
                 (
                     "dex",
                     k,
-                    self._safe_fetch_dex_pair(
+                    self._safe_fetch_dex_pair_with_reason(
                         c_info,
                         from_token=f_tok,
                         from_decimals=f_dec,
@@ -2508,7 +2617,7 @@ class MonitorPipeline:
                 (
                     "bridge",
                     k,
-                    self._safe_fetch_bridge(
+                    self._safe_fetch_bridge_with_reason(
                         from_chain=fc,
                         to_chain=tc,
                         from_token=f_tok,
@@ -2526,9 +2635,15 @@ class MonitorPipeline:
                 if isinstance(res, BaseException):
                     continue
                 if kind == "dex":
-                    cache.dex_ladders[key] = res
+                    ladder, reason = res
+                    cache.dex_ladders[key] = ladder
+                    if ladder is None and reason is not None:
+                        cache.dex_ladder_failures[key] = reason
                 elif kind == "bridge":
-                    cache.bridge_ladders[key] = res
+                    ladder, reason = res
+                    cache.bridge_ladders[key] = ladder
+                    if ladder is None and reason is not None:
+                        cache.bridge_ladder_failures[key] = reason
 
         amm_fallback_chains = set(thresholds.amm_fallback_chains)
         if amm_fallback_chains:
@@ -2565,6 +2680,7 @@ class MonitorPipeline:
                 )
                 if fallback_ladder is not None:
                     cache.dex_ladders[d_key] = fallback_ladder
+                    cache.dex_ladder_failures.pop(d_key, None)
 
         return cache
 
@@ -2620,6 +2736,16 @@ class MonitorPipeline:
         self._current_cycle_error_count = 0
         self._last_dex_tasks_count = 0
         self._last_dex_quotes_count = 0
+        for col in (
+            *self.cex_collectors,
+            self.dex_screener,
+            self.dex_quote,
+            self.bridge_collector,
+            self.goplus_collector,
+        ):
+            reset_counters = getattr(col, "reset_cycle_telemetry_counters", None)
+            if callable(reset_counters):
+                reset_counters()
 
         t_stage0 = time.monotonic()
         await self.refresh_mappings_if_due(now_ts=ts)
@@ -3308,6 +3434,33 @@ class MonitorPipeline:
             entry["ratio"] = round(int(entry["verified"]) / total_m, 4) if total_m > 0 else 0.0
         wallet_verified_by_venue = {v: float(s["ratio"]) for v, s in wallet_stats.items()}
 
+        all_cycle_collectors: list[Any] = [
+            *self.cex_collectors,
+            self.dex_screener,
+            self.dex_quote,
+            self.bridge_collector,
+            self.goplus_collector,
+        ]
+        collector_429_count = sum(
+            int(getattr(col, "cycle_429_count", 0))
+            for col in all_cycle_collectors
+            if col is not None
+        )
+        collector_cooldown_count = sum(
+            int(getattr(col, "cycle_cooldown_count", 0))
+            for col in all_cycle_collectors
+            if col is not None
+        )
+        rate_limited_edge_count = sum(
+            1
+            for reason in edge_cache.dex_ladder_failures.values()
+            if reason in ("rate_limited", "circuit_open")
+        ) + sum(
+            1
+            for reason in edge_cache.bridge_ladder_failures.values()
+            if reason in ("rate_limited", "circuit_open")
+        )
+
         telemetry = CycleTelemetryRecord(
             ts=ts,
             cycle_number=self._cycle_count,
@@ -3328,6 +3481,9 @@ class MonitorPipeline:
             ai_calls_count=ai_calls_count,
             alerts_dispatched=alerts_dispatched,
             collector_error_count=self._current_cycle_error_count,
+            collector_429_count=collector_429_count,
+            collector_cooldown_count=collector_cooldown_count,
+            rate_limited_edge_count=rate_limited_edge_count,
             wallet_verified_json=json.dumps(wallet_stats, sort_keys=True),
         )
         await self.sink.enqueue_cycle_telemetry(telemetry)

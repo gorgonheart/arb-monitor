@@ -8,7 +8,11 @@ from typing import Any, Literal
 
 import httpx
 
-from arb_monitor.collectors.base import AbstractBaseCollector
+from arb_monitor.collectors.base import (
+    AbstractBaseCollector,
+    FetchFailureReason,
+    merge_failure_reasons,
+)
 from arb_monitor.mapping.chain_normalizer import tron_base58_to_evm_hex
 from arb_monitor.models.asset import ChainInfo
 from arb_monitor.models.market import DexQuoteLadder, DexQuoteTier
@@ -136,17 +140,17 @@ class DexQuoteCollector(AbstractBaseCollector):
             await client.aclose()
         await super().close()
 
-    async def _query_sunswap_v2_path(
+    async def _query_sunswap_v2_path_with_reason(
         self,
         path: Sequence[str],
         from_amount_raw: int,
-    ) -> int | None:
+    ) -> tuple[int | None, FetchFailureReason | None]:
         """Query TronGrid triggerconstantcontract for SunSwap V2 Router getAmountsOut."""
         path_hex: list[str] = []
         for addr in path:
             evm_hex = tron_base58_to_evm_hex(addr)
             if evm_hex is None:
-                return None
+                return None, "no_route"
             path_hex.append(evm_hex)
 
         parameter = (
@@ -158,7 +162,7 @@ class DexQuoteCollector(AbstractBaseCollector):
             if (self.trongrid_api_key and self.trongrid_api_key.strip())
             else None
         )
-        payload = await self._post_json(
+        payload, reason = await self._post_json_with_reason(
             "sunswap_v2_quote",
             f"{self.trongrid_base_url}/wallet/triggerconstantcontract",
             json_body={
@@ -173,41 +177,51 @@ class DexQuoteCollector(AbstractBaseCollector):
             client_factory=lambda: self._ensure_client_for_provider("trongrid"),
             has_proxy=bool(self.proxy_for_provider("trongrid")),
         )
+        if reason is not None:
+            return None, reason
         if not isinstance(payload, dict):
-            return None
+            return None, "no_route"
         result_meta = payload.get("result")
         if not isinstance(result_meta, dict) or result_meta.get("result") is not True:
-            return None
+            return None, "no_route"
         const_res = payload.get("constant_result")
         if not isinstance(const_res, list) or not const_res:
-            return None
+            return None, "no_route"
         hex_res = str(const_res[0]).strip()
         if hex_res.lower().startswith("0x"):
             hex_res = hex_res[2:]
         if len(hex_res) < 128:
-            return None
+            return None, "parse"
         try:
             arr_len = int(hex_res[64:128], 16)
             if arr_len < 2 or len(hex_res) < (2 + arr_len) * 64:
-                return None
+                return None, "parse"
             out_raw = int(hex_res[(1 + arr_len) * 64 : (2 + arr_len) * 64], 16)
         except ValueError:
-            return None
-        return out_raw if out_raw > 0 else None
+            return None, "parse"
+        return (out_raw, None) if out_raw > 0 else (None, "no_route")
 
-    async def _fetch_single_quote(
+    async def _query_sunswap_v2_path(
+        self,
+        path: Sequence[str],
+        from_amount_raw: int,
+    ) -> int | None:
+        out_raw, _ = await self._query_sunswap_v2_path_with_reason(path, from_amount_raw)
+        return out_raw
+
+    async def _fetch_single_quote_with_reason(
         self,
         chain_info: ChainInfo,
         from_token: str,
         to_token: str,
         from_amount_raw: int,
-    ) -> tuple[int, float] | None:
-        """Return (out_amount_raw, gas_cost_usd) for a single swap size, or None."""
+    ) -> tuple[tuple[int, float] | None, FetchFailureReason | None]:
+        """Return ((out_amount_raw, gas_cost_usd), None) or (None, FetchFailureReason)."""
         if from_amount_raw <= 0:
-            return None
+            return None, "no_route"
 
         if chain_info.chain_id == "solana:mainnet":
-            payload = await self._get_json(
+            payload, reason = await self._get_json_with_reason(
                 "jupiter_quote",
                 f"{self.jupiter_base_url}/quote",
                 params={
@@ -220,31 +234,34 @@ class DexQuoteCollector(AbstractBaseCollector):
                 client_factory=lambda: self._ensure_client_for_provider("jupiter"),
                 has_proxy=bool(self.proxy_for_provider("jupiter")),
             )
+            if reason is not None:
+                return None, reason
             if not isinstance(payload, dict):
-                return None
+                return None, "no_route"
             out_raw = _parse_int_amount(payload.get("outAmount"))
             if out_raw is None:
-                return None
+                return None, "no_route"
             gas_usd = float(payload.get("prioritizationFeeUsd") or 0.0)
-            return out_raw, gas_usd
+            return (out_raw, gas_usd), None
 
         if chain_info.chain_id == "tron:mainnet":
             candidate_paths: list[list[str]] = [[from_token, to_token]]
             if from_token != TRON_WTRX and to_token != TRON_WTRX:
                 candidate_paths.append([from_token, TRON_WTRX, to_token])
-            outs = await asyncio.gather(
-                *(self._query_sunswap_v2_path(p, from_amount_raw) for p in candidate_paths)
+            path_results = await asyncio.gather(
+                *(self._query_sunswap_v2_path_with_reason(p, from_amount_raw) for p in candidate_paths)
             )
-            valid_outs = [o for o in outs if o is not None and o > 0]
-            if not valid_outs:
-                return None
-            return max(valid_outs), 0.50
+            valid_outs = [o for o, _ in path_results if o is not None and o > 0]
+            if valid_outs:
+                return (max(valid_outs), 0.50), None
+            return None, merge_failure_reasons([r for _, r in path_results]) or "no_route"
 
         evm_chain_id = (
             chain_info.chain_id.split(":", 1)[1]
             if ":" in chain_info.chain_id
             else str(chain_info.lifi_chain_id)
         )
+        reasons: list[FetchFailureReason | None] = []
 
         if self.zerox_api_key:
             zx_params: dict[str, str] = {
@@ -255,7 +272,7 @@ class DexQuoteCollector(AbstractBaseCollector):
             }
             if self.zerox_taker_address:
                 zx_params["taker"] = self.zerox_taker_address
-            payload = await self._get_json(
+            payload, reason = await self._get_json_with_reason(
                 "zerox_quote",
                 f"{self.zerox_base_url}/swap/allowance-holder/price",
                 params=zx_params,
@@ -264,16 +281,19 @@ class DexQuoteCollector(AbstractBaseCollector):
                 client_factory=lambda: self._ensure_client_for_provider("zerox"),
                 has_proxy=bool(self.proxy_for_provider("zerox")),
             )
-            # Fall through to the remaining EVM sources when 0x has no liquidity or rejects
-            # an unsupported chain/token pair. Returning None here would black out the chain.
-            if isinstance(payload, dict) and payload.get("liquidityAvailable") is not False:
+            if reason is not None:
+                reasons.append(reason)
+            elif isinstance(payload, dict) and payload.get("liquidityAvailable") is not False:
                 out_raw = _parse_int_amount(payload.get("buyAmount"))
                 if out_raw is not None:
                     gas_usd = float(payload.get("gasCostUsd") or 0.0)
-                    return out_raw, gas_usd
+                    return (out_raw, gas_usd), None
+                reasons.append("no_route")
+            else:
+                reasons.append("no_route")
 
         if self.oneinch_api_key:
-            payload = await self._get_json(
+            payload, reason = await self._get_json_with_reason(
                 "oneinch_quote",
                 f"{self.oneinch_base_url}/swap/v6.0/{evm_chain_id}/quote",
                 params={
@@ -287,15 +307,20 @@ class DexQuoteCollector(AbstractBaseCollector):
                 client_factory=lambda: self._ensure_client_for_provider("oneinch"),
                 has_proxy=bool(self.proxy_for_provider("oneinch")),
             )
-            if isinstance(payload, dict):
+            if reason is not None:
+                reasons.append(reason)
+            elif isinstance(payload, dict):
                 out_raw = _parse_int_amount(payload.get("dstAmount") or payload.get("toAmount"))
                 if out_raw is not None:
                     gas_usd = float(payload.get("gasCostUsd") or 0.0)
-                    return out_raw, gas_usd
+                    return (out_raw, gas_usd), None
+                reasons.append("no_route")
+            else:
+                reasons.append("no_route")
 
         if self.enable_kyberswap and chain_info.chain_id in KYBERSWAP_SLUGS:
             slug = KYBERSWAP_SLUGS[chain_info.chain_id]
-            payload = await self._get_json(
+            payload, reason = await self._get_json_with_reason(
                 "kyberswap_quote",
                 f"{self.kyberswap_base_url}/{slug}/api/v1/routes",
                 params={
@@ -308,18 +333,23 @@ class DexQuoteCollector(AbstractBaseCollector):
                 client_factory=lambda: self._ensure_client_for_provider("kyberswap"),
                 has_proxy=bool(self.proxy_for_provider("kyberswap")),
             )
-            if isinstance(payload, dict):
+            if reason is not None:
+                reasons.append(reason)
+            elif isinstance(payload, dict):
                 data = payload.get("data") or {}
                 summary = data.get("routeSummary") if isinstance(data, dict) else None
                 if isinstance(summary, dict):
                     out_raw = _parse_int_amount(summary.get("amountOut"))
                     if out_raw is not None:
                         gas_usd = float(summary.get("gasUsd") or 0.25)
-                        return out_raw, gas_usd
+                        return (out_raw, gas_usd), None
+                reasons.append("no_route")
+            else:
+                reasons.append("no_route")
 
         # Keyless EVM fallback: LI.FI same-chain quote
         headers = {"x-lifi-api-key": self.lifi_api_key} if self.lifi_api_key else None
-        payload = await self._get_json(
+        payload, reason = await self._get_json_with_reason(
             "lifi_samechain_quote",
             f"{self.lifi_base_url}/quote",
             params={
@@ -335,14 +365,89 @@ class DexQuoteCollector(AbstractBaseCollector):
             client_factory=lambda: self._ensure_client_for_provider("lifi"),
             has_proxy=bool(self.proxy_for_provider("lifi")),
         )
+        if reason is not None:
+            reasons.append(reason)
+            return None, merge_failure_reasons(reasons) or "no_route"
         if not isinstance(payload, dict):
-            return None
+            reasons.append("no_route")
+            return None, merge_failure_reasons(reasons) or "no_route"
         estimate = payload.get("estimate") or {}
         out_raw = _parse_int_amount(estimate.get("toAmount"))
         if out_raw is None:
-            return None
+            reasons.append("no_route")
+            return None, merge_failure_reasons(reasons) or "no_route"
         gas_usd = sum(float(g.get("amountUSD") or 0.0) for g in (estimate.get("gasCosts") or []))
-        return out_raw, gas_usd
+        return (out_raw, gas_usd), None
+
+    async def _fetch_single_quote(
+        self,
+        chain_info: ChainInfo,
+        from_token: str,
+        to_token: str,
+        from_amount_raw: int,
+    ) -> tuple[int, float] | None:
+        """Return (out_amount_raw, gas_cost_usd) for a single swap size, or None."""
+        res, _ = await self._fetch_single_quote_with_reason(
+            chain_info, from_token, to_token, from_amount_raw
+        )
+        return res
+
+    async def _fetch_ladder_with_reason(
+        self,
+        *,
+        chain_info: ChainInfo,
+        token_address: str,
+        side: Literal["BUY", "SELL"],
+        from_token: str,
+        to_token: str,
+        from_decimals: int,
+        to_decimals: int,
+        anchor_inputs: Sequence[float],
+    ) -> tuple[DexQuoteLadder | None, FetchFailureReason | None]:
+        valid_inputs = [float(x) for x in anchor_inputs if x > 0.0]
+        if not valid_inputs:
+            return None, "no_route"
+
+        results = await asyncio.gather(
+            *[
+                self._fetch_single_quote_with_reason(
+                    chain_info=chain_info,
+                    from_token=from_token,
+                    to_token=to_token,
+                    from_amount_raw=int(round(amt * (10**from_decimals))),
+                )
+                for amt in valid_inputs
+            ]
+        )
+
+        tiers: list[DexQuoteTier] = []
+        reasons: list[FetchFailureReason | None] = []
+        for amt_in, (res, reason) in zip(valid_inputs, results):
+            if res is None:
+                reasons.append(reason)
+                continue
+            out_raw, gas_usd = res
+            tiers.append(
+                DexQuoteTier(
+                    amount_in=amt_in,
+                    amount_out=out_raw / (10**to_decimals),
+                    gas_cost_usd=gas_usd,
+                )
+            )
+
+        if not tiers:
+            return None, merge_failure_reasons(reasons) or "no_route"
+        tiers.sort(key=lambda tier: tier.amount_in)
+        return (
+            DexQuoteLadder(
+                chain_id=chain_info.chain_id,
+                token_address=token_address,
+                side=side,
+                tiers=tiers,
+                quote_includes_dex_fee=True,
+            ),
+            None,
+        )
 
     async def _fetch_ladder(
         self,
@@ -356,44 +461,40 @@ class DexQuoteCollector(AbstractBaseCollector):
         to_decimals: int,
         anchor_inputs: Sequence[float],
     ) -> DexQuoteLadder | None:
-        valid_inputs = [float(x) for x in anchor_inputs if x > 0.0]
-        if not valid_inputs:
-            return None
-
-        results = await asyncio.gather(
-            *[
-                self._fetch_single_quote(
-                    chain_info=chain_info,
-                    from_token=from_token,
-                    to_token=to_token,
-                    from_amount_raw=int(round(amt * (10**from_decimals))),
-                )
-                for amt in valid_inputs
-            ]
-        )
-
-        tiers: list[DexQuoteTier] = []
-        for amt_in, res in zip(valid_inputs, results):
-            if res is None:
-                continue
-            out_raw, gas_usd = res
-            tiers.append(
-                DexQuoteTier(
-                    amount_in=amt_in,
-                    amount_out=out_raw / (10**to_decimals),
-                    gas_cost_usd=gas_usd,
-                )
-            )
-
-        if not tiers:
-            return None
-        tiers.sort(key=lambda tier: tier.amount_in)
-        return DexQuoteLadder(
-            chain_id=chain_info.chain_id,
+        ladder, _ = await self._fetch_ladder_with_reason(
+            chain_info=chain_info,
             token_address=token_address,
             side=side,
-            tiers=tiers,
-            quote_includes_dex_fee=True,
+            from_token=from_token,
+            to_token=to_token,
+            from_decimals=from_decimals,
+            to_decimals=to_decimals,
+            anchor_inputs=anchor_inputs,
+        )
+        return ladder
+
+    async def fetch_pair_ladder_with_reason(
+        self,
+        chain_info: ChainInfo,
+        *,
+        from_token: str,
+        from_decimals: int,
+        to_token: str,
+        to_decimals: int,
+        anchor_inputs: Sequence[float],
+        side: Literal["BUY", "SELL"] = "BUY",
+    ) -> tuple[DexQuoteLadder | None, FetchFailureReason | None]:
+        """Fetch DEX aggregator quote ladder and return (ladder, failure_reason)."""
+        token_address = to_token if side == "BUY" else from_token
+        return await self._fetch_ladder_with_reason(
+            chain_info=chain_info,
+            token_address=token_address,
+            side=side,
+            from_token=from_token,
+            to_token=to_token,
+            from_decimals=from_decimals,
+            to_decimals=to_decimals,
+            anchor_inputs=anchor_inputs,
         )
 
     async def fetch_pair_ladder(
@@ -408,17 +509,16 @@ class DexQuoteCollector(AbstractBaseCollector):
         side: Literal["BUY", "SELL"] = "BUY",
     ) -> DexQuoteLadder | None:
         """Fetch DEX aggregator quote ladder for any arbitrary from_token -> to_token pair."""
-        token_address = to_token if side == "BUY" else from_token
-        return await self._fetch_ladder(
-            chain_info=chain_info,
-            token_address=token_address,
-            side=side,
+        ladder, _ = await self.fetch_pair_ladder_with_reason(
+            chain_info,
             from_token=from_token,
-            to_token=to_token,
             from_decimals=from_decimals,
+            to_token=to_token,
             to_decimals=to_decimals,
             anchor_inputs=anchor_inputs,
+            side=side,
         )
+        return ladder
 
     async def fetch_buy_ladder(
         self,
