@@ -244,6 +244,13 @@ def generate_shadow_run_report(
 
     telemetry_df = repo.query_cycle_telemetry(hours=hours, limit=100000)
     telemetry_rows = telemetry_df.to_dicts()
+    telemetry_rows.sort(
+        key=lambda r: (
+            _ensure_utc(r["ts"])
+            if r.get("ts") is not None
+            else datetime.min.replace(tzinfo=timezone.utc)
+        )
+    )
 
     total_cycles = len(telemetry_rows)
     window_cutoff: datetime | None = None

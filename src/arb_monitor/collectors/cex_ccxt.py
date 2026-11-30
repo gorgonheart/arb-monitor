@@ -115,7 +115,11 @@ class CEXCollector(AbstractBaseCollector):
 
     @staticmethod
     def _build_ccxt_client(cfg: CEXVenueConfig) -> Any:
-        exchange_cls = getattr(ccxt_async, cfg.ccxt_id)
+        exchange_cls = getattr(ccxt_async, cfg.ccxt_id, None)
+        if exchange_cls is None and cfg.ccxt_id == "gateio":
+            exchange_cls = getattr(ccxt_async, "gate", None)
+        if exchange_cls is None:
+            raise AttributeError(f"module 'ccxt.async_support' has no attribute '{cfg.ccxt_id}'")
         options: dict[str, Any] = {
             "enableRateLimit": False,
             "timeout": int(cfg.timeout_s * 1000),

@@ -16,7 +16,7 @@ cexs:
     timeout_s: 20.0
 
   - id: "gate"
-    ccxt_id: "gateio"
+    ccxt_id: "gate"
     coingecko_exchange_id: "gate"
     enabled: false
     taker_fee: 0.002
@@ -219,6 +219,12 @@ aggregators:
   trongrid_api_key: null
   enable_kyberswap: true
   jupiter_base_url: "https://lite-api.jup.ag/swap/v1"
+  # Upstream quotas are per provider (all chains share one budget). Without these the
+  # per-chain 5 rps default fans out to 20 rps and trips 429s on every provider.
+  provider_rate_limits:
+    kyberswap: 2.5
+    lifi: 2.0
+    zerox: 4.0
 
 console:
   enabled: false

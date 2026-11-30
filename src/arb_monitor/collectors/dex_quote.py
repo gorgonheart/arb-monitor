@@ -22,6 +22,8 @@ KYBERSWAP_SLUGS: dict[str, str] = {
 SUNSWAP_V2_ROUTER = "TKzxdSv2FZKQrEqkKVgp5DcwEXBEKMg2Ax"
 TRON_WTRX = "TNUC9Qb1rRpS5CbWLmNMxXBjyFoydXjWFR"
 DEFAULT_JUPITER_BASE_URL = "https://lite-api.jup.ag/swap/v1"
+# KyberSwap applies a stricter anonymous rate-limit bucket when no client id is sent.
+KYBERSWAP_CLIENT_ID = "arb-monitor"
 
 
 def _parse_int_amount(val: Any) -> int | None:
@@ -47,6 +49,7 @@ class DexQuoteCollector(AbstractBaseCollector):
         oneinch_base_url: str = "https://api.1inch.dev",
         lifi_base_url: str = "https://li.quest/v1",
         zerox_api_key: str | None = None,
+        zerox_taker_address: str | None = None,
         oneinch_api_key: str | None = None,
         lifi_api_key: str | None = None,
         trongrid_api_key: str | None = None,
@@ -57,6 +60,7 @@ class DexQuoteCollector(AbstractBaseCollector):
         max_retries: int = 2,
         proxy: str | None = None,
         provider_proxies: dict[str, str | None] | None = None,
+        provider_rate_limits: dict[str, float] | None = None,
         failure_threshold: int = 3,
         recovery_timeout_s: float = 60.0,
         retry_wait_min_s: float = 0.2,
@@ -80,6 +84,7 @@ class DexQuoteCollector(AbstractBaseCollector):
             owns_client=owns_client,
             max_connections=max_connections,
             max_keepalive_connections=max_keepalive_connections,
+            provider_rate_limits=provider_rate_limits,
         )
         self.jupiter_base_url = jupiter_base_url.rstrip("/")
         self.kyberswap_base_url = kyberswap_base_url.rstrip("/")
@@ -92,7 +97,12 @@ class DexQuoteCollector(AbstractBaseCollector):
         self.lifi_api_key = lifi_api_key
         self.trongrid_api_key = trongrid_api_key
         self.enable_kyberswap = enable_kyberswap
-        self.taker_address = taker_address
+        self.zerox_taker_address: str | None = (
+            zerox_taker_address.strip()
+            if (zerox_taker_address and zerox_taker_address.strip())
+            else None
+        )
+        self.taker_address = (self.zerox_taker_address or taker_address).strip()
         self.provider_proxies: dict[str, str | None] = {
             k.strip().lower(): (v.strip() if isinstance(v, str) and v.strip() else None)
             for k, v in (provider_proxies or {}).items()
@@ -237,28 +247,30 @@ class DexQuoteCollector(AbstractBaseCollector):
         )
 
         if self.zerox_api_key:
+            zx_params: dict[str, str] = {
+                "chainId": evm_chain_id,
+                "sellToken": from_token,
+                "buyToken": to_token,
+                "sellAmount": str(from_amount_raw),
+            }
+            if self.zerox_taker_address:
+                zx_params["taker"] = self.zerox_taker_address
             payload = await self._get_json(
                 "zerox_quote",
-                f"{self.zerox_base_url}/swap/allowance-holder/quote",
-                params={
-                    "chainId": evm_chain_id,
-                    "sellToken": from_token,
-                    "buyToken": to_token,
-                    "sellAmount": str(from_amount_raw),
-                    "taker": self.taker_address,
-                },
+                f"{self.zerox_base_url}/swap/allowance-holder/price",
+                params=zx_params,
                 headers={"0x-api-key": self.zerox_api_key, "0x-version": "v2"},
                 partition_key=f"zerox:{chain_info.chain_id}",
                 client_factory=lambda: self._ensure_client_for_provider("zerox"),
                 has_proxy=bool(self.proxy_for_provider("zerox")),
             )
-            if not isinstance(payload, dict):
-                return None
-            out_raw = _parse_int_amount(payload.get("buyAmount"))
-            if out_raw is None:
-                return None
-            gas_usd = float(payload.get("gasCostUsd") or 0.0)
-            return out_raw, gas_usd
+            # Fall through to the remaining EVM sources when 0x has no liquidity or rejects
+            # an unsupported chain/token pair. Returning None here would black out the chain.
+            if isinstance(payload, dict) and payload.get("liquidityAvailable") is not False:
+                out_raw = _parse_int_amount(payload.get("buyAmount"))
+                if out_raw is not None:
+                    gas_usd = float(payload.get("gasCostUsd") or 0.0)
+                    return out_raw, gas_usd
 
         if self.oneinch_api_key:
             payload = await self._get_json(
@@ -275,13 +287,11 @@ class DexQuoteCollector(AbstractBaseCollector):
                 client_factory=lambda: self._ensure_client_for_provider("oneinch"),
                 has_proxy=bool(self.proxy_for_provider("oneinch")),
             )
-            if not isinstance(payload, dict):
-                return None
-            out_raw = _parse_int_amount(payload.get("dstAmount") or payload.get("toAmount"))
-            if out_raw is None:
-                return None
-            gas_usd = float(payload.get("gasCostUsd") or 0.0)
-            return out_raw, gas_usd
+            if isinstance(payload, dict):
+                out_raw = _parse_int_amount(payload.get("dstAmount") or payload.get("toAmount"))
+                if out_raw is not None:
+                    gas_usd = float(payload.get("gasCostUsd") or 0.0)
+                    return out_raw, gas_usd
 
         if self.enable_kyberswap and chain_info.chain_id in KYBERSWAP_SLUGS:
             slug = KYBERSWAP_SLUGS[chain_info.chain_id]
@@ -293,6 +303,7 @@ class DexQuoteCollector(AbstractBaseCollector):
                     "tokenOut": to_token,
                     "amountIn": str(from_amount_raw),
                 },
+                headers={"x-client-id": KYBERSWAP_CLIENT_ID},
                 partition_key=f"kyberswap:{chain_info.chain_id}",
                 client_factory=lambda: self._ensure_client_for_provider("kyberswap"),
                 has_proxy=bool(self.proxy_for_provider("kyberswap")),
