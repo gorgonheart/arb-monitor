@@ -636,7 +636,13 @@ async def test_paper_simulator_clamps_per_route_max_wait_and_records_exit_rtt_an
     # Seed a legacy paper_trades Parquet file missing exit_quote_rtt_ms in the same dt= partition
     part_dir = tmp_path / "timeseries" / "paper_trades" / "dt=2026-11-30"
     part_dir.mkdir(parents=True, exist_ok=True)
-    legacy_schema = pa.schema([f for f in PAPER_TRADES_ARROW_SCHEMA if f.name != "exit_quote_rtt_ms"])
+    legacy_schema = pa.schema(
+        [
+            f
+            for f in PAPER_TRADES_ARROW_SCHEMA
+            if f.name not in {"exit_quote_rtt_ms", "wallet_status_verified"}
+        ]
+    )
     legacy_row = {
         "trade_id": "legacy-1",
         "candidate_id": "cand-0",
@@ -684,9 +690,58 @@ async def test_paper_simulator_clamps_per_route_max_wait_and_records_exit_rtt_an
     assert slept == [600.0]
     assert rec.simulated_transit_s == pytest.approx(600.0)
     assert rec.exit_quote_rtt_ms > 0.0
+    assert rec.wallet_status_verified is True
 
     df = query_paper_trades(tmp_path)
     assert len(df) == 2
     by_id = {r["trade_id"]: r for r in df.to_dicts()}
     assert by_id["legacy-1"]["exit_quote_rtt_ms"] == pytest.approx(0.0)
+    assert by_id["legacy-1"]["wallet_status_verified"] is None
     assert by_id[rec.trade_id]["exit_quote_rtt_ms"] == pytest.approx(rec.exit_quote_rtt_ms)
+    assert by_id[rec.trade_id]["wallet_status_verified"] is True
+
+
+@pytest.mark.asyncio
+async def test_paper_simulator_records_unverified_wallet_status_for_aster_packet(
+    tmp_path: Path,
+) -> None:
+    t0 = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+
+    async def fake_sleep(_sec: float) -> None:
+        return None
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        amt = int(request.url.params["amountIn"])
+        return httpx.Response(
+            200,
+            json={"code": 0, "data": {"routeSummary": {"amountOut": str(amt * 2), "gasUsd": "0.1"}}},
+        )
+
+    pkt = _make_multihop_packet(ts=t0).model_copy(
+        update={
+            "handoff_tier": "TIER_B_AI_AUDIT_FIRST",
+            "wallet_status_verified": False,
+        }
+    )
+    dex_quote = DexQuoteCollector(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
+        owns_client=True,
+        rate_limit_rps=100.0,
+        max_retries=0,
+        enable_kyberswap=True,
+    )
+    sim = PaperDriftSimulator(
+        settings=AppSettings(),
+        chain_registry=CHAIN_REGISTRY,
+        cex_collectors={},
+        dex_quote=dex_quote,
+        sink=PaperTradeSink(tmp_path),
+        sleep_fn=fake_sleep,
+        clock=lambda: t0,
+    )
+    try:
+        rec = await sim.execute_paper_trade(pkt)
+    finally:
+        await dex_quote.close()
+
+    assert rec.wallet_status_verified is False

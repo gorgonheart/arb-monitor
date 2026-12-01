@@ -55,4 +55,5 @@ class PaperTradeRecord(BaseModel):
     exit_feasible: bool
     exit_infeasible_reason: str | None = None
     win: bool
+    wallet_status_verified: bool | None = None
     legs_json: str

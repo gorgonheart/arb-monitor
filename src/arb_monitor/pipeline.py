@@ -44,6 +44,7 @@ from arb_monitor.engine import (
     simulate_multihop_ladder,
     simulate_multihop_path,
 )
+from arb_monitor.engine.sanity_guard import PoolPriceStabilityTracker
 from arb_monitor.engine.spread_calc import _walk_asks_for_usd
 from arb_monitor.mapping import (
     AssetMappingBuilder,
@@ -413,6 +414,7 @@ class MonitorPipeline:
         self._last_dex_tasks_count = 0
         self._last_dex_quotes_count = 0
         self._goplus_ttl_cache = GoPlusTTLCache(ttl_s=settings.scheduler.goplus_cache_ttl_s)
+        self._pool_stability_tracker = PoolPriceStabilityTracker()
         self._resolved_proxies: dict[str, str | None] = {
             str(k).strip().lower(): v for k, v in (resolved_proxies or {}).items() if k and str(k).strip()
         }
@@ -2961,6 +2963,42 @@ class MonitorPipeline:
 
         return cache
 
+    @staticmethod
+    def _path_hits_unstable_pool(
+        path: CandidatePath,
+        buy_q: CoarseQuote | None,
+        sell_q: CoarseQuote | None,
+        coarse_quotes: Sequence[CoarseQuote],
+        unstable_pools: set[tuple[str, str, str]],
+    ) -> bool:
+        """Return True if any DEX_SWAP leg or target DEX quote belongs to an unstable pool."""
+        for q in (buy_q, sell_q):
+            if q is not None and q.venue_type == "DEX" and q.chain_id:
+                if (q.chain_id, q.venue_name.lower(), q.pool_or_pair.lower()) in unstable_pools:
+                    return True
+        for leg in path.legs:
+            if leg.kind != "DEX_SWAP" or not leg.chain_id:
+                continue
+            venue_low = leg.venue.lower()
+            if (leg.chain_id, venue_low, leg.pair_or_route.lower()) in unstable_pools:
+                return True
+            leg_assets = {leg.in_asset_id, leg.out_asset_id}
+            for q in coarse_quotes:
+                if (
+                    q.venue_type == "DEX"
+                    and q.chain_id == leg.chain_id
+                    and q.venue_name.lower() == venue_low
+                    and q.canonical_id in leg_assets
+                    and (
+                        leg.pool_liquidity_usd is None
+                        or q.liquidity_usd is None
+                        or abs(q.liquidity_usd - leg.pool_liquidity_usd) < 1e-6
+                    )
+                    and (q.chain_id, venue_low, q.pool_or_pair.lower()) in unstable_pools
+                ):
+                    return True
+        return False
+
     def _resolve_target_quotes_for_path(
         self,
         path: CandidatePath,
@@ -3071,6 +3109,15 @@ class MonitorPipeline:
             symbol_denylist=thresholds.symbol_denylist,
             canonical_id_denylist=thresholds.canonical_id_denylist,
         )
+        unstable_pools: set[tuple[str, str, str]] = set()
+        if thresholds.enable_pool_price_stability_guard:
+            unstable_pools = self._pool_stability_tracker.record_and_detect_unstable(
+                coarse_quotes,
+                now_ts=ts,
+                window_s=thresholds.pool_stability_window_s,
+                reversal_pct=thresholds.pool_stability_reversal_pct,
+                exempt_liquidity_usd=thresholds.pool_stability_exempt_liquidity_usd,
+            )
         if denylisted_filtered_count > 0:
             self._logger.info(
                 "stage1_denylist_filtered",
@@ -3465,6 +3512,11 @@ class MonitorPipeline:
                 if (buy_q is not None and sell_q is not None)
                 else []
             )
+            if unstable_pools and self._path_hits_unstable_pool(
+                path, buy_q, sell_q, coarse_quotes, unstable_pools
+            ):
+                if "UNSTABLE_THIN_POOL_QUOTE" not in dislocation_flags:
+                    dislocation_flags.append("UNSTABLE_THIN_POOL_QUOTE")
 
             dex_liqs = [leg.pool_liquidity_usd for leg in path.legs if leg.pool_liquidity_usd is not None]
             min_dex_liq = min(dex_liqs) if dex_liqs else None
@@ -3778,6 +3830,11 @@ class MonitorPipeline:
             for col in all_cycle_collectors
             if col is not None
         )
+        collector_call_failed_count = sum(
+            int(getattr(col, "cycle_call_failed_count", 0))
+            for col in all_cycle_collectors
+            if col is not None
+        )
         rate_limited_edge_count = sum(
             1
             for reason in edge_cache.dex_ladder_failures.values()
@@ -3810,6 +3867,7 @@ class MonitorPipeline:
             collector_error_count=self._current_cycle_error_count,
             collector_429_count=collector_429_count,
             collector_cooldown_count=collector_cooldown_count,
+            collector_call_failed_count=collector_call_failed_count,
             rate_limited_edge_count=rate_limited_edge_count,
             wallet_verified_json=json.dumps(wallet_stats, sort_keys=True),
         )

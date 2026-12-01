@@ -109,6 +109,7 @@ CYCLE_TELEMETRY_ARROW_SCHEMA = pa.schema(
         pa.field("collector_error_count", pa.int32(), nullable=False),
         pa.field("collector_429_count", pa.int32(), nullable=False),
         pa.field("collector_cooldown_count", pa.int32(), nullable=False),
+        pa.field("collector_call_failed_count", pa.int32(), nullable=False),
         pa.field("rate_limited_edge_count", pa.int32(), nullable=False),
         pa.field("wallet_verified_json", pa.string(), nullable=False),
     ]
@@ -279,6 +280,7 @@ class BufferedParquetSink:
             "collector_error_count": int(record.collector_error_count),
             "collector_429_count": int(record.collector_429_count),
             "collector_cooldown_count": int(record.collector_cooldown_count),
+            "collector_call_failed_count": int(record.collector_call_failed_count),
             "rate_limited_edge_count": int(record.rate_limited_edge_count),
             "wallet_verified_json": record.wallet_verified_json,
         }

@@ -1,8 +1,21 @@
 # arb-monitor
 
-Read-only cross-venue multi-hop Web3 arbitrage intelligence, latency-gated flow simulator, actionability scorer, and standardized `ExecutionCandidatePacket` handoff console (Phase 2).
+Read-only cross-venue multi-hop Web3 **abnormal-event arbitrage radar**, latency-gated flow simulator, actionability scorer, and standardized `ExecutionCandidatePacket` handoff console (**Phase 3 — Milestone 1 Signed Off `2026-12-01`**).
 
-## Architecture (Phase 2 Multi-Hop Pipeline)
+## Strategic Positioning & Current Status
+
+- **Event-Driven Black-Swan Radar (Not Routine Thin-Spread Farming)**: This system monitors major exchanges and liquid chains to capture **rare, large-scale abnormal dislocations** (e.g., LUNA/UST-scale depegs, bridge imbalances, localized panic shocks) with **>= 15%–20% net spreads**. Seeing **zero** `TIER_A`/`TIER_B` candidates in calm 24h markets under production thresholds is **expected and healthy** (quiet vigilance without alert fatigue).
+- **M1 Signed Off (`2026-12-01`)**: 25h continuous production-threshold shadow run on `43.173.122.28` (`2b2abc2`) passed **4/4 M1 Engineering Exit Criteria** (`24.99h` span, regular cycle p95 `26.21s < 120s`, Binance `96.85%` quoted-asset executability, `0 / 1,500` error cycles, `0` 0x requests). See [M1 Formal Sign-Off Report](reports/m1_signoff_2026-12-01.md).
+- **Dual-Track Validation vs. Production Model**:
+  - **Validation Profile (`validation`)**: Uses *common/routine small spreads* (`1%–4%`) in an isolated `data/validation/` directory to functionally test `TIER_A`/`TIER_B` promotion, `AIAnalyst`, Webhooks, and `trial`/`optimal` paper drift, yielding calibrated route-level drift envelopes.
+  - **Production Profile (`production`)**: Runs 7×24 quiet watch at `15%–20%` thresholds for real high-margin abnormal events, backed by a deterministic Black-Swan Replay Suite.
+- **Scaling Strategy ("Major Platforms' Small-Cap Coins")**: Future coverage expansion targets **small/mid-cap coins on tier-1 / major exchanges** (`Binance` baseline → `OKX` → `Bybit` / `Bitget` → selective `Gate`) with strict `(chain_id, contract_address)` mapping and higher DEX liquidity floors (`$30k–$50k`), rather than micro-liquidity pools or obscure tail venues.
+
+> **Authoritative Post-M1 Roadmap & Next Sprint Plan**:
+> - Master Roadmap & Phase Gates: [docs/ROADMAP.md](docs/ROADMAP.md)
+> - Next Implementation & Validation Plan (D1–D7, M3-A/M3-B, Wave 1 Expansion): [2026-12-01 Post-M1 Hardening & Dual-Track Plan](docs/superpowers/plans/2026-12-01-arb-monitor-post-m1-hardening-and-dual-track-validation.md)
+
+## Architecture (Multi-Hop Read-Only Pipeline)
 
 1. **Stage 0 — L1–L3 Dynamic Asset & Per-Chain Wallet Alignment (`src/arb_monitor/mapping/`)**
    - Normalizes vendor network aliases to CAIP-2 chain IDs across **7 active chains** (`eip155:1` Ethereum, `solana:mainnet` Solana, `eip155:56` BSC, `tron:mainnet` Tron with Base58Check/`0x41` hex normalization, `eip155:42161` Arbitrum, `eip155:8453` Base, `eip155:999` HyperEVM), with expanded Core Hubs (`USDT`, `USDC`, `FDUSD`, `DAI`, `ETH`, `WETH`, `WBTC`, `cbBTC`, `SOL`, `WSOL`, `BNB`, `WBNB`, `TRX`, `WTRX`, `ARB`, `CAKE`, `AERO`, `JitoSOL`) and per-chain settlement latency & public-mempool metadata.
@@ -46,7 +59,7 @@ For optional CoinGecko Demo API rate-limit relief during Stage 0 rebuilds, set `
 - `"direct"`: Forces direct egress with strict `trust_env=False` (and CCXT `aiohttp_trust_env=False`) so shell `HTTP_PROXY`/`HTTPS_PROXY` env vars never hijack direct requests.
 - `"<proxy_url>"`: Pins that site to the specified proxy URL. Legacy flat `proxies: {default: null, binance: "..."}` dicts remain supported and deserialize with `auto_discover: false`. Offline `--dry-run` and `--offline` modes never perform live proxy probing.
 
-See the Phase 3 M1–M4 roadmap and Milestone 1 design in [Phase 3 Roadmap & M1 Design](docs/superpowers/specs/2026-11-27-arb-monitor-phase3-roadmap-and-m1-design.md), the [M1 Closure & M2 Core Hardening Design](docs/superpowers/specs/2026-11-28-arb-monitor-m1-close-and-m2-hardening-design.md), the [On-Chain Scaling, Tron & Network-Resilient Runtime Design](docs/superpowers/specs/2026-11-29-arb-monitor-onchain-scaling-and-tron-design.md), and the Hybrid DEX integration design in [Hybrid Orderbook DEX Design](docs/superpowers/specs/2026-11-27-arb-monitor-hybrid-dex-crosschain-design.md).
+See the authoritative post-M1 roadmap in [docs/ROADMAP.md](docs/ROADMAP.md) and the latest sign-off report in [reports/m1_signoff_2026-12-01.md](reports/m1_signoff_2026-12-01.md). Historical design specs remain archived under `docs/superpowers/specs/` (including [Phase 3 Roadmap & M1 Design](docs/superpowers/specs/2026-11-27-arb-monitor-phase3-roadmap-and-m1-design.md), [M1 Closure & M2 Core Hardening Design](docs/superpowers/specs/2026-11-28-arb-monitor-m1-close-and-m2-hardening-design.md), [On-Chain Scaling, Tron & Network-Resilient Runtime Design](docs/superpowers/specs/2026-11-29-arb-monitor-onchain-scaling-and-tron-design.md), and [Hybrid Orderbook DEX Design](docs/superpowers/specs/2026-11-27-arb-monitor-hybrid-dex-crosschain-design.md)).
 
 ### Hybrid Orderbook DEXs (`HYBRID_DEX`) & Cross-Chain Hubs
 
@@ -129,11 +142,11 @@ $env:PYTHONPATH="E:/arbitrage/src"
 
 ### Automated 24–72h Shadow-Run Calibration Report
 
-Analyze `cycle_telemetry`, `candidate_packets`, `verified_anomalies`, and `asset_mapping.parquet` via DuckDB + Polars (with schema-safe `union_by_name=True` evolution for `collector_429_count` / `collector_cooldown_count` / `rate_limited_edge_count` and restart-safe `ts ASC` ordering) and evaluate M1 Exit Criteria (`>= 24h`, `regular_cycle_p95_s < 120s`, Binance-first CEX wallet verification with stale-mapping rejection, and `<= 2%` error-cycle budget):
+Analyze `cycle_telemetry`, `candidate_packets`, `verified_anomalies`, and `asset_mapping.parquet` via DuckDB + Polars (with schema-safe `union_by_name=True` evolution for `collector_429_count` / `collector_cooldown_count` / `rate_limited_edge_count` and restart-safe `ts ASC` ordering) and evaluate M1 Exit Criteria (`>= 24h`, `regular_cycle_p95_s < 120s`, Binance-first CEX wallet verification with stale-mapping rejection, and `<= 2%` error-cycle budget). Note: defect **D1** (the `max(ts) - hours` truncation that made `--hours 24` report `23.99h`) is **fixed** in `diagnostics/report.py` — the window span now borrows a continuous pre-boundary anchor sample (gap `<= 300s`) via `boundary_padding_s`, so the standard sign-off command uses `--hours 24`. Keep `--hours 25` only when reporting over data collected by an older build:
 
 ```powershell
 $env:PYTHONPATH="E:/arbitrage/src"
-& "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.diagnostics.report --data-dir data --hours 72 --max-regular-p95-s 120 --required-cex-venues binance --min-cex-verified-ratio 0.0 --max-error-cycle-ratio 0.02 --output reports/m1_shadow_report.md
+& "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.diagnostics.report --data-dir data --hours 24 --max-regular-p95-s 120 --required-cex-venues binance --min-cex-verified-ratio 0.0 --max-error-cycle-ratio 0.02 --output reports/m1_shadow_report.md
 ```
 
 ### Stage 2 Two-Stage DEX Anchor Probing (`scheduler:`)
@@ -142,14 +155,14 @@ $env:PYTHONPATH="E:/arbitrage/src"
 
 ## Phase 3 M3 Read-Only Paper-Execution Drift Simulator
 
-Run the standalone read-only `PaperDriftSimulator` against `GET /api/v1/candidates/top` or `data/handoff/latest_candidates.json` (zero private keys, zero order/withdraw calls):
+Run the standalone read-only `PaperDriftSimulator` against `GET /api/v1/candidates/top` or `data/handoff/latest_candidates.json` (zero private keys, zero order/withdraw calls). In **Validation Profile** (routine `1%–4%` spreads, isolated `data/validation/`), exercise both `--capital-mode trial` and `--capital-mode optimal` to calibrate per-route drift envelopes; in **Production Profile** (`15%–20%`), subscribe strictly to `TIER_A_TRIAL_EXEC,TIER_B_AI_AUDIT_FIRST` (0 trades in calm markets is expected; see [docs/ROADMAP.md](docs/ROADMAP.md)):
 
 ```powershell
 $env:PYTHONPATH="E:/arbitrage/src"
-& "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.paper run --config config/settings.example.yaml --api-url http://127.0.0.1:8787 --tiers TIER_A_TRIAL_EXEC --capital-mode trial --data-dir data --poll-interval-s 10
+& "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.paper run --config config/settings.example.yaml --handoff-file data/handoff/latest_candidates.json --tiers TIER_A_TRIAL_EXEC,TIER_B_AI_AUDIT_FIRST --capital-mode trial --min-repeat-interval-s 90 --data-dir data --poll-interval-s 10
 ```
 
-Evaluate empirical exit drift and the M3 Exit Gate (`>= 30` paper trades, positive mean realized profit):
+Evaluate empirical exit drift (`p10`/`p50`/`mean`/`p90` bps, `exit_quote_rtt_ms`, per-route breakdown) and M3 gate metrics:
 
 ```powershell
 $env:PYTHONPATH="E:/arbitrage/src"
@@ -164,6 +177,13 @@ Atomically merge multi-part Parquet files in completed past `dt=YYYY-MM-DD` part
 $env:PYTHONPATH="E:/arbitrage/src"
 & "C:\Users\Administrator\miniconda3\envs\alpha311\python.exe" -m arb_monitor.storage.compaction --data-dir data --dry-run --json
 ```
+
+## Documentation Map
+
+- **Authoritative Roadmap & Post-M1 Strategy**: [docs/ROADMAP.md](docs/ROADMAP.md)
+- **Next Execution & Validation Plan**: [2026-12-01 Post-M1 Hardening & Dual-Track Plan](docs/superpowers/plans/2026-12-01-arb-monitor-post-m1-hardening-and-dual-track-validation.md)
+- **M1 Formal Sign-Off & Server Evidence**: [reports/m1_signoff_2026-12-01.md](reports/m1_signoff_2026-12-01.md) ([25h Shadow Report](reports/m1_server_25h_signoff.md), [M3 Paper Report](reports/m3_paper_signoff.md), [Phase A Verification](reports/phase_a_verification_2026-11-30.md))
+- **Historical Baseline Specs**: [docs/SPEC.md](docs/SPEC.md) and `docs/superpowers/specs/`
 
 ## Running Tests
 

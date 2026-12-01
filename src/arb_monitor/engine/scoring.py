@@ -107,6 +107,12 @@ def score_and_classify_candidate(
         execution_risk_flags.append("UNVERIFIED_WALLET_STATUS")
     if used_amm_fallback:
         execution_risk_flags.append("AMM_RESERVE_ESTIMATE")
+    if (
+        stability.consecutive_duration_min >= thresholds.persistent_dislocation_min_minutes
+        and abs(stability.decay_slope_10m) <= thresholds.persistent_dislocation_max_abs_decay_slope
+        and trigger_net_spread_pct >= thresholds.persistent_dislocation_min_spread_pct
+    ):
+        execution_risk_flags.append("PERSISTENT_STATIC_DISLOCATION")
 
     has_dex_leg = any(leg.kind == "DEX_SWAP" for leg in path.legs)
     mev_capital = max(thresholds.trial_capital_usd, capacity.optimal_size_usd)
@@ -132,6 +138,10 @@ def score_and_classify_candidate(
         downstream_checks.append("recheck_live_spread_immediately_before_trial")
     if "AMM_RESERVE_ESTIMATE" in execution_risk_flags:
         downstream_checks.append("verify_live_dex_quote_before_execution")
+    if "PERSISTENT_STATIC_DISLOCATION" in execution_risk_flags:
+        downstream_checks.append(
+            "verify_token_contract_and_cross_venue_bridgeability_for_persistent_gap"
+        )
     if requires_mev_protection:
         downstream_checks.append("route_dex_legs_via_private_rpc_or_jito_bundle")
     if has_dex_leg:
@@ -218,6 +228,7 @@ def score_and_classify_candidate(
         and not stability.low_sell_turnover_warning
         and "LATENCY_DECAY_RISK" not in execution_risk_flags
         and "AMM_RESERVE_ESTIMATE" not in execution_risk_flags
+        and "PERSISTENT_STATIC_DISLOCATION" not in execution_risk_flags
         and not soft_security_flags
         and trigger_net_spread_pct >= thresholds.net_spread_pct
         and capacity.max_single_profit_usd >= thresholds.tier_a_min_profit_usd
@@ -351,6 +362,7 @@ def build_execution_candidate_packet(
         risk_profile=risk_profile,
         ai_verdict=ai_verdict,
         ai_diligence=ai_diligence,
+        capacity=capacity,
         legs=legs,
         trial_legs=trial_legs,
         preconditions=preconditions,

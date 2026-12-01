@@ -152,3 +152,100 @@ def test_paper_cli_report_json_emits_valid_json(tmp_path: Path, capsys) -> None:
     parsed = json.loads(captured.out)
     assert parsed["total_trades"] == 30
     assert parsed["exit_gate"]["passed"] is True
+
+
+def test_paper_report_splits_verified_unverified_and_legacy_unknown_wallet_trades(
+    tmp_path: Path,
+) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from arb_monitor.paper.storage import PAPER_TRADES_ARROW_SCHEMA, query_paper_trades
+
+    t0 = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+    part_dir = tmp_path / "timeseries" / "paper_trades" / "dt=2026-12-01"
+    part_dir.mkdir(parents=True, exist_ok=True)
+    legacy_schema = pa.schema(
+        [f for f in PAPER_TRADES_ARROW_SCHEMA if f.name != "wallet_status_verified"]
+    )
+    legacy_row = {
+        "trade_id": "paper-legacy",
+        "candidate_id": "cand-legacy",
+        "path_signature": "sig-legacy",
+        "route_type": "CEX_DEX",
+        "target_canonical_id": "tok-0",
+        "target_symbol": "TOK0",
+        "handoff_tier": "TIER_B_AI_AUDIT_FIRST",
+        "capital_mode": "trial",
+        "t0_ts": t0,
+        "t_exit_ts": t0 + timedelta(seconds=60),
+        "simulated_transit_s": 60.0,
+        "capital_usd": 100.0,
+        "predicted_net_spread_pct": 0.05,
+        "predicted_net_profit_usd": 5.0,
+        "realized_v_out_usd": 104.0,
+        "realized_net_spread_pct": 0.04,
+        "realized_net_profit_usd": 4.0,
+        "drift_usd": -1.0,
+        "drift_bps": -100.0,
+        "exit_quote_rtt_ms": 12.0,
+        "exit_feasible": True,
+        "exit_infeasible_reason": None,
+        "win": True,
+        "legs_json": "[]",
+    }
+    pq.write_table(
+        pa.Table.from_pylist([legacy_row], schema=legacy_schema),
+        part_dir / "part-legacy.parquet",
+    )
+
+    verified_rec = PaperTradeRecord(
+        trade_id="paper-verified",
+        candidate_id="cand-v",
+        path_signature="sig-v",
+        route_type="MULTI_HOP",
+        target_canonical_id="tok-1",
+        target_symbol="TOK1",
+        handoff_tier="TIER_A_TRIAL_EXEC",
+        capital_mode="trial",
+        t0_ts=t0 + timedelta(minutes=5),
+        t_exit_ts=t0 + timedelta(minutes=6),
+        simulated_transit_s=60.0,
+        capital_usd=100.0,
+        predicted_net_spread_pct=0.05,
+        predicted_net_profit_usd=5.0,
+        realized_v_out_usd=105.0,
+        realized_net_spread_pct=0.05,
+        realized_net_profit_usd=5.0,
+        drift_usd=0.0,
+        drift_bps=0.0,
+        exit_feasible=True,
+        win=True,
+        wallet_status_verified=True,
+        legs_json="[]",
+    )
+    unverified_rec = verified_rec.model_copy(
+        update={
+            "trade_id": "paper-aster",
+            "candidate_id": "cand-a",
+            "path_signature": "sig-a",
+            "t0_ts": t0 + timedelta(minutes=10),
+            "t_exit_ts": t0 + timedelta(minutes=11),
+            "wallet_status_verified": False,
+        }
+    )
+    PaperTradeSink(tmp_path).write_records([verified_rec, unverified_rec])
+
+    df = query_paper_trades(tmp_path, hours=24.0)
+    assert len(df) == 3
+    by_id = {r["trade_id"]: r for r in df.to_dicts()}
+    assert by_id["paper-legacy"]["wallet_status_verified"] is None
+    assert by_id["paper-verified"]["wallet_status_verified"] is True
+    assert by_id["paper-aster"]["wallet_status_verified"] is False
+
+    report = generate_paper_drift_report(tmp_path, hours=24.0, min_trades=1)
+    assert report.total_trades == 3
+    assert report.verified_wallet_trades == 1
+    assert report.unverified_wallet_trades == 1
+    md = render_paper_report_markdown(report)
+    assert "Verified Wallet Trades" in md
+    assert "Unverified Wallet Trades" in md

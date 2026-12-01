@@ -109,7 +109,7 @@ thresholds:
   coarse_spread_pct: 0.15
   net_spread_pct: 0.20
   marginal_capacity_spread_pct: 0.05
-  min_dex_liquidity_usd: 5000.0
+  min_dex_liquidity_usd: 50000.0
   min_volume_24h_usd: 10000.0
   min_duration_minutes: 2
   ladder_sizes_usd:

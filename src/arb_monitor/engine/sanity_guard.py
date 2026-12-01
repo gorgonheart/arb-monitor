@@ -2,8 +2,9 @@
 
 import math
 import statistics
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Sequence
+from datetime import datetime, timedelta, timezone
 
 from arb_monitor.models.handoff import MEVExposureLevel
 from arb_monitor.models.market import CoarseQuote
@@ -146,3 +147,70 @@ def filter_noisy_stage1_quotes(
         clean_quotes.append(quote)
 
     return clean_quotes, dropped
+
+
+class PoolPriceStabilityTracker:
+    """Tracks rolling DEX pool prices to detect V-shaped thin-pool quote bounces."""
+
+    def __init__(self, *, max_points_per_pool: int = 20) -> None:
+        self._max_points_per_pool = max(3, int(max_points_per_pool))
+        self._history: dict[tuple[str, str, str], deque[tuple[datetime, float]]] = {}
+
+    def record_and_detect_unstable(
+        self,
+        quotes: Sequence[CoarseQuote],
+        *,
+        now_ts: datetime,
+        window_s: float = 360.0,
+        reversal_pct: float = 0.20,
+        exempt_liquidity_usd: float = 100_000.0,
+    ) -> set[tuple[str, str, str]]:
+        """Record current DEX pool quotes and return keys showing non-monotonic V-bounces."""
+        ts = now_ts if now_ts.tzinfo is not None else now_ts.replace(tzinfo=timezone.utc)
+        cutoff = ts - timedelta(seconds=max(0.0, window_s))
+        unstable: set[tuple[str, str, str]] = set()
+
+        for quote in quotes:
+            if (
+                quote.venue_type != "DEX"
+                or not quote.chain_id
+                or not math.isfinite(quote.price_usd)
+                or quote.price_usd <= 0.0
+            ):
+                continue
+
+            key = (quote.chain_id, quote.venue_name.lower(), quote.pool_or_pair.lower())
+            dq = self._history.get(key)
+            if dq is None:
+                dq = deque(maxlen=self._max_points_per_pool)
+                self._history[key] = dq
+
+            while dq and dq[0][0] < cutoff:
+                dq.popleft()
+
+            if dq and dq[-1][0] == ts:
+                dq[-1] = (ts, float(quote.price_usd))
+            else:
+                dq.append((ts, float(quote.price_usd)))
+
+            if (
+                quote.liquidity_usd is not None
+                and quote.liquidity_usd >= exempt_liquidity_usd
+            ):
+                continue
+
+            if len(dq) < 3:
+                continue
+
+            prices = [p for _, p in dq]
+            for idx in range(len(prices) - 2):
+                p0, p1, p2 = prices[idx], prices[idx + 1], prices[idx + 2]
+                if p0 <= 0.0 or p1 <= 0.0:
+                    continue
+                r1 = (p1 - p0) / p0
+                r2 = (p2 - p1) / p1
+                if r1 * r2 < 0.0 and abs(r1) >= reversal_pct and abs(r2) >= reversal_pct:
+                    unstable.add(key)
+                    break
+
+        return unstable

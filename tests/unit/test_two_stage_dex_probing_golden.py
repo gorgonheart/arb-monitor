@@ -448,6 +448,7 @@ async def test_two_stage_preserves_fixed_cost_5000_and_small_pool_routes_and_non
             CEXVenueConfig(id="binance", ccxt_id="binance", enabled=True, taker_fee=0.001, rate_limit_rps=100.0)
         ]
         s.thresholds.min_duration_minutes = 1
+        s.thresholds.min_dex_liquidity_usd = 5000.0
         s.thresholds.max_stage2_candidates_per_cycle = 20
         s.thresholds.quote_anchor_sizes_usd = [100.0, 500.0, 5000.0]
         s.thresholds.ladder_sizes_usd = [100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0]

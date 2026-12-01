@@ -6,7 +6,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from arb_monitor.models.alert import AIDiligenceResult
-from arb_monitor.models.analysis import AIVerdictLabel, RouteType
+from arb_monitor.models.analysis import AIVerdictLabel, CapacityProfile, RouteType
 from arb_monitor.models.path import LegKind
 
 HandoffTier = Literal[
@@ -95,6 +95,7 @@ class ExecutionCandidatePacket(BaseModel):
     risk_profile: RiskProfile
     ai_verdict: AIVerdictLabel = "SKIPPED"
     ai_diligence: AIDiligenceResult | None = None
+    capacity: CapacityProfile | None = None
     legs: list[ExecutionLegSpec] = Field(default_factory=list)
     trial_legs: list[ExecutionLegSpec] = Field(default_factory=list)
     preconditions: list[str] = Field(default_factory=list)
@@ -125,6 +126,7 @@ class CycleTelemetryRecord(BaseModel):
     collector_error_count: int
     collector_429_count: int = 0
     collector_cooldown_count: int = 0
+    collector_call_failed_count: int = 0
     rate_limited_edge_count: int = 0
     wallet_verified_json: str
 

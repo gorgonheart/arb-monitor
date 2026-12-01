@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -6,11 +6,16 @@ from unittest.mock import AsyncMock
 import pytest
 
 from arb_monitor.collectors.cex_ccxt import CEXCollector, WalletNetworkState
-from arb_monitor.config import CEXVenueConfig
+from arb_monitor.config import CEXVenueConfig, ThresholdsConfig
 from arb_monitor.engine.sanity_guard import (
+    PoolPriceStabilityTracker,
     detect_price_dislocation_suspect,
     estimate_mev_exposure,
 )
+from arb_monitor.engine.scoring import score_and_classify_candidate
+from arb_monitor.models.analysis import CapacityProfile, SpreadSimulation, StabilityMetrics
+from arb_monitor.models.market import CoarseQuote
+from arb_monitor.models.path import CandidatePath, PathLegSpec
 from arb_monitor.mapping.builder import AssetMappingBuilder
 from arb_monitor.mapping.chain_normalizer import ChainRegistry
 from arb_monitor.mapping.sources import (
@@ -197,3 +202,152 @@ def test_live_caip19_sndkb_eight_x_gap_is_quarantined_without_wallet_exemption()
         sell_vol_15m_usd=92072.0,
     )
     assert "EXTREME_PRICE_DISLOCATION" in drifted
+
+
+@pytest.mark.parametrize("liq_usd", [8_800.0, 40_000.0])
+def test_pool_stability_tracker_flags_river_v_bounce_and_quarantines(liq_usd: float) -> None:
+    tracker = PoolPriceStabilityTracker()
+    t0 = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+    pool_key = ("eip155:8453", "pancakeswap", "0xriverpool")
+
+    for idx, px in enumerate((0.9891, 0.5584, 0.7891)):
+        quotes = [
+            CoarseQuote(
+                ts=t0 + timedelta(minutes=idx),
+                canonical_id="river",
+                symbol="RIVER",
+                venue_type="DEX",
+                venue_name="pancakeswap",
+                venue_key="pancakeswap:eip155:8453",
+                chain_id="eip155:8453",
+                pool_or_pair="0xRIVERPool",
+                price_usd=px,
+                liquidity_usd=liq_usd,
+                vol_15m_usd=5000.0,
+            )
+        ]
+        unstable = tracker.record_and_detect_unstable(
+            quotes,
+            now_ts=t0 + timedelta(minutes=idx),
+            window_s=360.0,
+            reversal_pct=0.20,
+            exempt_liquidity_usd=100_000.0,
+        )
+        if idx < 2:
+            assert pool_key not in unstable
+        else:
+            assert pool_key in unstable
+
+    # Verify downstream scoring classifies UNSTABLE_THIN_POOL_QUOTE as QUARANTINED
+    path = CandidatePath(
+        ts=t0,
+        target_canonical_id="river",
+        target_symbol="RIVER",
+        route_type="MULTI_HOP",
+        path_signature="sig_river",
+        path_summary="USDT->ETH->RIVER->USDT",
+        hop_count=3,
+        leg_count=4,
+        estimated_total_duration_s=60,
+        coarse_net_spread_pct=0.25,
+        raw_spread_pct=0.26,
+        entry_venue="binance",
+        exit_venue="pancakeswap:eip155:8453",
+        legs=[
+            PathLegSpec(
+                step=1,
+                kind="DEX_SWAP",
+                venue="pancakeswap",
+                chain_id="eip155:8453",
+                pair_or_route="RIVER->USDC",
+                in_asset_id="river",
+                out_asset_id="usd-coin",
+                in_symbol="RIVER",
+                out_symbol="USDC",
+                pool_liquidity_usd=liq_usd,
+            )
+        ],
+    )
+    cap = CapacityProfile(
+        simulations=[
+            SpreadSimulation(
+                capital_usd=500.0,
+                feasible=True,
+                net_profit_usd=125.0,
+                net_spread_pct=0.25,
+            )
+        ],
+        optimal_size_usd=500.0,
+        max_viable_capital_usd=1000.0,
+        max_single_profit_usd=125.0,
+        sweet_spot_label="MICRO",
+    )
+    stab = StabilityMetrics(
+        consecutive_duration_min=3,
+        decay_slope_10m=0.0,
+        bilateral_turnover_15m_usd=(20_000.0, 20_000.0),
+        low_sell_turnover_warning=False,
+    )
+    _, _, tier, risk, _ = score_and_classify_candidate(
+        path=path,
+        capacity=cap,
+        stability=stab,
+        security=None,
+        trigger_net_spread_pct=0.25,
+        wallet_status_verified=True,
+        estimated_total_duration_s=60,
+        max_leg_price_impact_pct=0.005,
+        dex_pool_liquidity_usd=liq_usd,
+        chain_public_mempool=False,
+        dislocation_flags=["UNSTABLE_THIN_POOL_QUOTE"],
+        thresholds=ThresholdsConfig(),
+    )
+    assert tier == "QUARANTINED"
+    assert "UNSTABLE_THIN_POOL_QUOTE" in risk.dislocation_flags
+
+
+def test_pool_stability_tracker_does_not_flag_monotonic_crash_or_deep_pool() -> None:
+    tracker = PoolPriceStabilityTracker()
+    t0 = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+
+    # 1. LUNA-style monotonic crash on $40k pool must NOT be quarantined
+    for idx, px in enumerate((1.00, 0.70, 0.50)):
+        unstable = tracker.record_and_detect_unstable(
+            [
+                CoarseQuote(
+                    ts=t0 + timedelta(minutes=idx),
+                    canonical_id="luna",
+                    symbol="LUNA",
+                    venue_type="DEX",
+                    venue_name="raydium",
+                    venue_key="raydium:solana:mainnet",
+                    chain_id="solana:mainnet",
+                    pool_or_pair="LunaPool",
+                    price_usd=px,
+                    liquidity_usd=40_000.0,
+                )
+            ],
+            now_ts=t0 + timedelta(minutes=idx),
+        )
+        assert unstable == set()
+
+    # 2. Deep pool (>= $100k) with sharp V bounce must NOT be flagged
+    for idx, px in enumerate((1.00, 0.55, 0.85)):
+        unstable = tracker.record_and_detect_unstable(
+            [
+                CoarseQuote(
+                    ts=t0 + timedelta(minutes=idx),
+                    canonical_id="deep-token",
+                    symbol="DEEP",
+                    venue_type="DEX",
+                    venue_name="uniswap",
+                    venue_key="uniswap:eip155:1",
+                    chain_id="eip155:1",
+                    pool_or_pair="0xDeepPool",
+                    price_usd=px,
+                    liquidity_usd=250_000.0,
+                )
+            ],
+            now_ts=t0 + timedelta(minutes=idx),
+        )
+        assert unstable == set()

@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 import pytest
 
 from arb_monitor.config import ThresholdsConfig
+from arb_monitor.engine.capacity_calc import compute_capacity_profile
 from arb_monitor.engine.scoring import (
     build_execution_candidate_packet,
     score_and_classify_candidate,
@@ -337,3 +338,147 @@ def test_broken_pool_and_split_suspect_outranked_by_clean_tier_a():
     assert pkt.optimal_capital_usd == 1000.0
     assert len(pkt.legs) == 1
     assert len(pkt.trial_legs) == 1
+
+
+def test_validation_profile_thresholds_score_healthy_2_5_pct_candidate_into_tier_a_and_b():
+    thresholds = ThresholdsConfig(
+        marginal_capacity_spread_pct=0.005,
+        min_handoff_net_spread_pct=0.01,
+        net_spread_pct=0.02,
+        min_projected_arrival_spread_pct=0.003,
+        min_net_profit_usd=2.0,
+        tier_a_min_profit_usd=5.0,
+        tier_b_min_score=50.0,
+        tier_a_min_score=65.0,
+    )
+    path = _sample_path()
+    simulations = [
+        SpreadSimulation(
+            capital_usd=500.0,
+            feasible=True,
+            net_profit_usd=12.5,
+            net_spread_pct=0.025,
+        ),
+        SpreadSimulation(
+            capital_usd=1000.0,
+            feasible=True,
+            net_profit_usd=25.0,
+            net_spread_pct=0.025,
+        ),
+    ]
+    cap = compute_capacity_profile(
+        simulations,
+        min_marginal_spread_pct=thresholds.marginal_capacity_spread_pct,
+    )
+    assert cap.optimal_size_usd > 0.0
+
+    stab = StabilityMetrics(
+        consecutive_duration_min=3,
+        decay_slope_10m=0.0,
+        bilateral_turnover_15m_usd=(25_000.0, 20_000.0),
+        low_sell_turnover_warning=False,
+    )
+    clean_sec = SecurityReport(
+        chain_id="solana:mainnet",
+        contract_address="7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr",
+    )
+    score, _, tier, _, _ = score_and_classify_candidate(
+        path=path,
+        capacity=cap,
+        stability=stab,
+        security=clean_sec,
+        trigger_net_spread_pct=0.025,
+        wallet_status_verified=True,
+        estimated_total_duration_s=95,
+        max_leg_price_impact_pct=0.002,
+        dex_pool_liquidity_usd=250_000.0,
+        chain_public_mempool=False,
+        dislocation_flags=[],
+        thresholds=thresholds,
+    )
+    assert score >= 65.0
+    assert tier == "TIER_A_TRIAL_EXEC"
+
+    soft_sec = SecurityReport(
+        chain_id="solana:mainnet",
+        contract_address="7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr",
+        is_mintable=True,
+    )
+    soft_score, _, soft_tier, _, _ = score_and_classify_candidate(
+        path=path,
+        capacity=cap,
+        stability=stab,
+        security=soft_sec,
+        trigger_net_spread_pct=0.025,
+        wallet_status_verified=True,
+        estimated_total_duration_s=95,
+        max_leg_price_impact_pct=0.002,
+        dex_pool_liquidity_usd=250_000.0,
+        chain_public_mempool=False,
+        dislocation_flags=[],
+        thresholds=thresholds,
+    )
+    assert soft_score >= 50.0
+    assert soft_tier == "TIER_B_AI_AUDIT_FIRST"
+
+
+def test_persistent_static_dislocation_caps_tier_a_to_tier_b():
+    thresholds = ThresholdsConfig()
+    path = _sample_path("vana", "VANA")
+    cap = _sample_capacity(1000.0, 0.25)
+    clean_sec = SecurityReport(
+        chain_id="solana:mainnet",
+        contract_address="7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr",
+    )
+
+    persistent_stab = StabilityMetrics(
+        consecutive_duration_min=65,
+        decay_slope_10m=0.0,
+        bilateral_turnover_15m_usd=(30_000.0, 20_000.0),
+        low_sell_turnover_warning=False,
+    )
+    score_p, _, tier_p, risk_p, _ = score_and_classify_candidate(
+        path=path,
+        capacity=cap,
+        stability=persistent_stab,
+        security=clean_sec,
+        trigger_net_spread_pct=0.25,
+        wallet_status_verified=True,
+        estimated_total_duration_s=95,
+        max_leg_price_impact_pct=0.002,
+        dex_pool_liquidity_usd=300_000.0,
+        chain_public_mempool=False,
+        dislocation_flags=[],
+        thresholds=thresholds,
+    )
+    assert score_p > 80.0
+    assert "PERSISTENT_STATIC_DISLOCATION" in risk_p.execution_risk_flags
+    assert (
+        "verify_token_contract_and_cross_venue_bridgeability_for_persistent_gap"
+        in risk_p.downstream_checks
+    )
+    assert tier_p == "TIER_B_AI_AUDIT_FIRST"
+
+    fresh_stab = StabilityMetrics(
+        consecutive_duration_min=5,
+        decay_slope_10m=0.0,
+        bilateral_turnover_15m_usd=(30_000.0, 20_000.0),
+        low_sell_turnover_warning=False,
+    )
+    score_f, _, tier_f, risk_f, _ = score_and_classify_candidate(
+        path=path,
+        capacity=cap,
+        stability=fresh_stab,
+        security=clean_sec,
+        trigger_net_spread_pct=0.25,
+        wallet_status_verified=True,
+        estimated_total_duration_s=95,
+        max_leg_price_impact_pct=0.002,
+        dex_pool_liquidity_usd=300_000.0,
+        chain_public_mempool=False,
+        dislocation_flags=[],
+        thresholds=thresholds,
+    )
+    assert score_f > 80.0
+    assert "PERSISTENT_STATIC_DISLOCATION" not in risk_f.execution_risk_flags
+    assert tier_f == "TIER_A_TRIAL_EXEC"

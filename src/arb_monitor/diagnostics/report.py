@@ -66,6 +66,8 @@ class ShadowRunReport(BaseModel):
     error_cycles: int = 0
     total_collector_429_count: int = 0
     total_collector_cooldown_count: int = 0
+    total_collector_call_failed_count: int = 0
+    call_failed_cycles: int = 0
     rate_limited_cycles: int = 0
     rate_limited_cycle_ratio: float = 0.0
     stale_required_venues: list[str] = Field(default_factory=list)
@@ -246,7 +248,9 @@ def generate_shadow_run_report(
     base_dir = Path(data_dir)
     repo = DuckDBRepository(base_dir=base_dir)
 
-    telemetry_df = repo.query_cycle_telemetry(hours=hours, limit=100000)
+    telemetry_df = repo.query_cycle_telemetry(
+        hours=hours, limit=100000, boundary_padding_s=300.0
+    )
     telemetry_rows = telemetry_df.to_dicts()
     telemetry_rows.sort(
         key=lambda r: (
@@ -256,55 +260,86 @@ def generate_shadow_run_report(
         )
     )
 
-    total_cycles = len(telemetry_rows)
     window_cutoff: datetime | None = None
-    if telemetry_rows:
-        ts_list = [_ensure_utc(r["ts"]) for r in telemetry_rows if r.get("ts") is not None]
+    all_ts = [_ensure_utc(r["ts"]) for r in telemetry_rows if r.get("ts") is not None]
+    if all_ts and hours > 0.0:
+        window_cutoff = max(all_ts) - timedelta(hours=hours)
+        in_window_rows = [
+            r
+            for r in telemetry_rows
+            if r.get("ts") is None or _ensure_utc(r["ts"]) >= window_cutoff
+        ]
+        anchor_rows = [
+            r
+            for r in telemetry_rows
+            if r.get("ts") is not None and _ensure_utc(r["ts"]) < window_cutoff
+        ]
+    else:
+        in_window_rows = telemetry_rows
+        anchor_rows = []
+
+    total_cycles = len(in_window_rows)
+    if in_window_rows:
+        ts_list = [_ensure_utc(r["ts"]) for r in in_window_rows if r.get("ts") is not None]
         if len(ts_list) >= 2:
-            observed_span_hours = round(
-                (max(ts_list) - min(ts_list)).total_seconds() / 3600.0, 4
-            )
+            max_ts = max(ts_list)
+            min_in_window_ts = min(ts_list)
+            raw_span_hours = (max_ts - min_in_window_ts).total_seconds() / 3600.0
+            if hours > 0.0 and raw_span_hours < hours and anchor_rows:
+                prev_ts = max(_ensure_utc(r["ts"]) for r in anchor_rows)
+                if (min_in_window_ts - prev_ts).total_seconds() <= 300.0:
+                    observed_span_hours = round(
+                        min(hours, (max_ts - prev_ts).total_seconds() / 3600.0), 4
+                    )
+                else:
+                    observed_span_hours = round(raw_span_hours, 4)
+            else:
+                observed_span_hours = round(raw_span_hours, 4)
         else:
             observed_span_hours = 0.0
-        if ts_list and hours > 0.0:
-            window_cutoff = max(ts_list) - timedelta(hours=hours)
 
         regular_durations = sorted(
             float(r["cycle_duration_s"])
-            for r in telemetry_rows
+            for r in in_window_rows
             if not bool(r.get("is_discovery_cycle"))
         )
         discovery_durations = [
             float(r["cycle_duration_s"])
-            for r in telemetry_rows
+            for r in in_window_rows
             if bool(r.get("is_discovery_cycle"))
         ]
         regular_cycle_p50_s = _quantile(regular_durations, 0.50)
         regular_cycle_p95_s = _quantile(regular_durations, 0.95)
         discovery_cycle_max_s = round(max(discovery_durations), 4) if discovery_durations else 0.0
         avg_edge_cache_hit_rate = round(
-            sum(float(r.get("edge_cache_hit_rate", 0.0)) for r in telemetry_rows) / total_cycles,
+            sum(float(r.get("edge_cache_hit_rate", 0.0)) for r in in_window_rows) / total_cycles,
             4,
         )
         total_noise_pools_filtered = sum(
-            int(r.get("stage1_noise_pools_filtered", 0)) for r in telemetry_rows
+            int(r.get("stage1_noise_pools_filtered", 0)) for r in in_window_rows
         )
         total_collector_errors = sum(
-            int(r.get("collector_error_count", 0)) for r in telemetry_rows
+            int(r.get("collector_error_count", 0)) for r in in_window_rows
         )
         error_cycles = sum(
-            1 for r in telemetry_rows if int(r.get("collector_error_count", 0)) > 0
+            1 for r in in_window_rows if int(r.get("collector_error_count", 0)) > 0
         )
         error_cycle_ratio = round(error_cycles / total_cycles, 4) if total_cycles > 0 else 0.0
         total_collector_429_count = sum(
-            int(r.get("collector_429_count") or 0) for r in telemetry_rows
+            int(r.get("collector_429_count") or 0) for r in in_window_rows
         )
         total_collector_cooldown_count = sum(
-            int(r.get("collector_cooldown_count") or 0) for r in telemetry_rows
+            int(r.get("collector_cooldown_count") or 0) for r in in_window_rows
+        )
+        total_collector_call_failed_count = sum(
+            int(r.get("collector_call_failed_count") or 0) for r in in_window_rows
+        )
+        call_failed_cycles = sum(
+            1 for r in in_window_rows if int(r.get("collector_call_failed_count") or 0) > 0
         )
         rate_limited_cycles = sum(
             1
-            for r in telemetry_rows
+            for r in in_window_rows
             if int(r.get("collector_429_count") or 0) > 0
             or int(r.get("collector_cooldown_count") or 0) > 0
             or int(r.get("rate_limited_edge_count") or 0) > 0
@@ -324,11 +359,13 @@ def generate_shadow_run_report(
         error_cycle_ratio = 0.0
         total_collector_429_count = 0
         total_collector_cooldown_count = 0
+        total_collector_call_failed_count = 0
+        call_failed_cycles = 0
         rate_limited_cycles = 0
         rate_limited_cycle_ratio = 0.0
 
     wallet_verified_by_venue = _compute_wallet_coverage(
-        base_dir, telemetry_rows, hours=hours, repo=repo
+        base_dir, in_window_rows, hours=hours, repo=repo
     )
 
     packets_df = repo.query_candidate_packets(limit=100000)
@@ -543,6 +580,8 @@ def generate_shadow_run_report(
         error_cycles=error_cycles,
         total_collector_429_count=total_collector_429_count,
         total_collector_cooldown_count=total_collector_cooldown_count,
+        total_collector_call_failed_count=total_collector_call_failed_count,
+        call_failed_cycles=call_failed_cycles,
         rate_limited_cycles=rate_limited_cycles,
         rate_limited_cycle_ratio=rate_limited_cycle_ratio,
         stale_required_venues=stale_required_venues,
@@ -596,6 +635,7 @@ def render_shadow_report_markdown(report: ShadowRunReport) -> str:
         f"| Total Collector Errors | {report.total_collector_errors} |",
         f"| Error Cycles (collector_error_count > 0) | {report.error_cycles} / {report.total_cycles} ({report.error_cycle_ratio:.1%}) |",
         f"| Total Collector 429s / Cooldowns | {report.total_collector_429_count} / {report.total_collector_cooldown_count} |",
+        f"| Total Collector Call Failures | {report.total_collector_call_failed_count} ({report.call_failed_cycles} / {report.total_cycles} cycles) |",
         f"| Rate-Limited Cycles | {report.rate_limited_cycles} / {report.total_cycles} ({report.rate_limited_cycle_ratio:.1%}) |",
         "",
         "## 2. Wallet Verification Coverage",

@@ -1,5 +1,7 @@
 # Project Specification: Web3 Cross-Venue Arbitrage Monitor & AI Anomaly Analyst (Phase 1)
 
+> **Historical Baseline Notice (`2026-12-01`)**: This document is the canonical **Phase 1** baseline specification retained for quantitative math and architectural traceability. For current Phase 3 multi-hop architecture, Milestone 1 formal sign-off (`2026-12-01`), black-swan positioning, dual-track validation, and post-M1 roadmap, see [README.md](../README.md), [docs/ROADMAP.md](ROADMAP.md), and [reports/m1_signoff_2026-12-01.md](../reports/m1_signoff_2026-12-01.md).
+
 ## 1. System Overview & Non-Functional Constraints
 
 ### 1.1 Objective

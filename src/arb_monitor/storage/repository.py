@@ -536,12 +536,19 @@ class DuckDBRepository:
         finally:
             conn.close()
 
-    def query_cycle_telemetry(self, hours: float = 72.0, limit: int = 10000) -> pl.DataFrame:
+    def query_cycle_telemetry(
+        self,
+        hours: float = 72.0,
+        limit: int = 10000,
+        *,
+        boundary_padding_s: float = 0.0,
+    ) -> pl.DataFrame:
         """Query recent per-cycle telemetry across Parquet partitions and memory buffer."""
+        pad_s = max(0.0, float(boundary_padding_s))
         buffer_rows = self.sink.peek_cycle_telemetry() if self.sink is not None else []
         latest_dt = _latest_partition_date(self.base_dir / "timeseries" / "cycle_telemetry")
         min_dt = (
-            latest_dt - timedelta(days=math.ceil(hours / 24.0) + 1)
+            latest_dt - timedelta(days=math.ceil((hours + pad_s / 3600.0) / 24.0) + 1)
             if (hours > 0.0 and latest_dt is not None)
             else None
         )
@@ -562,7 +569,7 @@ class DuckDBRepository:
                     return pl.from_arrow(
                         pa.Table.from_pylist([], schema=CYCLE_TELEMETRY_ARROW_SCHEMA)
                     )
-                cutoff = _normalize_utc(max_ts) - timedelta(hours=hours)
+                cutoff = _normalize_utc(max_ts) - timedelta(hours=hours, seconds=pad_s)
                 return conn.sql(
                     "SELECT * FROM cycle_telemetry WHERE ts >= ? ORDER BY ts DESC LIMIT ?",
                     params=[cutoff, max(1, limit)],

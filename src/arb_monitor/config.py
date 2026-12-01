@@ -95,6 +95,35 @@ class ThresholdsConfig(BaseModel):
     amm_fallback_haircut_bps: int = 50
     symbol_denylist: list[str] = Field(default_factory=list)
     canonical_id_denylist: list[str] = Field(default_factory=list)
+    enable_pool_price_stability_guard: bool = True
+    pool_stability_window_s: float = 360.0
+    pool_stability_reversal_pct: float = 0.20
+    pool_stability_exempt_liquidity_usd: float = 100_000.0
+    persistent_dislocation_min_minutes: int = 60
+    persistent_dislocation_max_abs_decay_slope: float = 0.001
+    persistent_dislocation_min_spread_pct: float = 0.05
+
+    @model_validator(mode="after")
+    def validate_spread_hierarchy(self) -> "ThresholdsConfig":
+        """Enforce 0 <= marginal_capacity_spread_pct <= min_handoff_net_spread_pct <= net_spread_pct."""
+        marginal = self.marginal_capacity_spread_pct
+        handoff = self.min_handoff_net_spread_pct
+        net = self.net_spread_pct
+        if marginal < 0.0:
+            raise ValueError(
+                f"marginal_capacity_spread_pct ({marginal}) must be >= 0.0"
+            )
+        if marginal > handoff:
+            raise ValueError(
+                f"marginal_capacity_spread_pct ({marginal}) must be <= "
+                f"min_handoff_net_spread_pct ({handoff})"
+            )
+        if handoff > net:
+            raise ValueError(
+                f"min_handoff_net_spread_pct ({handoff}) must be <= "
+                f"net_spread_pct ({net})"
+            )
+        return self
 
 
 class StorageConfig(BaseModel):

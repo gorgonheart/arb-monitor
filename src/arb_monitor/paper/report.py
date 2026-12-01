@@ -33,6 +33,8 @@ class PaperDriftReport(BaseModel):
     total_trades: int
     multihop_trades: int
     feasible_exits: int
+    verified_wallet_trades: int = 0
+    unverified_wallet_trades: int = 0
     win_count: int
     win_rate: float
     mean_predicted_profit_usd: float
@@ -102,6 +104,8 @@ def generate_paper_drift_report(
 
     multihop_trades = sum(1 for r in rows if str(r.get("route_type")) == "MULTI_HOP")
     feasible_exits = sum(1 for r in rows if bool(r.get("exit_feasible")))
+    verified_wallet_trades = sum(1 for r in rows if r.get("wallet_status_verified") is True)
+    unverified_wallet_trades = sum(1 for r in rows if r.get("wallet_status_verified") is False)
     win_count = sum(1 for r in rows if bool(r.get("win")))
     win_rate = round(win_count / total_trades, 4)
 
@@ -150,6 +154,8 @@ def generate_paper_drift_report(
         total_trades=total_trades,
         multihop_trades=multihop_trades,
         feasible_exits=feasible_exits,
+        verified_wallet_trades=verified_wallet_trades,
+        unverified_wallet_trades=unverified_wallet_trades,
         win_count=win_count,
         win_rate=win_rate,
         mean_predicted_profit_usd=mean_predicted_profit_usd,
@@ -185,6 +191,8 @@ def render_paper_report_markdown(report: PaperDriftReport) -> str:
         f"| Total Paper Trades | {report.total_trades} |",
         f"| Multi-Hop Trades | {report.multihop_trades} |",
         f"| Feasible Exits | {report.feasible_exits} |",
+        f"| Verified Wallet Trades | {report.verified_wallet_trades} |",
+        f"| Unverified Wallet Trades | {report.unverified_wallet_trades} |",
         f"| Win Count / Rate | {report.win_count} ({report.win_rate * 100:.2f}%) |",
         f"| Mean Predicted Profit (USD) | ${report.mean_predicted_profit_usd:.4f} |",
         f"| Mean Realized Profit (USD) | ${report.mean_realized_profit_usd:.4f} |",

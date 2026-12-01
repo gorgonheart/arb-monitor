@@ -285,6 +285,7 @@ class AbstractBaseCollector:
         self.had_transport_error_since_reset: bool = False
         self.cycle_429_count: int = 0
         self.cycle_cooldown_count: int = 0
+        self.cycle_call_failed_count: int = 0
         self._logger = structlog.get_logger().bind(collector=name)
         self._client = client
         self._owns_client = (client is None) if owns_client is None else owns_client
@@ -353,9 +354,10 @@ class AbstractBaseCollector:
         self.had_transport_error_since_reset = False
 
     def reset_cycle_telemetry_counters(self) -> None:
-        """Reset per-cycle 429 and cooldown telemetry counters."""
+        """Reset per-cycle 429, cooldown, and call-failed telemetry counters."""
         self.cycle_429_count = 0
         self.cycle_cooldown_count = 0
+        self.cycle_call_failed_count = 0
 
     def reset_breakers(self) -> None:
         """Reset default and per-partition circuit breakers plus transport error flags."""
@@ -449,6 +451,8 @@ class AbstractBaseCollector:
                 breaker.record_failure()
                 if cooldown_s is not None:
                     breaker.trip(cooldown_s)
+                else:
+                    self.cycle_call_failed_count += 1
                 self._logger.warning(
                     "collector_rate_limit_cooldown" if cooldown_s is not None else "collector_call_failed",
                     op=op_name,

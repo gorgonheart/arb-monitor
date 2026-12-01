@@ -627,3 +627,94 @@ async def test_shadow_run_report_handles_restarted_duplicate_cycle_numbers_in_sa
     assert report.observed_span_hours == pytest.approx(14.0 / 60.0, abs=1e-4)
     assert report.regular_cycle_p50_s == pytest.approx(19.0)
     assert report.regular_cycle_p95_s == pytest.approx(27.1)
+
+
+async def _seed_fixed_step_telemetry(
+    base_dir: Path,
+    timestamps: list[datetime],
+) -> None:
+    sink = BufferedParquetSink(base_dir=base_dir, max_rows=5000, flush_interval_s=300.0)
+    for idx, ts in enumerate(timestamps):
+        await sink.enqueue_cycle_telemetry(
+            CycleTelemetryRecord(
+                ts=ts,
+                cycle_number=idx + 1,
+                cycle_duration_s=10.0,
+                is_discovery_cycle=False,
+                coarse_quotes_count=100,
+                stage1_noise_pools_filtered=1,
+                stage1_paths_count=5,
+                stage2_evaluated_count=5,
+                edge_cache_hits=3,
+                edge_cache_misses=2,
+                edge_cache_hit_rate=0.6,
+                tier_a_count=0,
+                tier_b_count=0,
+                watchlist_count=0,
+                quarantined_count=0,
+                rejected_count=0,
+                ai_calls_count=0,
+                alerts_dispatched=0,
+                collector_error_count=0,
+                wallet_verified_json="{}",
+            )
+        )
+    await sink.flush_all()
+
+
+@pytest.mark.asyncio
+async def test_hours_24_window_uses_continuous_pre_boundary_anchor(tmp_path: Path) -> None:
+    """24.1h continuous 60s cadence with an anchor at cutoff-30s must pass span_hours_ok under --hours 24."""
+    t_end = datetime(2026, 12, 1, 0, 30, 0, tzinfo=timezone.utc)
+    # cutoff for 24h is 2026-11-30 00:30:00; step 60s back from t_end+0s to -24.1h, shifted by 30s so cutoff-30s and cutoff+30s exist
+    # Let's make exact 60s cadence ending at t_end, starting at t_end - 24h - 90s (so points at cutoff-90s, cutoff-30s, cutoff+30s, ..., t_end)
+    # Wait: if t_end - k*60s hits cutoff - 30s, then t_end - 24h is cutoff; offset by 30s:
+    # Let t_start = t_end - timedelta(hours=24, seconds=30) with 60s steps? No, then t_start + 1440*60s = t_end - 30s.
+    # Let's step backwards from t_end by 60s? If we step by 60s from t_end, we hit cutoff exactly!
+    # To reproduce D1 (60s cadence straddling cutoff at -30s and +30s), place points at:
+    # t_0 = t_end - 24h - 30s, and every 60s after that up to t_end - 30s, plus t_end itself (30s later).
+    cutoff = t_end - timedelta(hours=24)
+    timestamps = [cutoff - timedelta(seconds=30) + timedelta(minutes=i) for i in range(24 * 60 + 1)]
+    # Last point in range is cutoff - 30s + 1440m = t_end - 30s; append t_end so max_ts=t_end and cutoff+30s is min in-window
+    timestamps.append(t_end)
+    await _seed_fixed_step_telemetry(tmp_path, timestamps)
+    _seed_venue_mapping(tmp_path, {"binance": (5, 10)})
+
+    report = generate_shadow_run_report(tmp_path, hours=24.0)
+    assert report.total_cycles == 24 * 60 + 1  # in-window rows only (excludes the pre-cutoff anchor)
+    assert report.observed_span_hours == pytest.approx(24.0)
+    assert report.exit_gate.span_hours_ok is True
+
+
+@pytest.mark.asyncio
+async def test_hours_24_window_fails_when_total_runtime_under_24h(tmp_path: Path) -> None:
+    """23.5h continuous 60s cycles under --hours 24 must fail span_hours_ok."""
+    t_start = datetime(2026, 11, 30, 1, 0, 0, tzinfo=timezone.utc)
+    timestamps = [t_start + timedelta(minutes=i) for i in range(23 * 60 + 31)]  # 23.5h
+    await _seed_fixed_step_telemetry(tmp_path, timestamps)
+    _seed_venue_mapping(tmp_path, {"binance": (5, 10)})
+
+    report = generate_shadow_run_report(tmp_path, hours=24.0)
+    assert report.observed_span_hours < 24.0
+    assert report.exit_gate.span_hours_ok is False
+
+
+@pytest.mark.asyncio
+async def test_hours_24_window_does_not_bridge_large_pre_boundary_gap(tmp_path: Path) -> None:
+    """A 600s (>300s) gap before the 24h cutoff with 23.9h in-window must NOT trigger anchor bridging."""
+    t_end = datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)
+    cutoff = t_end - timedelta(hours=24)
+    # In-window starts at cutoff + 6 minutes (23.9h span)
+    in_window_start = cutoff + timedelta(minutes=6)
+    in_window_ts = [
+        in_window_start + timedelta(minutes=i)
+        for i in range(23 * 60 + 55)  # up to t_end
+    ]
+    # Anchor is 600s before in_window_start (which is cutoff - 240s, inside 300s padding, but 600s gap to min_in_window)
+    anchor_ts = in_window_start - timedelta(seconds=600)
+    await _seed_fixed_step_telemetry(tmp_path, [anchor_ts, *in_window_ts])
+    _seed_venue_mapping(tmp_path, {"binance": (5, 10)})
+
+    report = generate_shadow_run_report(tmp_path, hours=24.0)
+    assert report.observed_span_hours < 24.0
+    assert report.exit_gate.span_hours_ok is False

@@ -501,6 +501,7 @@ class PaperDriftSimulator:
             exit_feasible=exit_feasible,
             exit_infeasible_reason=exit_infeasible_reason,
             win=win,
+            wallet_status_verified=bool(packet.wallet_status_verified),
             legs_json=json.dumps([e.model_dump(mode="json") for e in leg_evals]),
         )
         await self.sink.write_trade(record)

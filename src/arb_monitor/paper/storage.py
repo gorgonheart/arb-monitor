@@ -49,6 +49,7 @@ PAPER_TRADES_ARROW_SCHEMA = pa.schema(
         pa.field("exit_feasible", pa.bool_(), nullable=False),
         pa.field("exit_infeasible_reason", pa.string(), nullable=True),
         pa.field("win", pa.bool_(), nullable=False),
+        pa.field("wallet_status_verified", pa.bool_(), nullable=True),
         pa.field("legs_json", pa.string(), nullable=False),
     ]
 )
@@ -85,6 +86,7 @@ def _record_to_row(record: PaperTradeRecord) -> dict[str, Any]:
         "exit_feasible": bool(record.exit_feasible),
         "exit_infeasible_reason": record.exit_infeasible_reason,
         "win": bool(record.win),
+        "wallet_status_verified": record.wallet_status_verified,
         "legs_json": record.legs_json,
     }
 
