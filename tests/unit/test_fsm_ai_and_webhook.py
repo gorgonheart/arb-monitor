@@ -615,3 +615,33 @@ async def test_webhook_formats_telegram_and_feishu_cards_and_posts() -> None:
         )
         partial = await notifier.dispatch(candidate, "UNCERTAIN", None)
         assert partial == [False, True]
+
+
+async def test_webhook_adapts_card_for_wecom_robot_and_rejects_error_envelope() -> None:
+    """A WeCom robot hook must receive markdown, and errcode!=0 must not count as sent."""
+    candidate = _make_candidate()
+    diligence = AIDiligenceResult.model_validate(_sample_diligence_dict("HIGH_CONFIDENCE_OPPORTUNITY"))
+    wecom_url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test-key"
+    notifier = WebhookNotifier(WebhookConfig(feishu_webhook_url=wecom_url))
+
+    captured: list[dict] = []
+
+    def _capture(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(200, json={"errcode": 0, "errmsg": "ok"})
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post(wecom_url).mock(side_effect=_capture)
+        results = await notifier.dispatch(candidate, "OPPORTUNITY", diligence)
+
+    assert results == [True]
+    assert captured[0]["msgtype"] == "markdown"
+    assert "msg_type" not in captured[0]
+    assert "JUP" in captured[0]["markdown"]["content"]
+    assert "`" not in captured[0]["markdown"]["content"]
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post(wecom_url).mock(
+            return_value=httpx.Response(200, json={"errcode": 40008, "errmsg": "invalid message type"})
+        )
+        assert await notifier.dispatch(candidate, "OPPORTUNITY", diligence) == [False]

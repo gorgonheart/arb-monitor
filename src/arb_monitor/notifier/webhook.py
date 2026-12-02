@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import ssl
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import structlog
@@ -14,6 +15,79 @@ from arb_monitor.models import AIDiligenceResult, AnomalyCandidate
 from arb_monitor.ops.health import HealthAlertEvent
 
 _SHARED_SSL_CONTEXT: ssl.SSLContext | None = None
+
+_WECOM_ROBOT_HOST = "qyapi.weixin.qq.com"
+
+
+def is_wecom_robot_url(url: str) -> bool:
+    """Return True when ``url`` is a WeCom (企业微信) group-robot hook, not a Feishu hook.
+
+    A WeCom robot lives at ``https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...``
+    and accepts a completely different envelope than Feishu's
+    ``https://open.feishu.cn/open-apis/bot/v2/hook/...``. Pasting the WeCom URL into
+    the Feishu slot silently produced errcode 40008 on every alert while the HTTP call
+    still returned 200 (observed 2026-12-02), so the transport sniffs the host.
+    """
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    return (
+        parsed.hostname == _WECOM_ROBOT_HOST
+        and "/cgi-bin/webhook/send" in parsed.path
+    )
+
+
+def card_to_wecom_markdown(payload: dict[str, Any]) -> dict[str, Any]:
+    """Re-encode a Feishu interactive card as a WeCom robot markdown message."""
+    card = payload.get("card")
+    card = card if isinstance(card, dict) else {}
+    header = card.get("header")
+    header = header if isinstance(header, dict) else {}
+    title_obj = header.get("title")
+    title_obj = title_obj if isinstance(title_obj, dict) else {}
+    title = str(title_obj.get("content", "")).strip()
+
+    body_lines: list[str] = []
+    for element in card.get("elements") or []:
+        if not isinstance(element, dict):
+            continue
+        content = element.get("content")
+        if isinstance(content, str) and content.strip():
+            body_lines.append(content.strip())
+    body = "\n".join(body_lines)
+    # WeCom markdown has no inline code spans and no task-list markers.
+    body = body.replace("`", "").replace("- [ ] ", "- ")
+    content = f"**{title}**\n{body}" if title else body
+    return {"msgtype": "markdown", "markdown": {"content": content}}
+
+
+def _failure_reason(response: httpx.Response) -> str | None:
+    """Return a non-empty reason when a 2xx body still reports a delivery failure.
+
+    WeCom and Feishu both answer HTTP 200 with an error envelope (``errcode`` /
+    ``code``), and Telegram answers 200 with ``{"ok": false}``. Treating the status
+    line alone as success produced false-positive "alerts delivered" counts.
+    """
+    try:
+        body = response.json()
+    except Exception:
+        return None
+    if not isinstance(body, dict):
+        return None
+    if body.get("ok") is False:
+        return f"ok=false: {body.get('description') or body.get('error_code') or 'unknown'}"
+    for key in ("errcode", "code", "StatusCode", "status_code"):
+        if key not in body:
+            continue
+        try:
+            code = int(body[key])
+        except (TypeError, ValueError):
+            continue
+        if code != 0:
+            message = body.get("errmsg") or body.get("msg") or body.get("StatusMessage") or ""
+            return f"{key}={code} {message}".strip()
+    return None
 
 
 def _get_shared_ssl_context() -> ssl.SSLContext:
@@ -306,7 +380,15 @@ class WebhookNotifier:
         try:
             resp = await client.post(url, json=payload)
             if 200 <= resp.status_code < 300:
-                return True
+                reason = _failure_reason(resp)
+                if reason is None:
+                    return True
+                self._logger.warning(
+                    "webhook_rejected",
+                    channel=channel,
+                    reason=self._redact_secrets(reason),
+                )
+                return False
             self._logger.warning(
                 "webhook_http_error",
                 channel=channel,
@@ -340,6 +422,8 @@ class WebhookNotifier:
             verify=_get_shared_ssl_context(),
         ) as client:
             for channel, url, payload in targets:
+                if is_wecom_robot_url(url):
+                    payload = card_to_wecom_markdown(payload)
                 outcomes.append(await self._post_json(client, channel, url, payload))
         return outcomes
 
