@@ -1,0 +1,3 @@
+cexs:
+  - id: binance
+    ccxt_id: binance

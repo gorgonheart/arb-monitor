@@ -326,8 +326,11 @@ class WebhookNotifier:
     async def _dispatch_targets(
         self,
         targets: list[tuple[str, str, dict[str, Any]]],
+        *,
+        context: str = "alert",
     ) -> list[bool]:
         if not targets:
+            self._logger.warning("webhook_no_targets_configured", context=context)
             return []
         outcomes: list[bool] = []
         async with httpx.AsyncClient(
@@ -369,7 +372,10 @@ class WebhookNotifier:
                 )
             )
 
-        return await self._dispatch_targets(targets)
+        return await self._dispatch_targets(
+            targets,
+            context=f"candidate:{candidate.raw_candidate.symbol}:{ai_verdict}",
+        )
 
     async def dispatch_system_alert(self, event: HealthAlertEvent) -> list[bool]:
         """Async dispatch of operational health alerts to configured Telegram/Feishu webhooks."""
@@ -391,4 +397,4 @@ class WebhookNotifier:
                 )
             )
 
-        return await self._dispatch_targets(targets)
+        return await self._dispatch_targets(targets, context=f"system:{event.code}")

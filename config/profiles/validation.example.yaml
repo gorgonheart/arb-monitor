@@ -173,6 +173,13 @@ thresholds:
   amm_fallback_haircut_bps: 50
   symbol_denylist:
     - "SNDKB"
+  canonical_id_denylist:
+    - "vana"
+  pool_denylist:
+    - "pancakeswap:eip155:56:toncoin/avax"
+    - "pancakeswap:eip155:56:toncoin/btcb"
+    - "uniswap:eip155:1:meme/pepe"
+  max_dex_dislocation_ratio: 1.80
 
 storage:
   data_dir: "data/validation"

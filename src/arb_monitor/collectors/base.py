@@ -181,13 +181,36 @@ def rate_limit_cooldown_s(
     return min(seconds, max_cooldown_s)
 
 
-class CircuitBreaker:
-    """Simple consecutive-failure circuit breaker with timed recovery."""
+def _has_explicit_short_retry_window(
+    exc: BaseException,
+    *,
+    min_cooldown_s: float = 60.0,
+) -> bool:
+    if not isinstance(exc, CollectorHttpError) or exc.status_code != 429:
+        return False
+    match = _RATE_LIMIT_WINDOW_RE.search(exc.message or "")
+    if match is None:
+        return False
+    seconds = float(match.group(1)) * _RATE_LIMIT_UNIT_S[match.group(2).lower()]
+    return seconds < min_cooldown_s
 
-    def __init__(self, failure_threshold: int = 3, recovery_timeout_s: float = 60.0) -> None:
+
+class CircuitBreaker:
+    """Simple consecutive-failure circuit breaker with timed recovery and 429 backoff."""
+
+    def __init__(
+        self,
+        failure_threshold: int = 3,
+        recovery_timeout_s: float = 60.0,
+        rate_limit_backoff_base_s: float = 30.0,
+        rate_limit_backoff_max_s: float = 900.0,
+    ) -> None:
         self.failure_threshold = max(1, failure_threshold)
         self.recovery_timeout_s = max(0.0, recovery_timeout_s)
+        self.rate_limit_backoff_base_s = max(1.0, rate_limit_backoff_base_s)
+        self.rate_limit_backoff_max_s = max(self.rate_limit_backoff_base_s, rate_limit_backoff_max_s)
         self._failure_count = 0
+        self._rate_limit_streak = 0
         self._opened_at: float | None = None
         self._cooldown_override_s: float | None = None
 
@@ -213,8 +236,9 @@ class CircuitBreaker:
         return not self.is_open
 
     def record_success(self) -> None:
-        """Reset failure counters after a successful call."""
+        """Reset failure and rate-limit streak counters after a successful call."""
         self._failure_count = 0
+        self._rate_limit_streak = 0
         self._opened_at = None
         self._cooldown_override_s = None
 
@@ -230,9 +254,23 @@ class CircuitBreaker:
         self._opened_at = time.monotonic()
         self._cooldown_override_s = max(0.0, cooldown_s)
 
+    def record_rate_limit(self, explicit_cooldown_s: float | None = None) -> float:
+        """Trip the breaker for an explicit or exponentially escalating 429 backoff window."""
+        if explicit_cooldown_s is not None:
+            self.trip(explicit_cooldown_s)
+            return explicit_cooldown_s
+        self._rate_limit_streak += 1
+        backoff_s = min(
+            self.rate_limit_backoff_max_s,
+            self.rate_limit_backoff_base_s * (2 ** (self._rate_limit_streak - 1)),
+        )
+        self.trip(backoff_s)
+        return backoff_s
+
     def reset(self) -> None:
         """Reset failure counter and close the circuit breaker immediately."""
         self._failure_count = 0
+        self._rate_limit_streak = 0
         self._opened_at = None
         self._cooldown_override_s = None
 
@@ -449,18 +487,21 @@ class AbstractBaseCollector:
             cooldown_s = rate_limit_cooldown_s(exc)
             if _should_record_breaker_failure(exc):
                 breaker.record_failure()
+                applied_cooldown_s: float | None = None
                 if cooldown_s is not None:
-                    breaker.trip(cooldown_s)
+                    applied_cooldown_s = breaker.record_rate_limit(cooldown_s)
+                elif reason == "rate_limited" and not _has_explicit_short_retry_window(exc):
+                    applied_cooldown_s = breaker.record_rate_limit(None)
                 else:
                     self.cycle_call_failed_count += 1
                 self._logger.warning(
-                    "collector_rate_limit_cooldown" if cooldown_s is not None else "collector_call_failed",
+                    "collector_rate_limit_cooldown" if applied_cooldown_s is not None else "collector_call_failed",
                     op=op_name,
                     partition=partition_key,
                     error_type=type(exc).__name__,
                     error=str(exc),
                     circuit_open=breaker.is_open,
-                    **({"cooldown_s": round(cooldown_s, 1)} if cooldown_s is not None else {}),
+                    **({"cooldown_s": round(applied_cooldown_s, 1)} if applied_cooldown_s is not None else {}),
                 )
             else:
                 self._logger.debug(

@@ -3108,6 +3108,7 @@ class MonitorPipeline:
             max_dex_cex_price_ratio=thresholds.max_stage1_dex_cex_price_ratio,
             symbol_denylist=thresholds.symbol_denylist,
             canonical_id_denylist=thresholds.canonical_id_denylist,
+            pool_denylist=thresholds.pool_denylist,
         )
         unstable_pools: set[tuple[str, str, str]] = set()
         if thresholds.enable_pool_price_stability_guard:
@@ -3501,6 +3502,7 @@ class MonitorPipeline:
                 if sell_q is not None
                 else 1.0
             )
+            has_dex_leg = any(leg.kind == "DEX_SWAP" for leg in path.legs)
             dislocation_flags = (
                 detect_price_dislocation_suspect(
                     buy_px,
@@ -3508,6 +3510,8 @@ class MonitorPipeline:
                     canonical_id=path.target_canonical_id,
                     wallet_status_verified=wallet_verified,
                     sell_vol_15m_usd=sell_vol_15m,
+                    has_dex_leg=has_dex_leg,
+                    max_dex_dislocation_ratio=thresholds.max_dex_dislocation_ratio,
                 )
                 if (buy_q is not None and sell_q is not None)
                 else []

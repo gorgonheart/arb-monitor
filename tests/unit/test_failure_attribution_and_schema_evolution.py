@@ -215,7 +215,12 @@ async def test_duckdb_repository_reads_mixed_old_and_new_cycle_telemetry_schemas
     part_dir.mkdir(parents=True, exist_ok=True)
 
     # Write a legacy Parquet file missing the 3 new int32 429/cooldown columns
-    new_cols = {"collector_429_count", "collector_cooldown_count", "rate_limited_edge_count"}
+    new_cols = {
+        "collector_429_count",
+        "collector_cooldown_count",
+        "collector_call_failed_count",
+        "rate_limited_edge_count",
+    }
     legacy_schema = pa.schema([f for f in CYCLE_TELEMETRY_ARROW_SCHEMA if f.name not in new_cols])
     t_old = datetime(2026, 11, 30, 10, 0, tzinfo=timezone.utc)
     legacy_row = {

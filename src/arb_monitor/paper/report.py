@@ -33,6 +33,7 @@ class PaperDriftReport(BaseModel):
     total_trades: int
     multihop_trades: int
     feasible_exits: int
+    infeasible_exits: int = 0
     verified_wallet_trades: int = 0
     unverified_wallet_trades: int = 0
     win_count: int
@@ -84,6 +85,7 @@ def generate_paper_drift_report(
             total_trades=0,
             multihop_trades=0,
             feasible_exits=0,
+            infeasible_exits=0,
             win_count=0,
             win_rate=0.0,
             mean_predicted_profit_usd=0.0,
@@ -103,20 +105,26 @@ def generate_paper_drift_report(
         )
 
     multihop_trades = sum(1 for r in rows if str(r.get("route_type")) == "MULTI_HOP")
-    feasible_exits = sum(1 for r in rows if bool(r.get("exit_feasible")))
+    feasible_rows = [r for r in rows if bool(r.get("exit_feasible"))]
+    feasible_exits = len(feasible_rows)
+    infeasible_exits = total_trades - feasible_exits
     verified_wallet_trades = sum(1 for r in rows if r.get("wallet_status_verified") is True)
     unverified_wallet_trades = sum(1 for r in rows if r.get("wallet_status_verified") is False)
-    win_count = sum(1 for r in rows if bool(r.get("win")))
-    win_rate = round(win_count / total_trades, 4)
+    win_count = sum(1 for r in feasible_rows if bool(r.get("win")))
+    win_rate = round(win_count / feasible_exits, 4) if feasible_exits > 0 else 0.0
 
-    pred_profits = [float(r.get("predicted_net_profit_usd") or 0.0) for r in rows]
-    real_profits = [float(r.get("realized_net_profit_usd") or 0.0) for r in rows]
-    drifts = sorted(float(r.get("drift_bps") or 0.0) for r in rows)
+    pred_profits = [float(r.get("predicted_net_profit_usd") or 0.0) for r in feasible_rows]
+    real_profits = [float(r.get("realized_net_profit_usd") or 0.0) for r in feasible_rows]
+    drifts = sorted(float(r.get("drift_bps") or 0.0) for r in feasible_rows)
 
-    mean_predicted_profit_usd = round(sum(pred_profits) / total_trades, 4)
+    mean_predicted_profit_usd = (
+        round(sum(pred_profits) / feasible_exits, 4) if feasible_exits > 0 else 0.0
+    )
     cumulative_realized_profit_usd = round(sum(real_profits), 4)
-    mean_realized_profit_usd = round(cumulative_realized_profit_usd / total_trades, 4)
-    mean_drift_bps = round(sum(drifts) / total_trades, 4)
+    mean_realized_profit_usd = (
+        round(cumulative_realized_profit_usd / feasible_exits, 4) if feasible_exits > 0 else 0.0
+    )
+    mean_drift_bps = round(sum(drifts) / feasible_exits, 4) if feasible_exits > 0 else 0.0
     median_drift_bps = _quantile(drifts, 0.50)
     p10_drift_bps = _quantile(drifts, 0.10)
     p90_drift_bps = _quantile(drifts, 0.90)
@@ -124,8 +132,9 @@ def generate_paper_drift_report(
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     failure_counter: Counter[str] = Counter()
     for r in rows:
-        grouped[str(r.get("route_type") or "UNKNOWN")].append(r)
-        if not bool(r.get("exit_feasible")):
+        if bool(r.get("exit_feasible")):
+            grouped[str(r.get("route_type") or "UNKNOWN")].append(r)
+        else:
             reason = str(r.get("exit_infeasible_reason") or "unknown")
             failure_counter[reason] += 1
 
@@ -143,8 +152,8 @@ def generate_paper_drift_report(
             "mean_drift_bps": round(r_drift / cnt, 4),
         }
 
-    min_trades_ok = total_trades >= max(1, int(min_trades))
-    positive_expectancy_ok = mean_realized_profit_usd > 0.0
+    min_trades_ok = feasible_exits >= max(1, int(min_trades))
+    positive_expectancy_ok = feasible_exits > 0 and mean_realized_profit_usd > 0.0
     passed = min_trades_ok and positive_expectancy_ok
 
     return PaperDriftReport(
@@ -154,6 +163,7 @@ def generate_paper_drift_report(
         total_trades=total_trades,
         multihop_trades=multihop_trades,
         feasible_exits=feasible_exits,
+        infeasible_exits=infeasible_exits,
         verified_wallet_trades=verified_wallet_trades,
         unverified_wallet_trades=unverified_wallet_trades,
         win_count=win_count,
@@ -191,6 +201,7 @@ def render_paper_report_markdown(report: PaperDriftReport) -> str:
         f"| Total Paper Trades | {report.total_trades} |",
         f"| Multi-Hop Trades | {report.multihop_trades} |",
         f"| Feasible Exits | {report.feasible_exits} |",
+        f"| Infeasible Exits (Excluded from PnL/Drift) | {report.infeasible_exits} |",
         f"| Verified Wallet Trades | {report.verified_wallet_trades} |",
         f"| Unverified Wallet Trades | {report.unverified_wallet_trades} |",
         f"| Win Count / Rate | {report.win_count} ({report.win_rate * 100:.2f}%) |",

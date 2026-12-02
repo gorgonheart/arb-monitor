@@ -19,6 +19,8 @@ def detect_price_dislocation_suspect(
     canonical_id: str,
     wallet_status_verified: bool,
     sell_vol_15m_usd: float,
+    has_dex_leg: bool = False,
+    max_dex_dislocation_ratio: float = 1.80,
 ) -> list[str]:
     """Flag corporate-action / split anomalies and extreme unverified price outliers."""
     if buy_price_usd <= 0.0 or sell_price_usd <= 0.0:
@@ -57,6 +59,12 @@ def detect_price_dislocation_suspect(
     # face value either, so it is quarantined rather than promoted.
     if ratio >= 5.0 and not flags:
         flags.append("EXTREME_PRICE_DISLOCATION")
+
+    # Stale or thin DEX pools (e.g. 2026-12-02 uniswap MEME/PEPE 2.05x vs Binance) can pass
+    # wallet verification and liquidity thresholds while quoting phantom 80%+ spreads.
+    if has_dex_leg and max_dex_dislocation_ratio > 1.0 and ratio >= max_dex_dislocation_ratio:
+        if "EXTREME_DEX_DISLOCATION_SUSPECT" not in flags:
+            flags.append("EXTREME_DEX_DISLOCATION_SUSPECT")
 
     return flags
 
@@ -107,10 +115,12 @@ def filter_noisy_stage1_quotes(
     max_dex_cex_price_ratio: float = 100.0,
     symbol_denylist: Sequence[str] = (),
     canonical_id_denylist: Sequence[str] = (),
+    pool_denylist: Sequence[str] = (),
 ) -> tuple[list[CoarseQuote], int]:
     """Filter denylisted, broken/dust Stage 1 quotes and extreme DEX outliers against CEX medians."""
     norm_symbols = {s.strip().upper() for s in symbol_denylist if s and s.strip()}
     norm_cids = {c.strip().lower() for c in canonical_id_denylist if c and c.strip()}
+    norm_pools = {p.strip().lower() for p in pool_denylist if p and p.strip()}
     sane_quotes: list[CoarseQuote] = []
     cex_prices_by_cid: dict[str, list[float]] = defaultdict(list)
     dropped = 0
@@ -122,6 +132,16 @@ def filter_noisy_stage1_quotes(
         ):
             dropped += 1
             continue
+        if norm_pools and quote.venue_type == "DEX":
+            v_low = quote.venue_name.strip().lower()
+            c_low = (quote.chain_id or "").strip().lower()
+            p_low = quote.pool_or_pair.strip().lower()
+            pool_keys = {p_low, f"{v_low}:{p_low}"}
+            if c_low:
+                pool_keys.add(f"{v_low}:{c_low}:{p_low}")
+            if pool_keys & norm_pools:
+                dropped += 1
+                continue
         if not math.isfinite(quote.price_usd) or quote.price_usd < min_sane_price_usd:
             dropped += 1
             continue

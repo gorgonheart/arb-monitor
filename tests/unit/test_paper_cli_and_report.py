@@ -57,8 +57,8 @@ def _seed_paper_trades(
                 realized_net_profit_usd=profit,
                 drift_usd=profit - pred_profit,
                 drift_bps=drift_bps,
-                exit_feasible=True if is_win or idx % 3 != 0 else False,
-                exit_infeasible_reason=None if is_win or idx % 3 != 0 else "quote_rate_limited",
+                exit_feasible=True,
+                exit_infeasible_reason=None,
                 win=is_win,
                 legs_json="[]",
             )

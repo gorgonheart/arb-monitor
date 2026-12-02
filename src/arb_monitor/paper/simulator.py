@@ -81,6 +81,9 @@ class PaperDriftSimulator:
         mappings: Sequence[VenueAssetMapping] | None = None,
         security_by_contract: Mapping[tuple[str, str], SecurityReport] | None = None,
         fetch_candidates_fn: Callable[[], Awaitable[list[ExecutionCandidatePacket]]] | None = None,
+        precheck_exit_before_entry: bool = True,
+        max_per_canonical_per_cycle: int | None = 1,
+        require_ai_verdict_for_tier_b: bool = True,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
@@ -106,8 +109,18 @@ class PaperDriftSimulator:
         self._clock = clock
         self._logger = structlog.get_logger().bind(component="paper_drift_simulator")
 
+        self.precheck_exit_before_entry = bool(precheck_exit_before_entry)
+        self.max_per_canonical_per_cycle = (
+            max(1, int(max_per_canonical_per_cycle))
+            if max_per_canonical_per_cycle is not None
+            else None
+        )
+        self.require_ai_verdict_for_tier_b = bool(require_ai_verdict_for_tier_b)
+
         self.in_flight_signatures: set[str] = set()
+        self.in_flight_canonicals: set[str] = set()
         self.last_traded_at: dict[str, datetime] = {}
+        self.precheck_rejected_count: int = 0
         self._semaphore = asyncio.Semaphore(self.max_concurrent_trades)
 
         resolved_mappings = list(mappings) if mappings is not None else self._try_load_mappings()
@@ -463,18 +476,27 @@ class PaperDriftSimulator:
                 )
                 current_amount = out_amt
 
-        realized_v_out_usd = current_amount if exit_feasible else 0.0
-        realized_net_profit_usd = realized_v_out_usd - capital_usd - fixed_cost_usd
         exit_quote_rtt_ms = (
             round(max(0.0, (time.perf_counter() - exit_requote_t0) * 1000.0), 6)
             if ran_exit_requote
             else 0.0
         )
-        realized_net_spread_pct = (
-            realized_net_profit_usd / capital_usd if capital_usd > 0.0 else 0.0
-        )
-        drift_usd = realized_net_profit_usd - predicted_net_profit_usd
-        drift_bps = (realized_net_spread_pct - predicted_net_spread_pct) * 10_000.0
+        if exit_feasible:
+            realized_v_out_usd = current_amount
+            realized_net_profit_usd = realized_v_out_usd - capital_usd - fixed_cost_usd
+            realized_net_spread_pct = (
+                realized_net_profit_usd / capital_usd if capital_usd > 0.0 else 0.0
+            )
+            drift_usd = realized_net_profit_usd - predicted_net_profit_usd
+            drift_bps = (realized_net_spread_pct - predicted_net_spread_pct) * 10_000.0
+        else:
+            # Mark infeasible exits flat to entry capital so raw persisted rows never
+            # inject phantom -100% principal losses into PnL or drift aggregations.
+            realized_v_out_usd = capital_usd
+            realized_net_profit_usd = 0.0
+            realized_net_spread_pct = 0.0
+            drift_usd = 0.0
+            drift_bps = 0.0
         win = bool(exit_feasible and realized_net_profit_usd > 0.0)
 
         record = PaperTradeRecord(
@@ -507,31 +529,92 @@ class PaperDriftSimulator:
         await self.sink.write_trade(record)
         return record
 
+    async def _precheck_exit_legs(
+        self,
+        packet: ExecutionCandidatePacket,
+        now: datetime,
+    ) -> tuple[bool, str | None]:
+        """Verify exit legs are live-quotable at entry size before locking t0 and sleeping."""
+        use_trial = self.capital_mode == "trial" and bool(packet.trial_legs)
+        selected_legs = packet.trial_legs if use_trial else packet.legs
+        capital_usd = (
+            packet.recommended_trial_capital_usd if use_trial else packet.optimal_capital_usd
+        )
+        if capital_usd <= 0.0 and selected_legs:
+            capital_usd = selected_legs[0].in_amount
+        entry_legs, transit_legs, exit_legs = self._split_legs(selected_legs)
+        if not exit_legs:
+            return True, None
+        current_amount = capital_usd
+        for leg in entry_legs:
+            current_amount = leg.expected_out_amount
+        for leg in transit_legs:
+            current_amount = leg.expected_out_amount
+        for leg in exit_legs:
+            out_amt, _, fail_reason = await self._requote_exit_leg(leg, current_amount, now)
+            if fail_reason is not None:
+                return False, fail_reason
+            current_amount = out_amt
+        return True, None
+
     async def _run_guarded_trade(self, packet: ExecutionCandidatePacket) -> PaperTradeRecord:
         try:
             async with self._semaphore:
                 return await self.execute_paper_trade(packet)
         finally:
             self.in_flight_signatures.discard(packet.path_signature)
+            self.in_flight_canonicals.discard(packet.target_canonical_id)
 
     async def poll_and_simulate_once(self, *, max_new_trades: int | None = None) -> list[PaperTradeRecord]:
-        """Poll candidates once, deduplicate in-flight/cooldown signatures, and simulate eligible trades."""
+        """Poll candidates once, enforce AI/canonical/precheck guards, and simulate eligible trades."""
         now = _ensure_utc(self._clock())
-        candidates = await self.fetch_candidates()
+        candidates = sorted(
+            await self.fetch_candidates(),
+            key=lambda p: (-p.actionability_score, p.rank),
+        )
         to_run: list[ExecutionCandidatePacket] = []
+        cycle_canonical_counts: dict[str, int] = {}
 
         for pkt in candidates:
+            if (
+                self.require_ai_verdict_for_tier_b
+                and pkt.handoff_tier == "TIER_B_AI_AUDIT_FIRST"
+                and pkt.ai_verdict != "OPPORTUNITY"
+            ):
+                continue
             sig = pkt.path_signature
             if sig in self.in_flight_signatures:
                 continue
             prev_ts = self.last_traded_at.get(sig)
             if prev_ts is not None and (now - prev_ts).total_seconds() < self.min_repeat_interval_s:
                 continue
+            cid = pkt.target_canonical_id
+            if self.max_per_canonical_per_cycle is not None:
+                if cid in self.in_flight_canonicals:
+                    continue
+                if cycle_canonical_counts.get(cid, 0) >= self.max_per_canonical_per_cycle:
+                    continue
             if len(self.in_flight_signatures) >= self.max_concurrent_trades:
                 break
             if max_new_trades is not None and len(to_run) >= max_new_trades:
                 break
+            if self.precheck_exit_before_entry:
+                precheck_ok, precheck_reason = await self._precheck_exit_legs(pkt, now)
+                if not precheck_ok:
+                    self.precheck_rejected_count += 1
+                    self.last_traded_at[sig] = now
+                    self._logger.info(
+                        "paper_entry_exit_precheck_failed",
+                        candidate_id=pkt.candidate_id,
+                        canonical_id=cid,
+                        path_signature=sig,
+                        reason=precheck_reason,
+                    )
+                    continue
             self.in_flight_signatures.add(sig)
+            if self.max_per_canonical_per_cycle is not None:
+                self.in_flight_canonicals.add(cid)
+                cycle_canonical_counts[cid] = cycle_canonical_counts.get(cid, 0) + 1
             self.last_traded_at[sig] = now
             to_run.append(pkt)
 

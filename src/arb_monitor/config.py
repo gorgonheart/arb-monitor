@@ -95,6 +95,8 @@ class ThresholdsConfig(BaseModel):
     amm_fallback_haircut_bps: int = 50
     symbol_denylist: list[str] = Field(default_factory=list)
     canonical_id_denylist: list[str] = Field(default_factory=list)
+    pool_denylist: list[str] = Field(default_factory=list)
+    max_dex_dislocation_ratio: float = 1.80
     enable_pool_price_stability_guard: bool = True
     pool_stability_window_s: float = 360.0
     pool_stability_reversal_pct: float = 0.20

@@ -45,6 +45,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--min-repeat-interval-s", type=float, default=90.0, help="Cooldown seconds before re-trading the same path_signature (default: 90.0).")
     run_p.add_argument("--max-trades", type=int, default=None, help="Maximum paper trades before exit.")
     run_p.add_argument("--max-duration-hours", type=float, default=None, help="Maximum runtime in hours.")
+    run_p.add_argument("--no-precheck-exit", action="store_true", help="Disable entry-side live exit feasibility precheck.")
+    run_p.add_argument("--max-per-canonical", type=int, default=1, help="Max concurrent/per-cycle trades per canonical_id (default: 1).")
+    run_p.add_argument("--allow-unaudited-tier-b", action="store_true", help="Allow TIER_B_AI_AUDIT_FIRST packets without ai_verdict=OPPORTUNITY.")
 
     rep_p = sub.add_parser(
         "report",
@@ -156,6 +159,9 @@ async def _async_run(args: argparse.Namespace) -> int:
         allowed_tiers=allowed_tiers,
         capital_mode=cap_mode,
         min_repeat_interval_s=args.min_repeat_interval_s,
+        precheck_exit_before_entry=not bool(getattr(args, "no_precheck_exit", False)),
+        max_per_canonical_per_cycle=getattr(args, "max_per_canonical", 1),
+        require_ai_verdict_for_tier_b=not bool(getattr(args, "allow_unaudited_tier_b", False)),
     )
     try:
         records = await sim.run_loop(

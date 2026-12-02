@@ -332,6 +332,7 @@ async def test_paper_simulator_allows_full_max_concurrent_trades_and_uses_capita
     pkts = [
         _make_multihop_packet(cid=f"pkt-{i}", sig=f"sig-{i}", ts=t0).model_copy(
             update={
+                "target_canonical_id": f"tok-{i}",
                 "optimal_capital_usd": 5000.0,
                 # Deliberately mismatched sim_500 spread (10%) vs optimal $5000 profit ($1,000 = 20%)
                 "expected_net_spread_pct": 0.10,
