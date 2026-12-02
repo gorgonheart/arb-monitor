@@ -165,6 +165,7 @@ class WebhookConfig(BaseModel):
     telegram_bot_token: str | None = None
     telegram_chat_id: str | None = None
     feishu_webhook_url: str | None = None
+    wecom_webhook_url: str | None = None
     alert_on_traps: bool = False
     alert_on_uncertain: bool = True
 

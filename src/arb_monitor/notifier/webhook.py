@@ -39,7 +39,14 @@ def is_wecom_robot_url(url: str) -> bool:
 
 
 def card_to_wecom_markdown(payload: dict[str, Any]) -> dict[str, Any]:
-    """Re-encode a Feishu interactive card as a WeCom robot markdown message."""
+    """Re-encode a Feishu interactive card as a WeCom robot markdown message.
+
+    Idempotent: an already-converted WeCom payload is returned unchanged, so the
+    transport-level host sniffing cannot blank out a payload that was built by
+    ``format_wecom_markdown`` (an empty body is answered with errcode 44004).
+    """
+    if payload.get("msgtype") == "markdown":
+        return payload
     card = payload.get("card")
     card = card if isinstance(card, dict) else {}
     header = card.get("header")
@@ -60,6 +67,15 @@ def card_to_wecom_markdown(payload: dict[str, Any]) -> dict[str, Any]:
     body = body.replace("`", "").replace("- [ ] ", "- ")
     content = f"**{title}**\n{body}" if title else body
     return {"msgtype": "markdown", "markdown": {"content": content}}
+
+
+def format_wecom_markdown(
+    candidate: AnomalyCandidate,
+    ai_verdict: str,
+    diligence: AIDiligenceResult | None,
+) -> dict[str, Any]:
+    """Format a candidate alert as a WeCom group-robot markdown payload."""
+    return card_to_wecom_markdown(format_feishu_card(candidate, ai_verdict, diligence))
 
 
 def _failure_reason(response: httpx.Response) -> str | None:
@@ -341,6 +357,11 @@ def format_health_feishu_card(event: HealthAlertEvent) -> dict[str, Any]:
     }
 
 
+def format_health_wecom_markdown(event: HealthAlertEvent) -> dict[str, Any]:
+    """Format an operational health event as a WeCom group-robot markdown payload."""
+    return card_to_wecom_markdown(format_health_feishu_card(event))
+
+
 class WebhookNotifier:
     """Dispatches formatted arbitrage alerts to Telegram and Feishu webhooks."""
 
@@ -365,6 +386,7 @@ class WebhookNotifier:
             self.config.telegram_bot_token,
             self.config.telegram_chat_id,
             self.config.feishu_webhook_url,
+            self.config.wecom_webhook_url,
         ):
             if secret and secret.strip():
                 sanitized = sanitized.replace(secret.strip(), "[REDACTED]")
@@ -455,6 +477,14 @@ class WebhookNotifier:
                     format_feishu_card(candidate, ai_verdict, diligence),
                 )
             )
+        if self.config.wecom_webhook_url and self.config.wecom_webhook_url != self.config.feishu_webhook_url:
+            targets.append(
+                (
+                    "wecom",
+                    self.config.wecom_webhook_url,
+                    format_wecom_markdown(candidate, ai_verdict, diligence),
+                )
+            )
 
         return await self._dispatch_targets(
             targets,
@@ -478,6 +508,14 @@ class WebhookNotifier:
                     "feishu",
                     self.config.feishu_webhook_url,
                     format_health_feishu_card(event),
+                )
+            )
+        if self.config.wecom_webhook_url and self.config.wecom_webhook_url != self.config.feishu_webhook_url:
+            targets.append(
+                (
+                    "wecom",
+                    self.config.wecom_webhook_url,
+                    format_health_wecom_markdown(event),
                 )
             )
 

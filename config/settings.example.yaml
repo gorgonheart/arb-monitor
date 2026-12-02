@@ -197,6 +197,9 @@ webhook:
   telegram_bot_token: null
   telegram_chat_id: null
   feishu_webhook_url: null
+  # WeCom (企业微信) group robot: https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...
+  # env override: ARB_MONITOR__WEBHOOK__WECOM_WEBHOOK_URL
+  wecom_webhook_url: null
   alert_on_traps: false
   alert_on_uncertain: true
 

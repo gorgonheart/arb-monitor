@@ -645,3 +645,30 @@ async def test_webhook_adapts_card_for_wecom_robot_and_rejects_error_envelope() 
             return_value=httpx.Response(200, json={"errcode": 40008, "errmsg": "invalid message type"})
         )
         assert await notifier.dispatch(candidate, "OPPORTUNITY", diligence) == [False]
+
+
+async def test_wecom_webhook_field_sends_markdown_once_when_urls_collide() -> None:
+    """A dedicated wecom_webhook_url posts WeCom markdown and never double-sends."""
+    candidate = _make_candidate()
+    diligence = AIDiligenceResult.model_validate(_sample_diligence_dict("HIGH_CONFIDENCE_OPPORTUNITY"))
+    wecom_url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=dedicated"
+    notifier = WebhookNotifier(
+        WebhookConfig(feishu_webhook_url=wecom_url, wecom_webhook_url=wecom_url)
+    )
+
+    captured: list[dict] = []
+
+    def _capture(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(200, json={"errcode": 0, "errmsg": "ok"})
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post(wecom_url).mock(side_effect=_capture)
+        results = await notifier.dispatch(candidate, "OPPORTUNITY", diligence)
+
+    assert results == [True]
+    assert len(captured) == 1
+    assert captured[0]["msgtype"] == "markdown"
+    # Transport sniffing must not re-convert an already-converted payload; an empty
+    # body is rejected by WeCom with errcode 44004.
+    assert captured[0]["markdown"]["content"].strip()
