@@ -56,4 +56,36 @@ class PaperTradeRecord(BaseModel):
     exit_infeasible_reason: str | None = None
     win: bool
     wallet_status_verified: bool | None = None
+    ai_verdict: str | None = None
+    downsized_from_usd: float | None = None
     legs_json: str
+
+
+DecisionOutcome = Literal[
+    "ADMITTED",
+    "ADMITTED_DOWNSIZED",
+    "REJECTED_AI_VERDICT",
+    "REJECTED_IN_FLIGHT",
+    "REJECTED_COOLDOWN",
+    "REJECTED_CANONICAL_DEDUP",
+    "REJECTED_MAX_CONCURRENT",
+    "REJECTED_EXIT_PRECHECK",
+]
+
+
+class PaperDecisionEvent(BaseModel):
+    """Structured audit event emitted for every candidate evaluated by PaperDriftSimulator."""
+
+    ts: datetime
+    candidate_id: str
+    path_signature: str
+    target_canonical_id: str
+    target_symbol: str
+    handoff_tier: HandoffTier
+    ai_verdict: str
+    capital_mode: Literal["trial", "optimal"]
+    requested_capital_usd: float
+    admitted_capital_usd: float | None = None
+    outcome: DecisionOutcome
+    reason: str | None = None
+    precheck_net_spread_pct: float | None = None

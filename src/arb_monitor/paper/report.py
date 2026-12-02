@@ -11,7 +11,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from arb_monitor.paper.storage import query_paper_trades
+from arb_monitor.paper.storage import query_paper_decisions, query_paper_trades
 
 MIN_M3_TRADES = 30
 
@@ -46,6 +46,9 @@ class PaperDriftReport(BaseModel):
     p10_drift_bps: float
     p90_drift_bps: float = 0.0
     by_route_type: dict[str, dict[str, float | int]] = Field(default_factory=dict)
+    by_ai_verdict: dict[str, dict[str, float | int]] = Field(default_factory=dict)
+    downsized_trades: int = 0
+    decision_funnel: dict[str, int] = Field(default_factory=dict)
     exit_failure_counts: dict[str, int] = Field(default_factory=dict)
     exit_gate: M3ExitGateVerdict
 
@@ -75,6 +78,8 @@ def generate_paper_drift_report(
     base_dir = Path(data_dir)
     df = query_paper_trades(base_dir, hours=hours)
     rows = df.to_dicts()
+    decision_events = query_paper_decisions(base_dir, hours=hours)
+    decision_funnel = dict(sorted(Counter(ev.outcome for ev in decision_events).items()))
 
     total_trades = len(rows)
     if total_trades == 0:
@@ -96,6 +101,9 @@ def generate_paper_drift_report(
             p10_drift_bps=0.0,
             p90_drift_bps=0.0,
             by_route_type={},
+            by_ai_verdict={},
+            downsized_trades=0,
+            decision_funnel=decision_funnel,
             exit_failure_counts={},
             exit_gate=M3ExitGateVerdict(
                 min_trades_ok=False,
@@ -152,6 +160,27 @@ def generate_paper_drift_report(
             "mean_drift_bps": round(r_drift / cnt, 4),
         }
 
+    grouped_ai: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in feasible_rows:
+        verdict = str(r.get("ai_verdict") or "UNKNOWN")
+        grouped_ai[verdict].append(r)
+
+    by_ai_verdict: dict[str, dict[str, float | int]] = {}
+    for verdict, items in sorted(grouped_ai.items()):
+        cnt = len(items)
+        wins = sum(1 for x in items if bool(x.get("win")))
+        r_prof = sum(float(x.get("realized_net_profit_usd") or 0.0) for x in items)
+        r_drift = sum(float(x.get("drift_bps") or 0.0) for x in items)
+        by_ai_verdict[verdict] = {
+            "trades": cnt,
+            "wins": wins,
+            "win_rate": round(wins / cnt, 4),
+            "cumulative_realized_profit_usd": round(r_prof, 4),
+            "mean_realized_profit_usd": round(r_prof / cnt, 4),
+            "mean_drift_bps": round(r_drift / cnt, 4),
+        }
+
+    downsized_trades = sum(1 for r in feasible_rows if r.get("downsized_from_usd") is not None)
     min_trades_ok = feasible_exits >= max(1, int(min_trades))
     positive_expectancy_ok = feasible_exits > 0 and mean_realized_profit_usd > 0.0
     passed = min_trades_ok and positive_expectancy_ok
@@ -176,6 +205,9 @@ def generate_paper_drift_report(
         p10_drift_bps=p10_drift_bps,
         p90_drift_bps=p90_drift_bps,
         by_route_type=by_route_type,
+        by_ai_verdict=by_ai_verdict,
+        downsized_trades=downsized_trades,
+        decision_funnel=decision_funnel,
         exit_failure_counts=dict(failure_counter),
         exit_gate=M3ExitGateVerdict(
             min_trades_ok=min_trades_ok,
@@ -202,6 +234,7 @@ def render_paper_report_markdown(report: PaperDriftReport) -> str:
         f"| Multi-Hop Trades | {report.multihop_trades} |",
         f"| Feasible Exits | {report.feasible_exits} |",
         f"| Infeasible Exits (Excluded from PnL/Drift) | {report.infeasible_exits} |",
+        f"| Downsized Optimal Trades | {report.downsized_trades} |",
         f"| Verified Wallet Trades | {report.verified_wallet_trades} |",
         f"| Unverified Wallet Trades | {report.unverified_wallet_trades} |",
         f"| Win Count / Rate | {report.win_count} ({report.win_rate * 100:.2f}%) |",
@@ -233,6 +266,24 @@ def render_paper_report_markdown(report: PaperDriftReport) -> str:
     else:
         lines.append("_No paper trades recorded yet._")
 
+    if report.by_ai_verdict:
+        lines.extend(
+            [
+                "",
+                "## 2b. Breakdown by AI Verdict",
+                "",
+                "| AI Verdict | Trades | Wins | Win Rate | Cumulative Profit (USD) | Mean Drift (bps) |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for verdict, stats in sorted(report.by_ai_verdict.items()):
+            lines.append(
+                f"| {verdict} | {int(stats['trades'])} | {int(stats['wins'])} | "
+                f"{float(stats['win_rate']) * 100:.2f}% | "
+                f"${float(stats['cumulative_realized_profit_usd']):.4f} | "
+                f"{float(stats['mean_drift_bps']):.2f} |"
+            )
+
     lines.extend(["", "## 3. Exit Failure Attribution & M3 Exit Gate", ""])
     lines.append(
         f"- **Exit Failure Counts**: `{json.dumps(report.exit_failure_counts, sort_keys=True)}`"
@@ -240,5 +291,17 @@ def render_paper_report_markdown(report: PaperDriftReport) -> str:
     lines.append(f"- **Min Trades OK**: `{report.exit_gate.min_trades_ok}`")
     lines.append(f"- **Positive Expectancy OK**: `{report.exit_gate.positive_expectancy_ok}`")
     lines.append(f"- **Exit Gate Passed**: `{report.exit_gate.passed}`")
+    if report.decision_funnel:
+        lines.extend(
+            [
+                "",
+                "## 4. Entry Decision Funnel",
+                "",
+                "| Decision Outcome | Count |",
+                "| :--- | ---: |",
+            ]
+        )
+        for outcome, cnt in sorted(report.decision_funnel.items()):
+            lines.append(f"| {outcome} | {int(cnt)} |")
     lines.append("")
     return "\n".join(lines)

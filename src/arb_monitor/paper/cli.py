@@ -48,6 +48,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--no-precheck-exit", action="store_true", help="Disable entry-side live exit feasibility precheck.")
     run_p.add_argument("--max-per-canonical", type=int, default=1, help="Max concurrent/per-cycle trades per canonical_id (default: 1).")
     run_p.add_argument("--allow-unaudited-tier-b", action="store_true", help="Allow TIER_B_AI_AUDIT_FIRST packets without ai_verdict=OPPORTUNITY.")
+    run_p.add_argument("--no-optimal-downsize", action="store_true", help="Disable dynamic ladder downsizing during optimal-mode exit precheck.")
+    run_p.add_argument("--min-precheck-spread-pct", type=float, default=None, help="Override minimum live precheck net spread for optimal downsizing.")
 
     rep_p = sub.add_parser(
         "report",
@@ -162,6 +164,8 @@ async def _async_run(args: argparse.Namespace) -> int:
         precheck_exit_before_entry=not bool(getattr(args, "no_precheck_exit", False)),
         max_per_canonical_per_cycle=getattr(args, "max_per_canonical", 1),
         require_ai_verdict_for_tier_b=not bool(getattr(args, "allow_unaudited_tier_b", False)),
+        enable_optimal_downsizing=not bool(getattr(args, "no_optimal_downsize", False)),
+        min_precheck_net_spread_pct=getattr(args, "min_precheck_spread_pct", None),
     )
     try:
         records = await sim.run_loop(

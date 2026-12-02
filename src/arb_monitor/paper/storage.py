@@ -17,7 +17,9 @@ import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from arb_monitor.paper.models import PaperTradeRecord
+import structlog
+
+from arb_monitor.paper.models import PaperDecisionEvent, PaperTradeRecord
 from arb_monitor.storage.repository import (
     _list_pruned_parquet_files,
     _missing_field_projection,
@@ -50,6 +52,8 @@ PAPER_TRADES_ARROW_SCHEMA = pa.schema(
         pa.field("exit_infeasible_reason", pa.string(), nullable=True),
         pa.field("win", pa.bool_(), nullable=False),
         pa.field("wallet_status_verified", pa.bool_(), nullable=True),
+        pa.field("ai_verdict", pa.string(), nullable=True),
+        pa.field("downsized_from_usd", pa.float64(), nullable=True),
         pa.field("legs_json", pa.string(), nullable=False),
     ]
 )
@@ -87,6 +91,8 @@ def _record_to_row(record: PaperTradeRecord) -> dict[str, Any]:
         "exit_infeasible_reason": record.exit_infeasible_reason,
         "win": bool(record.win),
         "wallet_status_verified": record.wallet_status_verified,
+        "ai_verdict": record.ai_verdict,
+        "downsized_from_usd": record.downsized_from_usd,
         "legs_json": record.legs_json,
     }
 
@@ -180,3 +186,46 @@ def query_paper_trades(base_dir: Path, *, hours: float | None = None) -> pl.Data
         ).pl()
     finally:
         conn.close()
+
+
+def append_paper_decision(base_dir: Path, event: PaperDecisionEvent) -> None:
+    """Append one structured PaperDecisionEvent JSON line to <base_dir>/paper_decisions.jsonl."""
+    try:
+        out_dir = Path(base_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        path = out_dir / "paper_decisions.jsonl"
+        line = event.model_dump_json() + "\n"
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+    except Exception as exc:
+        structlog.get_logger().warning("paper_decision_log_write_failed", error=str(exc))
+
+
+def query_paper_decisions(
+    base_dir: Path,
+    *,
+    hours: float = 168.0,
+    now_ts: datetime | None = None,
+) -> list[PaperDecisionEvent]:
+    """Load PaperDecisionEvent rows within the trailing window from paper_decisions.jsonl."""
+    path = Path(base_dir) / "paper_decisions.jsonl"
+    if not path.exists():
+        return []
+    anchor = _normalize_utc(now_ts) if now_ts is not None else datetime.now(timezone.utc)
+    cutoff = anchor - timedelta(hours=max(0.0, float(hours)))
+    events: list[PaperDecisionEvent] = []
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    ev = PaperDecisionEvent.model_validate_json(line)
+                except Exception:
+                    continue
+                if _normalize_utc(ev.ts) >= cutoff:
+                    events.append(ev)
+    except Exception:
+        return []
+    return events

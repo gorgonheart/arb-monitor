@@ -29,8 +29,13 @@ from arb_monitor.models.handoff import (
     ExecutionLegSpec,
     HandoffCycleSnapshot,
 )
-from arb_monitor.paper.models import PaperTradeLegEval, PaperTradeRecord
-from arb_monitor.paper.storage import PaperTradeSink
+from arb_monitor.paper.models import (
+    DecisionOutcome,
+    PaperDecisionEvent,
+    PaperTradeLegEval,
+    PaperTradeRecord,
+)
+from arb_monitor.paper.storage import PaperTradeSink, append_paper_decision
 
 _SETTLEMENT_KINDS = frozenset(
     {"ONCHAIN_WITHDRAW", "ONCHAIN_DEPOSIT", "ONCHAIN_TRANSFER", "CROSSCHAIN_BRIDGE"}
@@ -84,6 +89,8 @@ class PaperDriftSimulator:
         precheck_exit_before_entry: bool = True,
         max_per_canonical_per_cycle: int | None = 1,
         require_ai_verdict_for_tier_b: bool = True,
+        enable_optimal_downsizing: bool = True,
+        min_precheck_net_spread_pct: float | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
@@ -117,10 +124,18 @@ class PaperDriftSimulator:
         )
         self.require_ai_verdict_for_tier_b = bool(require_ai_verdict_for_tier_b)
 
+        self.enable_optimal_downsizing = bool(enable_optimal_downsizing)
+        self.min_precheck_net_spread_pct = (
+            float(min_precheck_net_spread_pct)
+            if min_precheck_net_spread_pct is not None
+            else float(settings.thresholds.marginal_capacity_spread_pct)
+        )
+
         self.in_flight_signatures: set[str] = set()
         self.in_flight_canonicals: set[str] = set()
         self.last_traded_at: dict[str, datetime] = {}
         self.precheck_rejected_count: int = 0
+        self.downsized_count: int = 0
         self._semaphore = asyncio.Semaphore(self.max_concurrent_trades)
 
         resolved_mappings = list(mappings) if mappings is not None else self._try_load_mappings()
@@ -318,18 +333,34 @@ class PaperDriftSimulator:
 
         return 0.0, 0.0, f"unsupported_leg_kind:{leg.kind}"
 
-    async def execute_paper_trade(self, packet: ExecutionCandidatePacket) -> PaperTradeRecord:
+    async def execute_paper_trade(
+        self,
+        packet: ExecutionCandidatePacket,
+        *,
+        override_capital_usd: float | None = None,
+        override_legs: Sequence[ExecutionLegSpec] | None = None,
+        downsized_from_usd: float | None = None,
+    ) -> PaperTradeRecord:
         """Lock t0 entry/transit legs, sleep transit duration, requote exit legs, and persist."""
         t0_ts = _ensure_utc(self._clock())
         use_trial = self.capital_mode == "trial" and bool(packet.trial_legs)
-        selected_legs = packet.trial_legs if use_trial else packet.legs
-        capital_usd = (
-            packet.recommended_trial_capital_usd if use_trial else packet.optimal_capital_usd
-        )
+        if override_legs is not None:
+            selected_legs = list(override_legs)
+        else:
+            selected_legs = packet.trial_legs if use_trial else packet.legs
+        if override_capital_usd is not None and override_capital_usd > 0.0:
+            capital_usd = float(override_capital_usd)
+        else:
+            capital_usd = (
+                packet.recommended_trial_capital_usd if use_trial else packet.optimal_capital_usd
+            )
         if capital_usd <= 0.0 and selected_legs:
             capital_usd = selected_legs[0].in_amount
 
-        if not use_trial or not selected_legs or abs(capital_usd - packet.optimal_capital_usd) < 1e-6:
+        if (
+            override_capital_usd is None
+            and (not use_trial or not selected_legs or abs(capital_usd - packet.optimal_capital_usd) < 1e-6)
+        ):
             predicted_net_profit_usd = packet.expected_net_profit_usd
             predicted_net_spread_pct = (
                 predicted_net_profit_usd / capital_usd
@@ -342,7 +373,7 @@ class PaperDriftSimulator:
                 for leg in selected_legs
                 if leg.kind not in ("CEX_SPOT_BUY", "CEX_SPOT_SELL")
             )
-            pred_v_out = selected_legs[-1].expected_out_amount
+            pred_v_out = selected_legs[-1].expected_out_amount if selected_legs else capital_usd
             predicted_net_profit_usd = pred_v_out - capital_usd - pred_fixed
             predicted_net_spread_pct = (
                 predicted_net_profit_usd / capital_usd if capital_usd > 0.0 else 0.0
@@ -524,17 +555,14 @@ class PaperDriftSimulator:
             exit_infeasible_reason=exit_infeasible_reason,
             win=win,
             wallet_status_verified=bool(packet.wallet_status_verified),
+            ai_verdict=packet.ai_verdict,
+            downsized_from_usd=downsized_from_usd,
             legs_json=json.dumps([e.model_dump(mode="json") for e in leg_evals]),
         )
         await self.sink.write_trade(record)
         return record
 
-    async def _precheck_exit_legs(
-        self,
-        packet: ExecutionCandidatePacket,
-        now: datetime,
-    ) -> tuple[bool, str | None]:
-        """Verify exit legs are live-quotable at entry size before locking t0 and sleeping."""
+    def _requested_capital_usd(self, packet: ExecutionCandidatePacket) -> float:
         use_trial = self.capital_mode == "trial" and bool(packet.trial_legs)
         selected_legs = packet.trial_legs if use_trial else packet.legs
         capital_usd = (
@@ -542,25 +570,188 @@ class PaperDriftSimulator:
         )
         if capital_usd <= 0.0 and selected_legs:
             capital_usd = selected_legs[0].in_amount
-        entry_legs, transit_legs, exit_legs = self._split_legs(selected_legs)
-        if not exit_legs:
-            return True, None
-        current_amount = capital_usd
-        for leg in entry_legs:
-            current_amount = leg.expected_out_amount
-        for leg in transit_legs:
-            current_amount = leg.expected_out_amount
-        for leg in exit_legs:
-            out_amt, _, fail_reason = await self._requote_exit_leg(leg, current_amount, now)
-            if fail_reason is not None:
-                return False, fail_reason
-            current_amount = out_amt
-        return True, None
+        return float(capital_usd)
 
-    async def _run_guarded_trade(self, packet: ExecutionCandidatePacket) -> PaperTradeRecord:
+    def _resolve_downsize_ladder(
+        self,
+        packet: ExecutionCandidatePacket,
+        requested_capital_usd: float,
+    ) -> list[float]:
+        sizes: list[float] = [requested_capital_usd]
+        if self.capital_mode == "optimal" and self.enable_optimal_downsizing:
+            extras: list[float] = []
+            if packet.capacity is not None:
+                for sim in packet.capacity.simulations:
+                    if sim.feasible and 0.0 < sim.capital_usd < requested_capital_usd - 1e-6:
+                        extras.append(float(sim.capital_usd))
+            for ladder_cap in self.settings.thresholds.ladder_sizes_usd:
+                if 0.0 < ladder_cap < requested_capital_usd - 1e-6:
+                    extras.append(float(ladder_cap))
+            if 0.0 < packet.recommended_trial_capital_usd < requested_capital_usd - 1e-6:
+                extras.append(float(packet.recommended_trial_capital_usd))
+            for cap in sorted(extras, reverse=True):
+                if all(abs(cap - existing) > 1e-6 for existing in sizes):
+                    sizes.append(cap)
+        return sizes
+
+    @staticmethod
+    def _scale_legs_for_capital(
+        packet: ExecutionCandidatePacket,
+        target_capital_usd: float,
+    ) -> list[ExecutionLegSpec]:
+        if (
+            packet.trial_legs
+            and abs(target_capital_usd - packet.recommended_trial_capital_usd) <= 1e-6
+        ):
+            return list(packet.trial_legs)
+        if packet.legs and abs(target_capital_usd - packet.optimal_capital_usd) <= 1e-6:
+            return list(packet.legs)
+        base_legs = packet.legs if packet.legs else packet.trial_legs
+        if not base_legs:
+            return []
+        base_cap = base_legs[0].in_amount if base_legs[0].in_amount > 0.0 else packet.optimal_capital_usd
+        if base_cap <= 0.0:
+            return list(base_legs)
+        scale = target_capital_usd / base_cap
+        scaled: list[ExecutionLegSpec] = []
+        for leg in base_legs:
+            fee_usd = (
+                leg.fee_usd * scale
+                if leg.kind in ("CEX_SPOT_BUY", "CEX_SPOT_SELL")
+                else leg.fee_usd
+            )
+            scaled.append(
+                leg.model_copy(
+                    update={
+                        "in_amount": leg.in_amount * scale,
+                        "expected_out_amount": leg.expected_out_amount * scale,
+                        "min_out_amount": leg.min_out_amount * scale,
+                        "fee_usd": fee_usd,
+                    }
+                )
+            )
+        return scaled
+
+    async def _precheck_and_size_entry(
+        self,
+        packet: ExecutionCandidatePacket,
+        now: datetime,
+    ) -> tuple[bool, float | None, list[ExecutionLegSpec] | None, float | None, str | None]:
+        """Verify live exit feasibility and (for optimal mode) downsize on thin-pool slippage backlash."""
+        requested_cap = self._requested_capital_usd(packet)
+        ladder = self._resolve_downsize_ladder(packet, requested_cap)
+        last_reason: str | None = None
+        last_spread: float | None = None
+
+        for idx, candidate_cap in enumerate(ladder):
+            legs = self._scale_legs_for_capital(packet, candidate_cap)
+            entry_legs, transit_legs, exit_legs = self._split_legs(legs)
+            if not exit_legs:
+                return True, candidate_cap, legs, None, None
+
+            fixed_cost_usd = 0.0
+            current_amount = candidate_cap
+            for leg in entry_legs:
+                current_amount = leg.expected_out_amount
+                if leg.kind not in ("CEX_SPOT_BUY", "CEX_SPOT_SELL"):
+                    fixed_cost_usd += leg.fee_usd
+            for leg in transit_legs:
+                current_amount = leg.expected_out_amount
+                if leg.kind not in ("CEX_SPOT_BUY", "CEX_SPOT_SELL"):
+                    fixed_cost_usd += leg.fee_usd
+
+            leg_failed = False
+            for leg in exit_legs:
+                out_amt, leg_fixed_fee, fail_reason = await self._requote_exit_leg(
+                    leg, current_amount, now
+                )
+                if fail_reason is not None:
+                    last_reason = fail_reason
+                    leg_failed = True
+                    break
+                fixed_cost_usd += leg_fixed_fee
+                current_amount = out_amt
+
+            if leg_failed:
+                continue
+
+            eff_entry_cap = (
+                entry_legs[0].in_amount
+                if (entry_legs and entry_legs[0].in_amount > 0.0)
+                else candidate_cap
+            )
+            live_net_profit = current_amount - eff_entry_cap - fixed_cost_usd
+            live_net_spread = live_net_profit / eff_entry_cap if eff_entry_cap > 0.0 else 0.0
+            last_spread = live_net_spread
+
+            if (
+                self.capital_mode == "optimal"
+                and self.enable_optimal_downsizing
+                and live_net_spread < self.min_precheck_net_spread_pct
+            ):
+                last_reason = "precheck_spread_below_marginal"
+                continue
+
+            return True, candidate_cap, legs, live_net_spread, None
+
+        return False, None, None, last_spread, last_reason
+
+    def _record_decision(
+        self,
+        *,
+        now: datetime,
+        packet: ExecutionCandidatePacket,
+        requested_capital_usd: float,
+        outcome: DecisionOutcome,
+        admitted_capital_usd: float | None = None,
+        reason: str | None = None,
+        precheck_net_spread_pct: float | None = None,
+    ) -> None:
+        event = PaperDecisionEvent(
+            ts=now,
+            candidate_id=packet.candidate_id,
+            path_signature=packet.path_signature,
+            target_canonical_id=packet.target_canonical_id,
+            target_symbol=packet.target_symbol,
+            handoff_tier=packet.handoff_tier,
+            ai_verdict=packet.ai_verdict,
+            capital_mode=self.capital_mode,
+            requested_capital_usd=requested_capital_usd,
+            admitted_capital_usd=admitted_capital_usd,
+            outcome=outcome,
+            reason=reason,
+            precheck_net_spread_pct=precheck_net_spread_pct,
+        )
+        append_paper_decision(self.sink.base_dir, event)
+        self._logger.info(
+            "paper_entry_decision",
+            outcome=outcome,
+            candidate_id=packet.candidate_id,
+            canonical_id=packet.target_canonical_id,
+            symbol=packet.target_symbol,
+            tier=packet.handoff_tier,
+            ai_verdict=packet.ai_verdict,
+            requested_capital_usd=requested_capital_usd,
+            admitted_capital_usd=admitted_capital_usd,
+            reason=reason,
+        )
+
+    async def _run_guarded_trade(
+        self,
+        packet: ExecutionCandidatePacket,
+        *,
+        override_capital_usd: float | None = None,
+        override_legs: Sequence[ExecutionLegSpec] | None = None,
+        downsized_from_usd: float | None = None,
+    ) -> PaperTradeRecord:
         try:
             async with self._semaphore:
-                return await self.execute_paper_trade(packet)
+                return await self.execute_paper_trade(
+                    packet,
+                    override_capital_usd=override_capital_usd,
+                    override_legs=override_legs,
+                    downsized_from_usd=downsized_from_usd,
+                )
         finally:
             self.in_flight_signatures.discard(packet.path_signature)
             self.in_flight_canonicals.discard(packet.target_canonical_id)
@@ -572,57 +763,124 @@ class PaperDriftSimulator:
             await self.fetch_candidates(),
             key=lambda p: (-p.actionability_score, p.rank),
         )
-        to_run: list[ExecutionCandidatePacket] = []
+        to_run: list[tuple[ExecutionCandidatePacket, float | None, list[ExecutionLegSpec] | None, float | None]] = []
         cycle_canonical_counts: dict[str, int] = {}
 
         for pkt in candidates:
+            req_cap = self._requested_capital_usd(pkt)
             if (
                 self.require_ai_verdict_for_tier_b
                 and pkt.handoff_tier == "TIER_B_AI_AUDIT_FIRST"
                 and pkt.ai_verdict != "OPPORTUNITY"
             ):
+                self._record_decision(
+                    now=now,
+                    packet=pkt,
+                    requested_capital_usd=req_cap,
+                    outcome="REJECTED_AI_VERDICT",
+                    reason=f"tier_b_ai_verdict:{pkt.ai_verdict}",
+                )
                 continue
             sig = pkt.path_signature
             if sig in self.in_flight_signatures:
+                self._record_decision(
+                    now=now,
+                    packet=pkt,
+                    requested_capital_usd=req_cap,
+                    outcome="REJECTED_IN_FLIGHT",
+                    reason="path_in_flight",
+                )
                 continue
             prev_ts = self.last_traded_at.get(sig)
             if prev_ts is not None and (now - prev_ts).total_seconds() < self.min_repeat_interval_s:
+                self._record_decision(
+                    now=now,
+                    packet=pkt,
+                    requested_capital_usd=req_cap,
+                    outcome="REJECTED_COOLDOWN",
+                    reason="repeat_cooldown",
+                )
                 continue
             cid = pkt.target_canonical_id
             if self.max_per_canonical_per_cycle is not None:
-                if cid in self.in_flight_canonicals:
-                    continue
-                if cycle_canonical_counts.get(cid, 0) >= self.max_per_canonical_per_cycle:
-                    continue
-            if len(self.in_flight_signatures) >= self.max_concurrent_trades:
-                break
-            if max_new_trades is not None and len(to_run) >= max_new_trades:
-                break
-            if self.precheck_exit_before_entry:
-                precheck_ok, precheck_reason = await self._precheck_exit_legs(pkt, now)
-                if not precheck_ok:
-                    self.precheck_rejected_count += 1
-                    self.last_traded_at[sig] = now
-                    self._logger.info(
-                        "paper_entry_exit_precheck_failed",
-                        candidate_id=pkt.candidate_id,
-                        canonical_id=cid,
-                        path_signature=sig,
-                        reason=precheck_reason,
+                if cid in self.in_flight_canonicals or (
+                    cycle_canonical_counts.get(cid, 0) >= self.max_per_canonical_per_cycle
+                ):
+                    self._record_decision(
+                        now=now,
+                        packet=pkt,
+                        requested_capital_usd=req_cap,
+                        outcome="REJECTED_CANONICAL_DEDUP",
+                        reason="per_canonical_cap",
                     )
                     continue
+            if len(self.in_flight_signatures) >= self.max_concurrent_trades or (
+                max_new_trades is not None and len(to_run) >= max_new_trades
+            ):
+                self._record_decision(
+                    now=now,
+                    packet=pkt,
+                    requested_capital_usd=req_cap,
+                    outcome="REJECTED_MAX_CONCURRENT",
+                    reason="concurrency_cap",
+                )
+                continue
+
+            override_cap: float | None = None
+            override_legs: list[ExecutionLegSpec] | None = None
+            downsized_from: float | None = None
+            precheck_spread: float | None = None
+            if self.precheck_exit_before_entry:
+                ok, admitted_cap, admitted_legs, precheck_spread, precheck_reason = (
+                    await self._precheck_and_size_entry(pkt, now)
+                )
+                if not ok:
+                    self.precheck_rejected_count += 1
+                    self.last_traded_at[sig] = now
+                    self._record_decision(
+                        now=now,
+                        packet=pkt,
+                        requested_capital_usd=req_cap,
+                        outcome="REJECTED_EXIT_PRECHECK",
+                        reason=precheck_reason,
+                        precheck_net_spread_pct=precheck_spread,
+                    )
+                    continue
+                if admitted_cap is not None and admitted_cap < req_cap - 1e-6:
+                    override_cap = admitted_cap
+                    override_legs = admitted_legs
+                    downsized_from = req_cap
+                    self.downsized_count += 1
+
             self.in_flight_signatures.add(sig)
             if self.max_per_canonical_per_cycle is not None:
                 self.in_flight_canonicals.add(cid)
                 cycle_canonical_counts[cid] = cycle_canonical_counts.get(cid, 0) + 1
             self.last_traded_at[sig] = now
-            to_run.append(pkt)
+            admitted_final_cap = override_cap if override_cap is not None else req_cap
+            self._record_decision(
+                now=now,
+                packet=pkt,
+                requested_capital_usd=req_cap,
+                admitted_capital_usd=admitted_final_cap,
+                outcome="ADMITTED_DOWNSIZED" if downsized_from is not None else "ADMITTED",
+                precheck_net_spread_pct=precheck_spread,
+            )
+            to_run.append((pkt, override_cap, override_legs, downsized_from))
 
         if not to_run:
             return []
 
         results = await asyncio.gather(
-            *(self._run_guarded_trade(pkt) for pkt in to_run),
+            *(
+                self._run_guarded_trade(
+                    pkt,
+                    override_capital_usd=ocap,
+                    override_legs=olegs,
+                    downsized_from_usd=dfrom,
+                )
+                for pkt, ocap, olegs, dfrom in to_run
+            ),
             return_exceptions=True,
         )
         records: list[PaperTradeRecord] = []
