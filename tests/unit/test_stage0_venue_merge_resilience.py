@@ -237,3 +237,62 @@ async def test_total_stage0_rebuild_failure_marks_fallback_stale_and_schedules_r
     assert pipeline._mapping_retry_after == t2 + timedelta(minutes=15)
     freshness2 = json.loads((tmp_path / "mapping" / "mapping_freshness.json").read_text(encoding="utf-8"))
     assert freshness2["stale_venues"] == ["binance", "gate"]
+
+
+@pytest.mark.asyncio
+async def test_refresh_mappings_uses_freshness_ts_not_incremental_parquet_mtime(
+    tmp_path: Path,
+) -> None:
+    from arb_monitor.mapping import save_mapping_parquet
+
+    b_row = _cex_map("binance", "tok-a", "TOKA", "0x1111111111111111111111111111111111111111")
+    g_row = _cex_map("gate", "tok-g", "TOKG", "0x2222222222222222222222222222222222222222")
+    fresh_row = _cex_map("gate", "tok-new", "NEWG", "0x3333333333333333333333333333333333333333")
+
+    t0 = datetime(2026, 12, 2, 0, 0, tzinfo=timezone.utc)
+    t1 = t0 + timedelta(hours=25)
+    # Full rebuild occurred at t0, but incremental wallet refresh rewrote parquet at t1 (fresh mtime).
+    mapping_path = tmp_path / "mapping" / "asset_mapping.parquet"
+    save_mapping_parquet([b_row, g_row], mapping_path)
+    write_mapping_freshness(tmp_path / "mapping" / "mapping_freshness.json", [], t0)
+
+    calls = {"n": 0}
+
+    async def _fetcher() -> list[VenueAssetMapping]:
+        calls["n"] += 1
+        return [b_row, g_row, fresh_row]
+
+    pipeline = _make_pipeline(tmp_path, _fetcher)
+    loaded = await pipeline.refresh_mappings_if_due(t1)
+
+    assert calls["n"] == 1
+    assert any(m.canonical_id == "tok-new" for m in loaded)
+
+
+@pytest.mark.asyncio
+async def test_refresh_mappings_forces_rebuild_when_newly_enabled_cex_missing_from_cache(
+    tmp_path: Path,
+) -> None:
+    from arb_monitor.mapping import save_mapping_parquet
+
+    b_row = _cex_map("binance", "tok-a", "TOKA", "0x1111111111111111111111111111111111111111")
+    g_row = _cex_map("gate", "tok-g", "TOKG", "0x2222222222222222222222222222222222222222")
+
+    t0 = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
+    t1 = t0 + timedelta(hours=1)
+    # Cache is within 24h TTL, but only contains binance while settings now enable gate as well.
+    mapping_path = tmp_path / "mapping" / "asset_mapping.parquet"
+    save_mapping_parquet([b_row], mapping_path)
+    write_mapping_freshness(tmp_path / "mapping" / "mapping_freshness.json", [], t0)
+
+    calls = {"n": 0}
+
+    async def _fetcher() -> list[VenueAssetMapping]:
+        calls["n"] += 1
+        return [b_row, g_row]
+
+    pipeline = _make_pipeline(tmp_path, _fetcher)
+    loaded = await pipeline.refresh_mappings_if_due(t1)
+
+    assert calls["n"] == 1
+    assert {m.venue_name for m in loaded} == {"binance", "gate"}

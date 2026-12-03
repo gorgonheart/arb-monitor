@@ -193,6 +193,28 @@ def write_mapping_freshness(
     os.replace(tmp_path, target)
 
 
+def read_mapping_freshness(path: Path) -> tuple[list[str], datetime | None]:
+    """Read stale CEX venues and full-rebuild timestamp from mapping_freshness.json."""
+    target = Path(path)
+    if not target.exists():
+        return [], None
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return [], None
+        stale_raw = raw.get("stale_venues")
+        stale = (
+            sorted({str(v).strip().lower() for v in stale_raw if v and str(v).strip()})
+            if isinstance(stale_raw, list)
+            else []
+        )
+        ts_raw = raw.get("ts")
+        parsed_ts = _ensure_utc(datetime.fromisoformat(ts_raw)) if isinstance(ts_raw, str) and ts_raw.strip() else None
+        return stale, parsed_ts
+    except Exception:
+        return [], None
+
+
 def _derive_quote_usd_rate(
     pair_symbol: str,
     collector_rates: dict[str, float] | None = None,
@@ -780,21 +802,31 @@ class MonitorPipeline:
             if not retry_due and (ts - self._last_mapping_refresh) < ttl:
                 return self.mappings
 
+        enabled_cex_ids = {
+            c.id for c in self.settings.cexs if c.enabled and c.venue_class == "CEX"
+        }
+
         if not force and not self.mappings and self.mapping_path.exists():
-            mtime = datetime.fromtimestamp(self.mapping_path.stat().st_mtime, tz=timezone.utc)
-            if (ts - mtime) < ttl:
-                self.mappings = load_mapping_parquet(self.mapping_path)
-                self._last_mapping_refresh = mtime
-                return self.mappings
+            freshness_path = self.mapping_path.parent / "mapping_freshness.json"
+            _, freshness_ts = read_mapping_freshness(freshness_path)
+            cache_ts = (
+                freshness_ts
+                if freshness_ts is not None
+                else datetime.fromtimestamp(self.mapping_path.stat().st_mtime, tz=timezone.utc)
+            )
+            if (ts - cache_ts) < ttl:
+                cached = load_mapping_parquet(self.mapping_path)
+                cached_cex_ids = {m.venue_name for m in cached if m.venue_type == "CEX"}
+                if enabled_cex_ids.issubset(cached_cex_ids):
+                    self.mappings = cached
+                    self._last_mapping_refresh = cache_ts
+                    return self.mappings
 
         previous = (
             list(self.mappings)
             if self.mappings
             else (load_mapping_parquet(self.mapping_path) if self.mapping_path.exists() else [])
         )
-        enabled_cex_ids = {
-            c.id for c in self.settings.cexs if c.enabled and c.venue_class == "CEX"
-        }
         rebuild_succeeded = False
         try:
             mappings = (
