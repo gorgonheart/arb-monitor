@@ -34,6 +34,8 @@ def _to_execution_legs(leg_results: Sequence[SimulatedLegResult]) -> list[Execut
             out_asset=leg.out_asset,
             in_contract=leg.in_contract,
             out_contract=leg.out_contract,
+            in_decimals=leg.in_decimals,
+            out_decimals=leg.out_decimals,
             in_amount=leg.in_amount,
             expected_out_amount=leg.out_amount,
             min_out_amount=leg.min_out_amount,

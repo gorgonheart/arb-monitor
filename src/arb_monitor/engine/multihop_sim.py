@@ -418,6 +418,8 @@ def simulate_multihop_path(
                 out_asset=leg.out_symbol,
                 in_contract=leg.in_contract,
                 out_contract=leg.out_contract,
+                in_decimals=leg.in_decimals,
+                out_decimals=leg.out_decimals,
                 in_amount=current_amount,
                 out_amount=out_amount,
                 min_out_amount=min_out_amount,

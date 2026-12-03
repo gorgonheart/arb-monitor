@@ -54,6 +54,8 @@ class ExecutionLegSpec(BaseModel):
     out_asset: str
     in_contract: str | None = None
     out_contract: str | None = None
+    in_decimals: int | None = None
+    out_decimals: int | None = None
     in_amount: float
     expected_out_amount: float
     min_out_amount: float

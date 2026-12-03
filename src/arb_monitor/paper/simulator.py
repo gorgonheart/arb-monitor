@@ -92,6 +92,8 @@ class PaperDriftSimulator:
         enable_optimal_downsizing: bool = True,
         min_precheck_net_spread_pct: float | None = None,
         idle_heartbeat_minutes: float = 30.0,
+        exit_unit_mismatch_min_ratio: float = 0.5,
+        exit_unit_mismatch_max_ratio: float = 1.5,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
@@ -136,6 +138,10 @@ class PaperDriftSimulator:
         self.in_flight_canonicals: set[str] = set()
         self.last_traded_at: dict[str, datetime] = {}
         self.idle_heartbeat_minutes = max(0.0, float(idle_heartbeat_minutes))
+        self.exit_unit_mismatch_min_ratio = max(0.0, float(exit_unit_mismatch_min_ratio))
+        self.exit_unit_mismatch_max_ratio = max(
+            self.exit_unit_mismatch_min_ratio, float(exit_unit_mismatch_max_ratio)
+        )
         self.precheck_rejected_count: int = 0
         self.downsized_count: int = 0
         self._semaphore = asyncio.Semaphore(self.max_concurrent_trades)
@@ -238,6 +244,22 @@ class PaperDriftSimulator:
         exit_legs = list(legs[transit_end:])
         return entry_legs, transit_legs, exit_legs
 
+    def _check_exit_unit_mismatch(
+        self,
+        leg: ExecutionLegSpec,
+        current_amount: float,
+        realized_out: float,
+    ) -> str | None:
+        if leg.in_amount <= 0.0 or leg.expected_out_amount <= 0.0 or current_amount <= 0.0:
+            return None
+        expected_out = leg.expected_out_amount * (current_amount / leg.in_amount)
+        if expected_out <= 0.0:
+            return None
+        ratio = realized_out / expected_out
+        if ratio < self.exit_unit_mismatch_min_ratio or ratio > self.exit_unit_mismatch_max_ratio:
+            return "EXIT_UNIT_MISMATCH"
+        return None
+
     async def _requote_exit_leg(
         self,
         leg: ExecutionLegSpec,
@@ -280,6 +302,9 @@ class PaperDriftSimulator:
                 if gross_out is None or gross_out <= 0.0:
                     return 0.0, 0.0, "insufficient_buy_liquidity"
             realized_out = gross_out * (1.0 - cex.cfg.taker_fee)
+            mismatch = self._check_exit_unit_mismatch(leg, current_amount, realized_out)
+            if mismatch is not None:
+                return 0.0, 0.0, mismatch
             return realized_out, 0.0, None
 
         if leg.kind == "DEX_SWAP":
@@ -287,8 +312,16 @@ class PaperDriftSimulator:
             chain_info = self.chain_registry.get_chain(chain_id)
             if chain_info is None or not leg.in_contract or not leg.out_contract:
                 return 0.0, 0.0, "insufficient_dex_liquidity"
-            in_dec = self._resolve_token_decimals(chain_id, leg.in_contract, leg.in_asset)
-            out_dec = self._resolve_token_decimals(chain_id, leg.out_contract, leg.out_asset)
+            in_dec = (
+                leg.in_decimals
+                if leg.in_decimals is not None
+                else self._resolve_token_decimals(chain_id, leg.in_contract, leg.in_asset)
+            )
+            out_dec = (
+                leg.out_decimals
+                if leg.out_decimals is not None
+                else self._resolve_token_decimals(chain_id, leg.out_contract, leg.out_asset)
+            )
             side: Literal["BUY", "SELL"] = (
                 "SELL" if leg.out_asset.strip().upper() in _USD_STABLE_SYMBOLS else "BUY"
             )
@@ -327,6 +360,9 @@ class PaperDriftSimulator:
                 else 0.0
             )
             realized_out = tier.amount_out * (1.0 - extra_fee) * (1.0 - buy_tax) * (1.0 - sell_tax)
+            mismatch = self._check_exit_unit_mismatch(leg, current_amount, realized_out)
+            if mismatch is not None:
+                return 0.0, 0.0, mismatch
             gas_usd = tier.gas_cost_usd if tier.gas_cost_usd > 0.0 else leg.fee_usd
             return realized_out, gas_usd, None
 

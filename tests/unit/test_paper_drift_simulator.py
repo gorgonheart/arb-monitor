@@ -251,11 +251,10 @@ async def test_paper_simulator_deduplicates_inflight_and_cooldown_routes(
     async def fake_sleep(_sec: float) -> None:
         return None
 
-    def _handler(request: httpx.Request) -> httpx.Response:
-        amt = int(request.url.params["amountIn"])
+    def _handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
-            json={"code": 0, "data": {"routeSummary": {"amountOut": str(amt * 2), "gasUsd": "0.1"}}},
+            json={"code": 0, "data": {"routeSummary": {"amountOut": "120000000", "gasUsd": "0.1"}}},
         )
 
     pkt = _make_multihop_packet(ts=t0)
@@ -711,11 +710,10 @@ async def test_paper_simulator_records_unverified_wallet_status_for_aster_packet
     async def fake_sleep(_sec: float) -> None:
         return None
 
-    def _handler(request: httpx.Request) -> httpx.Response:
-        amt = int(request.url.params["amountIn"])
+    def _handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
-            json={"code": 0, "data": {"routeSummary": {"amountOut": str(amt * 2), "gasUsd": "0.1"}}},
+            json={"code": 0, "data": {"routeSummary": {"amountOut": "120000000", "gasUsd": "0.1"}}},
         )
 
     pkt = _make_multihop_packet(ts=t0).model_copy(
@@ -746,3 +744,160 @@ async def test_paper_simulator_records_unverified_wallet_status_for_aster_packet
         await dex_quote.close()
 
     assert rec.wallet_status_verified is False
+
+
+@pytest.mark.asyncio
+async def test_paper_exit_requote_prefers_leg_decimals_over_stale_mapping(
+    tmp_path: Path,
+) -> None:
+    t0 = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
+    seen_amount_in: list[int] = []
+
+    async def fake_sleep(_sec: float) -> None:
+        return None
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        amt_in = int(request.url.params["amountIn"])
+        seen_amount_in.append(amt_in)
+        return httpx.Response(
+            200,
+            json={"code": 0, "data": {"routeSummary": {"amountOut": "120000000", "gasUsd": "0.2"}}},
+        )
+
+    base_pkt = _make_multihop_packet(ts=t0)
+    updated_legs = list(base_pkt.legs)
+    updated_legs[2] = updated_legs[2].model_copy(update={"in_decimals": 9, "out_decimals": 6})
+    pkt = base_pkt.model_copy(update={"legs": updated_legs, "trial_legs": updated_legs})
+
+    # Stale mapping claims 18 decimals for TOK_ADDR (mirrors GRAM 18 vs 9 mismatch).
+    stale_mapping = [
+        VenueAssetMapping(
+            canonical_id="tok",
+            venue_type="DEX",
+            venue_name="uniswap",
+            venue_symbol="TOK",
+            base_symbol="TOK",
+            chain_id="eip155:1",
+            contract_address=TOK_ADDR,
+            decimals=18,
+        )
+    ]
+
+    dex_quote = DexQuoteCollector(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
+        owns_client=True,
+        rate_limit_rps=100.0,
+        max_retries=0,
+        enable_kyberswap=True,
+    )
+    sim = PaperDriftSimulator(
+        settings=AppSettings(),
+        chain_registry=CHAIN_REGISTRY,
+        cex_collectors={},
+        dex_quote=dex_quote,
+        sink=PaperTradeSink(tmp_path),
+        mappings=stale_mapping,
+        sleep_fn=fake_sleep,
+        clock=lambda: t0,
+    )
+    try:
+        rec = await sim.execute_paper_trade(pkt)
+    finally:
+        await dex_quote.close()
+
+    assert seen_amount_in == [int(round(98.9 * (10**9)))]
+    assert rec.exit_feasible is True
+    assert rec.exit_infeasible_reason is None
+    assert rec.realized_v_out_usd == pytest.approx(120.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("amount_out_raw", ["1200000000", "1"])
+async def test_paper_exit_unit_mismatch_blocks_10x_and_1e9_explosions_flat_accounting(
+    tmp_path: Path,
+    amount_out_raw: str,
+) -> None:
+    t0 = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
+
+    async def fake_sleep(_sec: float) -> None:
+        return None
+
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"code": 0, "data": {"routeSummary": {"amountOut": amount_out_raw, "gasUsd": "0.2"}}},
+        )
+
+    pkt = _make_multihop_packet(ts=t0)
+    dex_quote = DexQuoteCollector(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
+        owns_client=True,
+        rate_limit_rps=100.0,
+        max_retries=0,
+        enable_kyberswap=True,
+    )
+    sim = PaperDriftSimulator(
+        settings=AppSettings(),
+        chain_registry=CHAIN_REGISTRY,
+        cex_collectors={},
+        dex_quote=dex_quote,
+        sink=PaperTradeSink(tmp_path),
+        sleep_fn=fake_sleep,
+        clock=lambda: t0,
+    )
+    try:
+        ok, _, _, _, precheck_reason = await sim._precheck_and_size_entry(pkt, t0)
+        rec = await sim.execute_paper_trade(pkt)
+    finally:
+        await dex_quote.close()
+
+    assert ok is False
+    assert precheck_reason == "EXIT_UNIT_MISMATCH"
+    assert rec.exit_feasible is False
+    assert rec.exit_infeasible_reason == "EXIT_UNIT_MISMATCH"
+    assert rec.realized_v_out_usd == pytest.approx(rec.capital_usd)
+    assert rec.realized_net_profit_usd == 0.0
+    assert rec.drift_bps == 0.0
+
+
+@pytest.mark.asyncio
+async def test_paper_exit_allows_normal_transit_drift_within_unit_mismatch_bounds(
+    tmp_path: Path,
+) -> None:
+    t0 = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
+
+    async def fake_sleep(_sec: float) -> None:
+        return None
+
+    # 90.0 USDT vs 120.0 expected = 0.75x (within 0.5x–1.5x legitimate drift bound)
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"code": 0, "data": {"routeSummary": {"amountOut": "90000000", "gasUsd": "0.2"}}},
+        )
+
+    pkt = _make_multihop_packet(ts=t0)
+    dex_quote = DexQuoteCollector(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
+        owns_client=True,
+        rate_limit_rps=100.0,
+        max_retries=0,
+        enable_kyberswap=True,
+    )
+    sim = PaperDriftSimulator(
+        settings=AppSettings(),
+        chain_registry=CHAIN_REGISTRY,
+        cex_collectors={},
+        dex_quote=dex_quote,
+        sink=PaperTradeSink(tmp_path),
+        sleep_fn=fake_sleep,
+        clock=lambda: t0,
+    )
+    try:
+        rec = await sim.execute_paper_trade(pkt)
+    finally:
+        await dex_quote.close()
+
+    assert rec.exit_feasible is True
+    assert rec.exit_infeasible_reason is None
+    assert rec.realized_v_out_usd == pytest.approx(90.0)
