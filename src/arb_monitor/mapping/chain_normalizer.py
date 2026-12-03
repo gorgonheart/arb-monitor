@@ -121,7 +121,19 @@ class ChainRegistry:
         stripped = raw_network.strip().upper()
         if stripped in self._exact_map:
             return self._exact_map[stripped]
-        return self._collapsed_map.get(_canonical_alias_key(raw_network))
+        collapsed_hit = self._collapsed_map.get(_canonical_alias_key(raw_network))
+        if collapsed_hit is not None:
+            return collapsed_hit
+        # OKX fetch_currencies emits <COIN>-<CHAIN> labels (e.g. APE-ERC20, USDT-TRC20,
+        # USDC-Solana, UNI-Arbitrum One). Retry alias lookup on the suffix after the first '-'.
+        if "-" in stripped:
+            _, suffix = stripped.split("-", 1)
+            suffix = suffix.strip()
+            if suffix:
+                if suffix in self._exact_map:
+                    return self._exact_map[suffix]
+                return self._collapsed_map.get(_canonical_alias_key(suffix))
+        return None
 
     def get_chain(self, chain_id: str) -> ChainInfo | None:
         """Look up ChainInfo by canonical CAIP-2 chain_id."""

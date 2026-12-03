@@ -13,7 +13,7 @@ cexs:
   - id: "okx"
     ccxt_id: "okx"
     coingecko_exchange_id: "okex"
-    enabled: false
+    enabled: true
     taker_fee: 0.001
     rate_limit_rps: 5.0
     timeout_s: 20.0

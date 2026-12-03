@@ -77,6 +77,24 @@ class RawLifiToken(BaseModel):
     coin_key: str | None = None
 
 
+def _is_full_contract_address(chain_id: str, address: str) -> bool:
+    """Reject truncated suffixes such as OKX 6-char ctAddr so CoinGecko/LI.FI backfill stays intact."""
+    cleaned = address.strip()
+    if chain_id.startswith("eip155:"):
+        if len(cleaned) != 42 or not cleaned.lower().startswith("0x"):
+            return False
+        try:
+            int(cleaned[2:], 16)
+            return True
+        except ValueError:
+            return False
+    if chain_id.startswith("tron:"):
+        return cleaned.startswith("T") and len(cleaned) == 34
+    if chain_id.startswith("solana:"):
+        return 32 <= len(cleaned) <= 44
+    return len(cleaned) >= 20
+
+
 def _extract_contract_address(
     chain_id: str, net_info: dict[str, Any], info: dict[str, Any]
 ) -> str | None:
@@ -84,7 +102,9 @@ def _extract_contract_address(
         for key in _CONTRACT_KEYS:
             raw = container.get(key)
             if isinstance(raw, str) and raw.strip():
-                return normalize_contract_address(chain_id, raw)
+                normalized = normalize_contract_address(chain_id, raw)
+                if _is_full_contract_address(chain_id, normalized):
+                    return normalized
     return None
 
 
@@ -162,6 +182,7 @@ def parse_ccxt_currencies(
                 (
                     net_info.get("fee"),
                     entry.get("fee"),
+                    info.get("minFee"),
                     info.get("wdFee"),
                     info.get("withdrawFee"),
                 )

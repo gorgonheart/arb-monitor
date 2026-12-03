@@ -234,6 +234,7 @@ class CEXCollector(AbstractBaseCollector):
                         for cand in (
                             net_info.get("fee"),
                             entry.get("fee"),
+                            info.get("minFee"),
                             info.get("wdFee"),
                             info.get("withdrawFee"),
                         ):
