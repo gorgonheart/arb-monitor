@@ -191,12 +191,16 @@ async def run_preflight(
             settings.webhook.feishu_webhook_url
             and settings.webhook.feishu_webhook_url.strip()
         )
+        or (
+            settings.webhook.wecom_webhook_url
+            and settings.webhook.wecom_webhook_url.strip()
+        )
     )
 
     if settings.llm.enabled and not llm_ready:
         warnings.append("LLM is enabled in config but ARB_MONITOR__LLM__API_KEY is not set.")
     if not webhook_ready:
-        warnings.append("No Telegram or Feishu webhook credentials configured.")
+        warnings.append("No Telegram, Feishu, or WeCom webhook credentials configured.")
 
     if resolved_routes:
         redacted_routes = {

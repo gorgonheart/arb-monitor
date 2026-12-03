@@ -117,6 +117,19 @@ async def test_preflight_offline_never_leaks_secrets(monkeypatch) -> None:
     assert "super-secret-abc" not in dumped
 
 
+@pytest.mark.asyncio
+async def test_preflight_marks_webhook_ready_when_wecom_configured() -> None:
+    settings = AppSettings.from_yaml(CONFIG_PATH)
+    settings.webhook.telegram_bot_token = None
+    settings.webhook.telegram_chat_id = None
+    settings.webhook.feishu_webhook_url = None
+    settings.webhook.wecom_webhook_url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test-wecom"
+
+    report = await run_preflight(settings, config_path=CONFIG_PATH, offline=True)
+    assert report.webhook_ready is True
+    assert not any("webhook" in w.lower() for w in report.warnings)
+
+
 def test_shadow_run_report_cold_start_empty_dir(tmp_path: Path) -> None:
     report = generate_shadow_run_report(tmp_path, hours=72.0)
     assert isinstance(report, ShadowRunReport)
