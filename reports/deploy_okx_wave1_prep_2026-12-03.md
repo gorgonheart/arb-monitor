@@ -310,3 +310,52 @@ step3 EXIT_REQUOTED uniswap: in 0.991985 GRAM, predicted_out 691.96 USDC, realiz
    pm2 restart arb-monitor-validation arb-paper-trial arb-paper-optimal --update-env && pm2 save
    ```
    - 24h 后以 `diagnostics.report --data-dir data/validation --hours 24 --max-regular-p95-s 90 --required-cex-venues binance,okx` 与 `paper report --data-dir data/validation --hours 24 --min-trades 1` 联合签收。
+
+---
+
+## 11. `6dd67c8` 线上部署验收与 Phase 2 根因加固（`c3ccc6f..87ef463`）
+
+### 11.1 `6dd67c8` 线上部署与预检验收（`43.173.122.28`）
+
+- **备份与受保护文件**：服务器备份 `~/backups/arb-monitor-code-20261203-221815.tar.gz`（1.5 MB）；`config/settings.yaml`、`config/settings.validation.yaml`、`config/chain_registry.yaml`、`.env` 同步前后 `md5` 完全一致，`data/` 未触碰。
+- **三道门禁全绿**：
+
+| 门禁 | 结果 |
+| --- | --- |
+| `pytest` | **251 passed**（84s） |
+| `black_swan --json` | **9/9 PASS** |
+| `preflight --strict` | **EXIT=0**，`webhook_ready=True`（WeCom 判定口径修复生效） |
+
+- **污染行隔离实况（两处偏差已处理）**：
+  1. **路径纠偏**：实际 paper 数据按 PM2 `--data-dir` 分置于 `data/validation/paper_trial/` 与 `data/validation/paper_optimal/`（不存在 `data/validation/timeseries/paper_trades/`）；签核 `paper report` 必须分别指向这两个子目录。
+  2. **范围扩展**：并入 `XSTRC` 后共隔离 **24 行**（存至 `data/validation/quarantine/paper_trades_unit_mismatch_2026-12-03/`，可还原备份 `~/backups/paper_trades_dt_2026-12-03_20261203-223401/`），合法 `GRAM` 成交（`08:33:46`、`10:11:43` 及另 9 笔，ratio `1.02–1.12`）全部保留，残留比例异常 0 行：
+
+| 分区 | 保留 | 隔离 | 干净净 PnL |
+| --- | :---: | :---: | :---: |
+| `paper_trial` | 31 | 19 | **+$1,342.10** |
+| `paper_optimal` | 36 | 5 | **+$12,764.25** |
+
+- **干净观察窗与暴露风险**：
+  - 三进程 online、无崩溃重启、`pm2 save` 已固化；干净窗口起点 **`2026-12-03T14:34:40Z`**（22:34:40 CST），已建一次性自动化于 **`2026-12-04 22:40 CST`** 产出三份签核报告（monitor + `paper_trial` + `paper_optimal`）。
+  - **风险 ①（p95 门禁）**：2h 冒烟窗 `regular p95 = 132.2s`（门禁 `90s`，`exit_gate_passed=False`；p50 `49.3s`、0 错误周期、429=4），相对此前 4.3h 窗的 `83.9s` 波动较大。
+  - **风险 ②（decimals 源头）**：虽然 `ec8bb42` 的 `0.5x–1.5x` `EXIT_UNIT_MISMATCH` 守卫可防 PnL 污染，但上游 `asset_mapping` 默认 18 位精度与未消费聚合器权威精度的问题尚未在源头消除。
+
+### 11.2 Phase 2 根因加固提交清单（`main`：`c3ccc6f..87ef463`）
+
+针对上述 2 项线上风险、OKX vs Binance 3 对异常映射及 `paper report` 路径踩坑，已完成 Phase 2 全部 4 项 TDD 加固并提交至 `main`：
+
+| Commit | 任务 | 变更摘要 | 涉及文件 |
+| --- | --- | --- | --- |
+| `c3ccc6f` | Plan | 登记 `6dd67c8` 线上验收结论与 Phase 2 TDD 计划及完成状态 | `docs/superpowers/plans/2026-12-03-arb-monitor-okx-wave1-post-launch-hardening.md` |
+| `3ec1d75` | Task 5 & 6（P0） | `DexQuoteCollector` 提取并缓存 LI.FI 权威 `action.fromToken.decimals` / `action.toToken.decimals`（`get_verified_decimals`），`from_decimals` 不一致时单次有界重报，`DexQuoteLadder` 暴露 `resolved_from_decimals`/`resolved_to_decimals`；`PaperDriftSimulator` 优先消费 `get_verified_decimals()`；新增 `AggregatorsConfig.kyberswap_disabled_chains`（可按链跳过 IP 封禁的 `eip155:1` 直走 LI.FI）并在 `stage_timings_s` 补齐 `other_s` 覆盖完整周期耗时 | `src/arb_monitor/models/market.py`, `src/arb_monitor/collectors/dex_quote.py`, `src/arb_monitor/paper/simulator.py`, `src/arb_monitor/config.py`, `src/arb_monitor/pipeline.py`, `config/profiles/validation.example.yaml`, `tests/unit/test_multisource_dex_quotes_and_amm_fallback.py`, `tests/unit/test_paper_drift_simulator.py`, `tests/unit/test_edge_cache_ttl_and_timings.py` |
+| `7b7f7aa` | Task 5 & 7（P0/P1） | `sources.py`/`builder.py` 将默认精度改为按链区分（Solana `9`、Tron `6`、EVM `18`），保留 OKX 截断 `ctAddr` 至 `contract_suffix` 并在 CoinGecko 回退时拒绝后缀不匹配的合约；`chain_normalizer.py` 支持 `1M`/`1K`/`10K`/`100K` 乘数前缀（修复 `1MBABYDOGE` 且不误伤 `1INCH`）；`sanity_guard.py` 新增 `1_000_000` 拆分因子与 `CEX_CEX_FALSE_MAPPING_SUSPECT`（拦截 `>= 2.0x` 未验证或拆分倍数假映射，不伤 `S6` 28% 黑天鹅） | `src/arb_monitor/mapping/sources.py`, `src/arb_monitor/mapping/builder.py`, `src/arb_monitor/mapping/chain_normalizer.py`, `src/arb_monitor/engine/sanity_guard.py`, `tests/unit/test_models_and_chain_normalizer.py`, `tests/unit/test_mapping_builder.py`, `tests/unit/test_dynamic_mapping_and_sanity_guard.py` |
+| `87ef463` | Task 8（P2） | `paper/cli.py` 透传 `kyberswap_disabled_chains`，并在 `paper report --data-dir` 缺少 `timeseries/paper_trades` 但存在 `paper_trial/` 或 `paper_optimal/` 子目录时向 `stderr` 输出明确提示 | `src/arb_monitor/paper/cli.py`, `tests/unit/test_paper_cli_and_report.py` |
+
+### 11.3 Phase 2 本地全量验证结果
+
+| 验证项 | 覆盖范围 | 结果 |
+| --- | --- | --- |
+| 全量 pytest（46 个测试文件） | 单元测试 43 文件（254）+ 集成测试 3 文件（7） | **261 passed, 0 failed** |
+| 黑天鹅回放 CLI | `python -m arb_monitor.diagnostics.black_swan --json` | **9/9 PASS**（S1–S9，exit 0） |
+
+> 后续发布决策：当前 `6dd67c8` 干净窗口运行至 **`2026-12-04 22:40 CST`**。窗口签核完成后（或若窗口内 p95 持续超 `90s` 需要立即止血），可将 `87ef463` 滚动上线并在 `config/settings.validation.yaml` 启用 `aggregators.kyberswap_disabled_chains: ["eip155:1"]`。
