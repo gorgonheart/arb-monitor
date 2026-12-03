@@ -3742,7 +3742,7 @@ class MonitorPipeline:
                         )
                         rendered_cards.append(rendered_card)
                         outcomes = await self.webhook_notifier.dispatch(
-                            anomaly_cand, ai_verdict, ai_diligence
+                            anomaly_cand, ai_verdict, ai_diligence, packet=packet
                         )
                         if any(outcomes):
                             alerts_dispatched += 1

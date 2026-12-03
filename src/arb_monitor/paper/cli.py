@@ -57,6 +57,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     rep_p.add_argument("--data-dir", default="data", help="Base data directory (default: data).")
     rep_p.add_argument("--hours", type=float, default=168.0, help="Trailing window in hours (default: 168).")
+    rep_p.add_argument("--since", default=None, help="Explicit ISO-8601 window start timestamp (overrides --hours).")
+    rep_p.add_argument("--anchor-mode", choices=("now", "latest_trade"), default="now", help="Window anchor mode (default: now).")
     rep_p.add_argument("--min-trades", type=int, default=MIN_M3_TRADES, help="Minimum trades for M3 gate.")
     rep_p.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON report.")
     rep_p.add_argument("--output", default=None, help="Optional Markdown output path.")
@@ -186,10 +188,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     if args.command == "report":
+        from datetime import datetime as _dt
+        since_dt = _dt.fromisoformat(args.since) if getattr(args, "since", None) else None
         report = generate_paper_drift_report(
             Path(args.data_dir),
             hours=args.hours,
             min_trades=args.min_trades,
+            since_ts=since_dt,
+            anchor_mode=getattr(args, "anchor_mode", "now"),
         )
         md = render_paper_report_markdown(report)
         if args.output:

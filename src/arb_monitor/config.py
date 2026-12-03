@@ -168,6 +168,7 @@ class WebhookConfig(BaseModel):
     wecom_webhook_url: str | None = None
     alert_on_traps: bool = False
     alert_on_uncertain: bool = True
+    env_label: str | None = None
 
 
 class SchedulerConfig(BaseModel):

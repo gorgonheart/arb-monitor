@@ -11,7 +11,7 @@ import httpx
 import structlog
 
 from arb_monitor.config import WebhookConfig
-from arb_monitor.models import AIDiligenceResult, AnomalyCandidate
+from arb_monitor.models import AIDiligenceResult, AnomalyCandidate, ExecutionCandidatePacket
 from arb_monitor.ops.health import HealthAlertEvent
 
 _SHARED_SSL_CONTEXT: ssl.SSLContext | None = None
@@ -69,13 +69,143 @@ def card_to_wecom_markdown(payload: dict[str, Any]) -> dict[str, Any]:
     return {"msgtype": "markdown", "markdown": {"content": content}}
 
 
+def _format_price_usd(price: float) -> str:
+    if price <= 0.0:
+        return "$0"
+    if price >= 100.0:
+        return f"${price:,.2f}"
+    if price >= 1.0:
+        return f"${price:,.4f}".rstrip("0").rstrip(".")
+    return f"${price:.6f}".rstrip("0").rstrip(".")
+
+
+def _describe_decay_trend(slope_10m: float) -> str:
+    if slope_10m <= -0.01:
+        return "价差快速收口"
+    if slope_10m <= -0.002:
+        return "价差温和收口"
+    if slope_10m >= 0.005:
+        return "价差仍在扩大"
+    return "价差相对稳定"
+
+
+def _truncate_utf8(text: str, max_bytes: int = 3950) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    suffix = "\n> <font color=\"comment\">（内容过长已截断）</font>"
+    budget = max_bytes - len(suffix.encode("utf-8"))
+    trimmed = encoded[: max(0, budget)].decode("utf-8", errors="ignore").rstrip()
+    return trimmed + suffix
+
+
 def format_wecom_markdown(
     candidate: AnomalyCandidate,
     ai_verdict: str,
     diligence: AIDiligenceResult | None,
+    *,
+    packet: ExecutionCandidatePacket | None = None,
+    env_label: str | None = None,
 ) -> dict[str, Any]:
-    """Format a candidate alert as a WeCom group-robot markdown payload."""
-    return card_to_wecom_markdown(format_feishu_card(candidate, ai_verdict, diligence))
+    """Format a decision-first Chinese 3-color WeCom group-robot markdown card (no backticks)."""
+    raw = candidate.raw_candidate
+    cap = candidate.capacity
+    stab = candidate.stability
+    sec = candidate.security
+
+    env_prefix = f"[{env_label.strip()}] " if env_label and env_label.strip() else ""
+    net_pct = candidate.trigger_net_spread_pct * 100.0
+    raw_pct = raw.raw_spread_pct * 100.0
+
+    if ai_verdict == "OPPORTUNITY":
+        badge, verdict_cn, color = "🟢", "套利机会", "info"
+        action_hint = "AI 判定可关注"
+    elif ai_verdict == "TRAP":
+        badge, verdict_cn, color = "🔴", "高危陷阱（勿操作）", "warning"
+        action_hint = "AI 判定为陷阱，禁止入场"
+    else:
+        badge, verdict_cn, color = "🟡", "待人工复核", "warning"
+        action_hint = "AI 存疑或未完成审计，需人工核实"
+
+    tier_text = ""
+    if packet is not None:
+        tier_short = (
+            "TIER_A 试单档"
+            if packet.handoff_tier == "TIER_A_TRIAL_EXEC"
+            else ("TIER_B 审计档" if packet.handoff_tier == "TIER_B_AI_AUDIT_FIRST" else packet.handoff_tier)
+        )
+        tier_text = f" · {tier_short}（{packet.actionability_score:.1f}分）· 建议试单 ${packet.recommended_trial_capital_usd:,.0f}"
+
+    buy_px = raw.buy_quote.ask_usd or raw.buy_quote.price_usd
+    sell_px = raw.sell_quote.bid_usd or raw.sell_quote.price_usd
+    buy_label = f"{raw.buy_quote.venue_name} ({_format_price_usd(buy_px)})"
+    sell_label = f"{raw.sell_quote.venue_name} ({_format_price_usd(sell_px)})"
+    route_desc = packet.path_summary if (packet is not None and packet.path_summary) else f"{buy_label} -> {sell_label}"
+    duration_text = (
+        f"｜预计总耗时 **{packet.estimated_total_duration_s} 秒**"
+        if (packet is not None and packet.estimated_total_duration_s > 0)
+        else ""
+    )
+
+    buy_vol, sell_vol = stab.bilateral_turnover_15m_usd
+    turnover_warn = ' <font color="warning">（卖侧成交偏低）</font>' if stab.low_sell_turnover_warning else ""
+    wallet_text = (
+        '<font color="info">充提状态已验证</font>'
+        if candidate.wallet_status_verified
+        else '<font color="warning">充提状态未验证（需人工核实）</font>'
+    )
+
+    if sec is None:
+        sec_text = '<font color="comment">GoPlus 未返回</font>'
+    else:
+        flags = "、".join(sec.risk_flags) if sec.risk_flags else "无高危风险"
+        sec_color = "warning" if sec.risk_flags else "info"
+        sec_text = (
+            f'<font color="{sec_color}">{flags}</font>'
+            f"（买税 {sec.buy_tax * 100:.1f}% / 卖税 {sec.sell_tax * 100:.1f}% / 转账税 {sec.effective_transfer_tax * 100:.1f}%）"
+        )
+
+    lines = [
+        f"### {badge} {env_prefix}{verdict_cn}｜{raw.symbol} 净价差 +{net_pct:.2f}%",
+        f'> **动作建议**：<font color="{color}">{action_hint}{tier_text}</font>',
+        "",
+        "**一、交易路径与收益**",
+        f"- **买卖参考**：{buy_label} 买入 -> {sell_label} 卖出",
+        f"- **完整路径**：{route_desc}",
+        f"- **路由类型**：{raw.route_type}{duration_text}",
+        f"- **最优规模**：**${cap.optimal_size_usd:,.0f}**｜预计单笔净利 **+${cap.max_single_profit_usd:,.2f}**（毛价差 {raw_pct:.2f}%）",
+        "",
+        "**二、稳定性与安全**",
+        f"- **持续性**：已连续出现 **{stab.consecutive_duration_min} 分钟**（{_describe_decay_trend(stab.decay_slope_10m)}，10m斜率 {stab.decay_slope_10m:+.4f}）",
+        f"- **15m 成交额**：买侧 ${buy_vol:,.0f} / 卖侧 ${sell_vol:,.0f}{turnover_warn}",
+        f"- **通道与合约**：{wallet_text}｜{sec_text}",
+        "",
+    ]
+
+    if diligence is None:
+        lines.extend(
+            [
+                "**三、AI 尽调与人工核查清单**",
+                '- **AI 结论**：<font color="warning">本次未返回自动尽调结果，请人工核实充提通道与盘口深度</font>',
+                "- 1. 核对买方交易所提币与卖方交易所充值是否正常开放",
+                "- 2. 查看实时盘口深度与近 15 分钟真实成交",
+            ]
+        )
+    else:
+        red_flags = "、".join(diligence.red_flags) if diligence.red_flags else "无"
+        lines.extend(
+            [
+                f"**三、AI 尽调（风险 {diligence.risk_score}/10）与人工核查清单**",
+                f"- **核心判断**：{diligence.evidence_summary}",
+                f"- **归因 / 风险项**：{diligence.root_cause_category}｜建议上限 ${diligence.recommended_max_capital_usd:,.0f}｜红旗：{red_flags}",
+            ]
+        )
+        checklist = diligence.verification_checklist_for_human or ["提交前再次核实双边充提与滑点"]
+        for idx, item in enumerate(checklist[:5], start=1):
+            lines.append(f"- {idx}. {item}")
+
+    content = _truncate_utf8("\n".join(lines).replace("`", ""))
+    return {"msgtype": "markdown", "markdown": {"content": content}}
 
 
 def _failure_reason(response: httpx.Response) -> str | None:
@@ -357,9 +487,27 @@ def format_health_feishu_card(event: HealthAlertEvent) -> dict[str, Any]:
     }
 
 
-def format_health_wecom_markdown(event: HealthAlertEvent) -> dict[str, Any]:
-    """Format an operational health event as a WeCom group-robot markdown payload."""
-    return card_to_wecom_markdown(format_health_feishu_card(event))
+def format_health_wecom_markdown(
+    event: HealthAlertEvent,
+    *,
+    env_label: str | None = None,
+) -> dict[str, Any]:
+    """Format an operational health event as a localized 3-color WeCom markdown payload."""
+    env_prefix = f"[{env_label.strip()}] " if env_label and env_label.strip() else ""
+    if event.severity == "CRITICAL":
+        badge, color = "🔴", "warning"
+    elif event.severity == "WARNING":
+        badge, color = "🟡", "warning"
+    else:
+        badge, color = "🟢", "info"
+    lines = [
+        f"### {badge} {env_prefix}系统运维告警｜{event.title}",
+        f'> **级别**：<font color="{color}">{event.severity}</font>｜**事件码**：{event.code}',
+        f"- **时间 (UTC)**：{event.ts.isoformat()}",
+        f"- **详情**：{event.detail}",
+    ]
+    content = _truncate_utf8("\n".join(lines).replace("`", ""))
+    return {"msgtype": "markdown", "markdown": {"content": content}}
 
 
 class WebhookNotifier:
@@ -454,6 +602,8 @@ class WebhookNotifier:
         candidate: AnomalyCandidate,
         ai_verdict: str,
         diligence: AIDiligenceResult | None,
+        *,
+        packet: ExecutionCandidatePacket | None = None,
     ) -> list[bool]:
         """Dispatch alerts to configured webhooks, returning per-channel success booleans."""
         if not self.should_notify(ai_verdict):
@@ -470,19 +620,29 @@ class WebhookNotifier:
             targets.append(("telegram", tg_url, tg_payload))
 
         if self.config.feishu_webhook_url:
-            targets.append(
-                (
-                    "feishu",
-                    self.config.feishu_webhook_url,
-                    format_feishu_card(candidate, ai_verdict, diligence),
+            if is_wecom_robot_url(self.config.feishu_webhook_url):
+                feishu_payload = format_wecom_markdown(
+                    candidate,
+                    ai_verdict,
+                    diligence,
+                    packet=packet,
+                    env_label=self.config.env_label,
                 )
-            )
+            else:
+                feishu_payload = format_feishu_card(candidate, ai_verdict, diligence)
+            targets.append(("feishu", self.config.feishu_webhook_url, feishu_payload))
         if self.config.wecom_webhook_url and self.config.wecom_webhook_url != self.config.feishu_webhook_url:
             targets.append(
                 (
                     "wecom",
                     self.config.wecom_webhook_url,
-                    format_wecom_markdown(candidate, ai_verdict, diligence),
+                    format_wecom_markdown(
+                        candidate,
+                        ai_verdict,
+                        diligence,
+                        packet=packet,
+                        env_label=self.config.env_label,
+                    ),
                 )
             )
 
@@ -515,7 +675,7 @@ class WebhookNotifier:
                 (
                     "wecom",
                     self.config.wecom_webhook_url,
-                    format_health_wecom_markdown(event),
+                    format_health_wecom_markdown(event, env_label=self.config.env_label),
                 )
             )
 

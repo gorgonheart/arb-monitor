@@ -91,6 +91,7 @@ class PaperDriftSimulator:
         require_ai_verdict_for_tier_b: bool = True,
         enable_optimal_downsizing: bool = True,
         min_precheck_net_spread_pct: float | None = None,
+        idle_heartbeat_minutes: float = 30.0,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
@@ -134,6 +135,7 @@ class PaperDriftSimulator:
         self.in_flight_signatures: set[str] = set()
         self.in_flight_canonicals: set[str] = set()
         self.last_traded_at: dict[str, datetime] = {}
+        self.idle_heartbeat_minutes = max(0.0, float(idle_heartbeat_minutes))
         self.precheck_rejected_count: int = 0
         self.downsized_count: int = 0
         self._semaphore = asyncio.Semaphore(self.max_concurrent_trades)
@@ -897,26 +899,53 @@ class PaperDriftSimulator:
         poll_interval_s: float = 10.0,
         max_trades: int | None = None,
         max_duration_hours: float | None = None,
+        max_polls: int | None = None,
     ) -> list[PaperTradeRecord]:
-        """Continuously poll and run paper trades until max_trades or max_duration_hours."""
+        """Continuously poll and run paper trades until max_trades, max_polls, or max_duration_hours."""
         start_mono = time.monotonic()
         max_dur_s = (max_duration_hours * 3600.0) if (max_duration_hours and max_duration_hours > 0) else None
         all_records: list[PaperTradeRecord] = []
+        last_activity_ts = _ensure_utc(self._clock())
+        last_heartbeat_ts = last_activity_ts
+        polls_done = 0
 
         while True:
             remaining = (max_trades - len(all_records)) if max_trades is not None else None
             if remaining is not None and remaining <= 0:
+                break
+            if max_polls is not None and polls_done >= max_polls:
                 break
             if max_dur_s is not None and (time.monotonic() - start_mono) >= max_dur_s:
                 break
 
             try:
                 batch = await self.poll_and_simulate_once(max_new_trades=remaining)
-                all_records.extend(batch)
+                polls_done += 1
+                now_ts = _ensure_utc(self._clock())
+                if batch:
+                    all_records.extend(batch)
+                    last_activity_ts = now_ts
+                    last_heartbeat_ts = now_ts
+                elif self.idle_heartbeat_minutes > 0.0:
+                    idle_min = (now_ts - last_activity_ts).total_seconds() / 60.0
+                    since_hb_min = (now_ts - last_heartbeat_ts).total_seconds() / 60.0
+                    if idle_min >= self.idle_heartbeat_minutes and since_hb_min >= self.idle_heartbeat_minutes:
+                        self._logger.info(
+                            "paper_idle_heartbeat",
+                            capital_mode=self.capital_mode,
+                            idle_minutes=round(idle_min, 1),
+                            total_trades=len(all_records),
+                            precheck_rejected_count=self.precheck_rejected_count,
+                            downsized_count=self.downsized_count,
+                        )
+                        last_heartbeat_ts = now_ts
             except Exception as exc:
+                polls_done += 1
                 self._logger.warning("paper_poll_failed", error=str(exc))
 
             if max_trades is not None and len(all_records) >= max_trades:
+                break
+            if max_polls is not None and polls_done >= max_polls:
                 break
             if max_dur_s is not None and (time.monotonic() - start_mono) >= max_dur_s:
                 break

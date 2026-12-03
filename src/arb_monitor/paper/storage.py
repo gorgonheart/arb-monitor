@@ -135,20 +135,39 @@ class PaperTradeSink:
             return self.write_records([record])
 
 
-def query_paper_trades(base_dir: Path, *, hours: float | None = None) -> pl.DataFrame:
-    """Query Hive-partitioned paper_trades via DuckDB ordered by t0_ts ASC."""
+def query_paper_trades(
+    base_dir: Path,
+    *,
+    hours: float | None = None,
+    now_ts: datetime | None = None,
+    since_ts: datetime | None = None,
+    anchor_mode: str = "now",
+) -> pl.DataFrame:
+    """Query Hive-partitioned paper_trades via DuckDB ordered by t0_ts ASC.
+
+    Defaults to anchoring ``hours`` against ``now_ts`` (current UTC time) so idle
+    supply droughts never silently pull older historical trades into the window.
+    """
     table_dir = Path(base_dir) / "timeseries" / "paper_trades"
+    anchor_now = _normalize_utc(now_ts) if now_ts is not None else datetime.now(timezone.utc)
+    norm_since = _normalize_utc(since_ts) if since_ts is not None else None
+
     min_dt: date | None = None
-    if hours is not None and hours > 0.0 and table_dir.exists():
-        dates: list[date] = []
-        for entry in table_dir.iterdir():
-            if entry.is_dir() and entry.name.startswith("dt="):
-                try:
-                    dates.append(date.fromisoformat(entry.name[3:]))
-                except ValueError:
-                    continue
-        if dates:
-            min_dt = max(dates) - timedelta(days=math.ceil(hours / 24.0) + 1)
+    if norm_since is not None:
+        min_dt = (norm_since - timedelta(days=1)).date()
+    elif hours is not None and hours > 0.0 and table_dir.exists():
+        if anchor_mode == "latest_trade":
+            dates: list[date] = []
+            for entry in table_dir.iterdir():
+                if entry.is_dir() and entry.name.startswith("dt="):
+                    try:
+                        dates.append(date.fromisoformat(entry.name[3:]))
+                    except ValueError:
+                        continue
+            if dates:
+                min_dt = max(dates) - timedelta(days=math.ceil(hours / 24.0) + 1)
+        else:
+            min_dt = (anchor_now - timedelta(hours=hours) - timedelta(days=1)).date()
 
     parquet_files = _list_pruned_parquet_files(table_dir, min_dt=min_dt)
     if not parquet_files:
@@ -171,15 +190,31 @@ def query_paper_trades(base_dir: Path, *, hours: float | None = None) -> pl.Data
             else _missing_field_projection(field)
             for field in PAPER_TRADES_ARROW_SCHEMA
         )
-        if hours is not None and hours > 0.0:
-            max_rows = conn.execute("SELECT MAX(t0_ts) FROM paper_trades").fetchall()
-            max_ts = max_rows[0][0] if max_rows else None
-            if max_ts is None:
-                return pl.from_arrow(pa.Table.from_pylist([], schema=PAPER_TRADES_ARROW_SCHEMA))
-            cutoff = _normalize_utc(max_ts) - timedelta(hours=hours)
+        if norm_since is not None:
+            if now_ts is not None:
+                return conn.sql(
+                    f"SELECT {select_cols} FROM paper_trades WHERE t0_ts >= ? AND t0_ts <= ? ORDER BY t0_ts ASC",
+                    params=[norm_since, anchor_now],
+                ).pl()
             return conn.sql(
                 f"SELECT {select_cols} FROM paper_trades WHERE t0_ts >= ? ORDER BY t0_ts ASC",
-                params=[cutoff],
+                params=[norm_since],
+            ).pl()
+        if hours is not None and hours > 0.0:
+            if anchor_mode == "latest_trade":
+                max_rows = conn.execute("SELECT MAX(t0_ts) FROM paper_trades").fetchall()
+                max_ts = max_rows[0][0] if max_rows else None
+                if max_ts is None:
+                    return pl.from_arrow(pa.Table.from_pylist([], schema=PAPER_TRADES_ARROW_SCHEMA))
+                cutoff = _normalize_utc(max_ts) - timedelta(hours=hours)
+                return conn.sql(
+                    f"SELECT {select_cols} FROM paper_trades WHERE t0_ts >= ? ORDER BY t0_ts ASC",
+                    params=[cutoff],
+                ).pl()
+            cutoff = anchor_now - timedelta(hours=hours)
+            return conn.sql(
+                f"SELECT {select_cols} FROM paper_trades WHERE t0_ts >= ? AND t0_ts <= ? ORDER BY t0_ts ASC",
+                params=[cutoff, anchor_now],
             ).pl()
         return conn.sql(
             f"SELECT {select_cols} FROM paper_trades ORDER BY t0_ts ASC"
@@ -206,13 +241,18 @@ def query_paper_decisions(
     *,
     hours: float = 168.0,
     now_ts: datetime | None = None,
+    since_ts: datetime | None = None,
 ) -> list[PaperDecisionEvent]:
     """Load PaperDecisionEvent rows within the trailing window from paper_decisions.jsonl."""
     path = Path(base_dir) / "paper_decisions.jsonl"
     if not path.exists():
         return []
     anchor = _normalize_utc(now_ts) if now_ts is not None else datetime.now(timezone.utc)
-    cutoff = anchor - timedelta(hours=max(0.0, float(hours)))
+    cutoff = (
+        _normalize_utc(since_ts)
+        if since_ts is not None
+        else anchor - timedelta(hours=max(0.0, float(hours)))
+    )
     events: list[PaperDecisionEvent] = []
     try:
         with path.open("r", encoding="utf-8") as fh:

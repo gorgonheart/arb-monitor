@@ -212,6 +212,7 @@ webhook:
   wecom_webhook_url: null
   alert_on_traps: false
   alert_on_uncertain: true
+  env_label: "验证环境"
 
 scheduler:
   poll_interval_s: 60.0

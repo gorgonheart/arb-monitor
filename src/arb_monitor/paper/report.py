@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 import math
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -30,6 +30,12 @@ class PaperDriftReport(BaseModel):
     generated_at: datetime
     data_dir: str
     window_hours: float
+    anchor_mode: Literal["now", "latest_trade"] = "now"
+    window_start_ts: datetime | None = None
+    window_end_ts: datetime | None = None
+    last_trade_ts: datetime | None = None
+    idle_since_last_trade_hours: float | None = None
+    active_supply_hours: int = 0
     total_trades: int
     multihop_trades: int
     feasible_exits: int
@@ -68,25 +74,85 @@ def _quantile(sorted_vals: list[float], q: float) -> float:
     return round(float(val), 4)
 
 
+def _ensure_utc_dt(ts: datetime) -> datetime:
+    if ts.tzinfo is None:
+        return ts.replace(tzinfo=timezone.utc)
+    return ts.astimezone(timezone.utc)
+
+
 def generate_paper_drift_report(
     data_dir: Path,
     *,
     hours: float = 168.0,
     min_trades: int = MIN_M3_TRADES,
+    now_ts: datetime | None = None,
+    since_ts: datetime | None = None,
+    anchor_mode: Literal["now", "latest_trade"] = "now",
 ) -> PaperDriftReport:
     """Read Hive-partitioned paper_trades via DuckDB and evaluate the M3 Exit Gate."""
     base_dir = Path(data_dir)
-    df = query_paper_trades(base_dir, hours=hours)
+    anchor_now = _ensure_utc_dt(now_ts) if now_ts is not None else datetime.now(timezone.utc)
+    norm_since = _ensure_utc_dt(since_ts) if since_ts is not None else None
+
+    df = query_paper_trades(
+        base_dir,
+        hours=None if norm_since is not None else hours,
+        now_ts=anchor_now,
+        since_ts=norm_since,
+        anchor_mode=anchor_mode,
+    )
     rows = df.to_dicts()
-    decision_events = query_paper_decisions(base_dir, hours=hours)
+    decision_events = query_paper_decisions(
+        base_dir,
+        hours=hours,
+        now_ts=anchor_now,
+        since_ts=norm_since,
+    )
     decision_funnel = dict(sorted(Counter(ev.outcome for ev in decision_events).items()))
+
+    window_end_ts = anchor_now
+    window_start_ts = (
+        norm_since
+        if norm_since is not None
+        else (anchor_now - timedelta(hours=hours) if hours > 0.0 else None)
+    )
+    effective_window_hours = (
+        round((window_end_ts - window_start_ts).total_seconds() / 3600.0, 2)
+        if window_start_ts is not None
+        else hours
+    )
+
+    active_hour_buckets: set[str] = set()
+    trade_timestamps: list[datetime] = []
+    for r in rows:
+        t0_val = r.get("t0_ts")
+        if isinstance(t0_val, datetime):
+            dt_utc = _ensure_utc_dt(t0_val)
+            trade_timestamps.append(dt_utc)
+            active_hour_buckets.add(dt_utc.strftime("%Y-%m-%dT%H"))
+    for ev in decision_events:
+        active_hour_buckets.add(_ensure_utc_dt(ev.ts).strftime("%Y-%m-%dT%H"))
+
+    last_trade_ts = max(trade_timestamps) if trade_timestamps else None
+    idle_since_last_trade_hours = (
+        round(max(0.0, (anchor_now - last_trade_ts).total_seconds() / 3600.0), 2)
+        if last_trade_ts is not None
+        else None
+    )
+    active_supply_hours = len(active_hour_buckets)
 
     total_trades = len(rows)
     if total_trades == 0:
         return PaperDriftReport(
-            generated_at=datetime.now(timezone.utc),
+            generated_at=anchor_now,
             data_dir=str(base_dir),
-            window_hours=hours,
+            window_hours=effective_window_hours,
+            anchor_mode=anchor_mode,
+            window_start_ts=window_start_ts,
+            window_end_ts=window_end_ts,
+            last_trade_ts=None,
+            idle_since_last_trade_hours=None,
+            active_supply_hours=active_supply_hours,
             total_trades=0,
             multihop_trades=0,
             feasible_exits=0,
@@ -186,9 +252,15 @@ def generate_paper_drift_report(
     passed = min_trades_ok and positive_expectancy_ok
 
     return PaperDriftReport(
-        generated_at=datetime.now(timezone.utc),
+        generated_at=anchor_now,
         data_dir=str(base_dir),
-        window_hours=hours,
+        window_hours=effective_window_hours,
+        anchor_mode=anchor_mode,
+        window_start_ts=window_start_ts,
+        window_end_ts=window_end_ts,
+        last_trade_ts=last_trade_ts,
+        idle_since_last_trade_hours=idle_since_last_trade_hours,
+        active_supply_hours=active_supply_hours,
         total_trades=total_trades,
         multihop_trades=multihop_trades,
         feasible_exits=feasible_exits,
@@ -224,7 +296,9 @@ def render_paper_report_markdown(report: PaperDriftReport) -> str:
         "",
         f"- **Generated At (UTC)**: `{report.generated_at.isoformat()}`",
         f"- **Data Directory**: `{report.data_dir}`",
-        f"- **Window**: `{report.window_hours:.1f}h`",
+        f"- **Window**: `{report.window_hours:.1f}h` (anchor=`{report.anchor_mode}`)",
+        f"- **Window Bounds (UTC)**: `{report.window_start_ts.isoformat() if report.window_start_ts else 'N/A'}` -> `{report.window_end_ts.isoformat() if report.window_end_ts else 'N/A'}`",
+        f"- **Idle Since Last Trade**: `{f'{report.idle_since_last_trade_hours:.2f}h' if report.idle_since_last_trade_hours is not None else 'N/A'}` | **Active Supply Hours**: `{report.active_supply_hours}`",
         "",
         "## 1. Execution Drift & Win-Rate Summary",
         "",

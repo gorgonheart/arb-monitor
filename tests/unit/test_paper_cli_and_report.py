@@ -24,7 +24,7 @@ def _seed_paper_trades(
     win_profit: float = 10.0,
     loss_profit: float = -8.0,
 ) -> list[PaperTradeRecord]:
-    t0 = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+    t0 = datetime.now(timezone.utc) - timedelta(hours=4)
     records: list[PaperTradeRecord] = []
     total = wins + losses
     for idx in range(total):
@@ -235,14 +235,14 @@ def test_paper_report_splits_verified_unverified_and_legacy_unknown_wallet_trade
     )
     PaperTradeSink(tmp_path).write_records([verified_rec, unverified_rec])
 
-    df = query_paper_trades(tmp_path, hours=24.0)
+    df = query_paper_trades(tmp_path, hours=24.0, now_ts=t0 + timedelta(hours=1))
     assert len(df) == 3
     by_id = {r["trade_id"]: r for r in df.to_dicts()}
     assert by_id["paper-legacy"]["wallet_status_verified"] is None
     assert by_id["paper-verified"]["wallet_status_verified"] is True
     assert by_id["paper-aster"]["wallet_status_verified"] is False
 
-    report = generate_paper_drift_report(tmp_path, hours=24.0, min_trades=1)
+    report = generate_paper_drift_report(tmp_path, hours=24.0, now_ts=t0 + timedelta(hours=1), min_trades=1)
     assert report.total_trades == 3
     assert report.verified_wallet_trades == 1
     assert report.unverified_wallet_trades == 1
