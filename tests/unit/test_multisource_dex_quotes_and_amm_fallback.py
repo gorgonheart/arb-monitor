@@ -827,11 +827,18 @@ async def test_solana_ladder_prefetches_authoritative_mint_decimals() -> None:
             return httpx.Response(
                 200, json={"outAmount": str(out_raw), "prioritizationFeeUsd": 0.02}
             )
-        if "/tokens/v1/token/" in path:
-            target = path.rsplit("/", 1)[-1]
+        if path.endswith("/tokens/v2/search"):
+            target = request.url.params["query"]
             metadata_calls.append(target)
             decimals = 8 if target == mint else 6
-            return httpx.Response(200, json={"address": target, "decimals": decimals})
+            # Decoy entry first: the collector must match on id, not take payload[0].
+            return httpx.Response(
+                200,
+                json=[
+                    {"id": "SomeOtherMint111111111111111111111111111111", "decimals": 2},
+                    {"id": target, "decimals": decimals, "symbol": "STRCx"},
+                ],
+            )
         return httpx.Response(404)
 
     collector = DexQuoteCollector(

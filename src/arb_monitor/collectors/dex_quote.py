@@ -29,7 +29,7 @@ KYBERSWAP_SLUGS: dict[str, str] = {
 SUNSWAP_V2_ROUTER = "TKzxdSv2FZKQrEqkKVgp5DcwEXBEKMg2Ax"
 TRON_WTRX = "TNUC9Qb1rRpS5CbWLmNMxXBjyFoydXjWFR"
 DEFAULT_JUPITER_BASE_URL = "https://lite-api.jup.ag/swap/v1"
-DEFAULT_JUPITER_TOKENS_BASE = "https://lite-api.jup.ag/tokens/v1"
+DEFAULT_JUPITER_TOKENS_BASE = "https://lite-api.jup.ag/tokens/v2"
 # KyberSwap applies a stricter anonymous rate-limit bucket when no client id is sent.
 KYBERSWAP_CLIENT_ID = "arb-monitor"
 
@@ -38,7 +38,7 @@ def _jupiter_tokens_base(swap_base_url: str) -> str:
     """Derive Jupiter's token-metadata base from the configured swap base."""
     base = (swap_base_url or "").rstrip("/")
     if base.endswith("/swap/v1"):
-        return base[: -len("/swap/v1")] + "/tokens/v1"
+        return base[: -len("/swap/v1")] + "/tokens/v2"
     return DEFAULT_JUPITER_TOKENS_BASE
 
 
@@ -153,22 +153,30 @@ class DexQuoteCollector(AbstractBaseCollector):
             self._verified_decimals[(chain_id, norm)] = decimals
 
     async def _fetch_solana_mint_decimals(self, mint: str) -> int | None:
-        """Read authoritative SPL decimals from Jupiter's token-metadata endpoint (best effort)."""
+        """Read authoritative SPL decimals from Jupiter's token search (best effort).
+
+        /tokens/v2/search is the live metadata surface; /tokens/v1/token/{mint} answers 404 for
+        every mint, so it cannot be used.
+        """
         try:
             payload, reason = await self._get_json_with_reason(
                 "jupiter_token_metadata",
-                f"{self.jupiter_tokens_base}/token/{mint}",
+                f"{self.jupiter_tokens_base}/search",
+                params={"query": mint},
                 partition_key="jupiter:tokens:solana:mainnet",
                 client_factory=lambda: self._ensure_client_for_provider("jupiter"),
                 has_proxy=bool(self.proxy_for_provider("jupiter")),
             )
         except Exception:  # metadata must never break quoting
             return None
-        if reason is not None or not isinstance(payload, dict):
+        if reason is not None or not isinstance(payload, list):
             return None
-        decimals = payload.get("decimals")
-        if isinstance(decimals, int) and not isinstance(decimals, bool) and 0 <= decimals <= 36:
-            return decimals
+        for item in payload:
+            if not isinstance(item, dict) or str(item.get("id") or "") != mint:
+                continue
+            decimals = item.get("decimals")
+            if isinstance(decimals, int) and not isinstance(decimals, bool) and 0 <= decimals <= 36:
+                return decimals
         return None
 
     async def _prefetch_verified_decimals(self, chain_id: str, *mints: str) -> None:
