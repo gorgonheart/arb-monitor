@@ -249,3 +249,17 @@ def test_paper_report_splits_verified_unverified_and_legacy_unknown_wallet_trade
     md = render_paper_report_markdown(report)
     assert "Verified Wallet Trades" in md
     assert "Unverified Wallet Trades" in md
+
+
+def test_paper_report_cli_warns_when_data_dir_has_paper_subdirectories(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    (tmp_path / "paper_trial" / "timeseries" / "paper_trades").mkdir(parents=True)
+    (tmp_path / "paper_optimal" / "timeseries" / "paper_trades").mkdir(parents=True)
+
+    rc = paper_cli_main(["report", "--data-dir", str(tmp_path), "--hours", "24"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "paper_trial" in captured.err
+    assert "paper_optimal" in captured.err

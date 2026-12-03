@@ -135,6 +135,7 @@ async def _async_run(args: argparse.Namespace) -> int:
         lifi_api_key=settings.aggregators.lifi_api_key,
         trongrid_api_key=settings.aggregators.trongrid_api_key,
         enable_kyberswap=settings.aggregators.enable_kyberswap,
+        kyberswap_disabled_chains=settings.aggregators.kyberswap_disabled_chains,
         enable_zerox=settings.aggregators.enable_zerox,
         provider_rate_limits=settings.aggregators.provider_rate_limits,
         proxy=_provider_proxy("dex_quote")
@@ -189,9 +190,24 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "report":
         from datetime import datetime as _dt
+        report_dir = Path(args.data_dir)
+        trades_dir = report_dir / "timeseries" / "paper_trades"
+        if not trades_dir.exists() and report_dir.exists():
+            nested = sorted(
+                child.name
+                for child in report_dir.iterdir()
+                if child.is_dir() and (child / "timeseries" / "paper_trades").exists()
+            )
+            if nested:
+                print(
+                    f"WARNING: No timeseries/paper_trades under {report_dir}; "
+                    f"found nested paper data directories: {', '.join(nested)}. "
+                    f"Re-run with --data-dir pointing to each subdirectory.",
+                    file=sys.stderr,
+                )
         since_dt = _dt.fromisoformat(args.since) if getattr(args, "since", None) else None
         report = generate_paper_drift_report(
-            Path(args.data_dir),
+            report_dir,
             hours=args.hours,
             min_trades=args.min_trades,
             since_ts=since_dt,
