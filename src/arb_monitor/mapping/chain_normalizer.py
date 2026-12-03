@@ -10,6 +10,13 @@ import yaml
 from arb_monitor.models.asset import ChainInfo
 
 _MULTIPLIER_RE = re.compile(r"^(10{3,})([A-Z0-9]{2,})$")
+_SHORTHAND_MULTIPLIER_RE = re.compile(r"^(1M|100K|10K|1K)([A-Z0-9]{2,})$")
+_SHORTHAND_MULTIPLIER_MAP: dict[str, Decimal] = {
+    "1K": Decimal("1000"),
+    "10K": Decimal("10000"),
+    "100K": Decimal("100000"),
+    "1M": Decimal("1000000"),
+}
 _PUNCT_WS_RE = re.compile(r"[\s\-_]+")
 _B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 _B58_INDEX = {ch: idx for idx, ch in enumerate(_B58_ALPHABET)}
@@ -153,9 +160,12 @@ def normalize_contract_address(chain_id: str, address: str) -> str:
 
 
 def parse_multiplier_symbol(raw_symbol: str) -> tuple[Decimal, str]:
-    """Split CEX lot multiplier prefixes like 1000PEPE into (Decimal('1000'), 'PEPE')."""
+    """Split CEX lot multiplier prefixes like 1000PEPE or 1MBABYDOGE into (multiplier, base)."""
     upper = raw_symbol.strip().upper()
     match = _MULTIPLIER_RE.fullmatch(upper)
     if match:
         return Decimal(match.group(1)), match.group(2)
+    short_match = _SHORTHAND_MULTIPLIER_RE.fullmatch(upper)
+    if short_match:
+        return _SHORTHAND_MULTIPLIER_MAP[short_match.group(1)], short_match.group(2)
     return Decimal("1"), upper

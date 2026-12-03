@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from arb_monitor.models.handoff import MEVExposureLevel
 from arb_monitor.models.market import CoarseQuote
 
-_CANONICAL_SPLIT_FACTORS = (2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 25, 50, 100, 1000, 10000)
+_CANONICAL_SPLIT_FACTORS = (2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 25, 50, 100, 1000, 10000, 1_000_000)
 
 
 def detect_price_dislocation_suspect(
@@ -65,6 +65,12 @@ def detect_price_dislocation_suspect(
     if has_dex_leg and max_dex_dislocation_ratio > 1.0 and ratio >= max_dex_dislocation_ratio:
         if "EXTREME_DEX_DISLOCATION_SUSPECT" not in flags:
             flags.append("EXTREME_DEX_DISLOCATION_SUSPECT")
+
+    # Cross-CEX >=2.0x gaps (e.g. OKX vs Binance 0.481x/2.08x false mappings) are quarantined
+    # when either unverified or landing on a split factor, while 15%-80% black swans stay open.
+    if not has_dex_leg and ratio >= 2.0 and (not wallet_status_verified or is_split_multiple):
+        if "CEX_CEX_FALSE_MAPPING_SUSPECT" not in flags:
+            flags.append("CEX_CEX_FALSE_MAPPING_SUSPECT")
 
     return flags
 

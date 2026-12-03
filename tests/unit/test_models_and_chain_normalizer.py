@@ -393,3 +393,13 @@ def test_domain_models_smoke_construction():
     assert book.bids[0].price_usd == pytest.approx(0.000010)
     assert anomaly.trigger_net_spread_pct == pytest.approx(0.24)
     assert record.ai_verdict == "SKIPPED"
+
+
+def test_parse_multiplier_symbol_handles_1m_and_1k_without_breaking_1inch() -> None:
+    assert parse_multiplier_symbol("1MBABYDOGE") == (Decimal("1000000"), "BABYDOGE")
+    assert parse_multiplier_symbol("1KPEPE") == (Decimal("1000"), "PEPE")
+    assert parse_multiplier_symbol("10KSHIB") == (Decimal("10000"), "SHIB")
+    assert parse_multiplier_symbol("100KSATS") == (Decimal("100000"), "SATS")
+    assert parse_multiplier_symbol("1000PEPE") == (Decimal("1000"), "PEPE")
+    assert parse_multiplier_symbol("1INCH") == (Decimal("1"), "1INCH")
+    assert parse_multiplier_symbol("1M") == (Decimal("1"), "1M")

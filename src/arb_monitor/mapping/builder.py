@@ -261,10 +261,20 @@ class AssetMappingBuilder:
                 backfill = wallet_backfill_by_key.get(
                     (ticker.venue_name, venue_symbol, chain_id)
                 ) or wallet_backfill_by_key.get((ticker.venue_name, base_symbol, chain_id))
+                if (
+                    backfill is not None
+                    and backfill.contract_suffix
+                    and not norm_addr.lower().endswith(backfill.contract_suffix.lower())
+                ):
+                    continue
                 if lifi_tok is not None:
                     decimals = lifi_tok.decimals
                 elif backfill is not None:
                     decimals = backfill.decimals
+                elif chain_id.startswith("solana:"):
+                    decimals = 9
+                elif chain_id.startswith("tron:"):
+                    decimals = 6
                 else:
                     decimals = 18
 

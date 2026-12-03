@@ -29,6 +29,7 @@ class RawCEXCurrencyNetwork(BaseModel):
     raw_network: str
     chain_id: str
     contract_address: str | None = None
+    contract_suffix: str | None = None
     decimals: int = 18
     deposit_enabled: bool = True
     withdraw_enabled: bool = True
@@ -108,7 +109,31 @@ def _extract_contract_address(
     return None
 
 
-def _extract_decimals(net_info: dict[str, Any], info: dict[str, Any]) -> int:
+def _extract_contract_suffix(
+    chain_id: str, net_info: dict[str, Any], info: dict[str, Any]
+) -> str | None:
+    """Capture truncated contract suffixes (e.g. OKX 6-char ctAddr) for CoinGecko fallback verification."""
+    for container in (net_info, info):
+        for key in _CONTRACT_KEYS:
+            raw = container.get(key)
+            if isinstance(raw, str):
+                cleaned = raw.strip()
+                if cleaned and not _is_full_contract_address(chain_id, cleaned) and 4 <= len(cleaned) < 20:
+                    return cleaned
+    return None
+
+
+def _default_decimals_for_chain(chain_id: str) -> int:
+    if chain_id.startswith("solana:"):
+        return 9
+    if chain_id.startswith("tron:"):
+        return 6
+    return 18
+
+
+def _extract_decimals(
+    net_info: dict[str, Any], info: dict[str, Any], chain_id: str = ""
+) -> int:
     for candidate in (net_info.get("decimals"), info.get("decimals")):
         if isinstance(candidate, int) and not isinstance(candidate, bool) and candidate >= 0:
             return candidate
@@ -118,7 +143,7 @@ def _extract_decimals(net_info: dict[str, Any], info: dict[str, Any]) -> int:
     precision = net_info.get("precision")
     if isinstance(precision, int) and not isinstance(precision, bool) and 0 <= precision <= 36:
         return precision
-    return 18
+    return _default_decimals_for_chain(chain_id)
 
 
 def _extract_bool_flag(
@@ -175,7 +200,12 @@ def parse_ccxt_currencies(
             net_withdraw_limits = (net_info.get("limits") or {}).get("withdraw") or {}
 
             contract_address = _extract_contract_address(chain_id, net_info, info)
-            decimals = _extract_decimals(net_info, info)
+            contract_suffix = (
+                None
+                if contract_address is not None
+                else _extract_contract_suffix(chain_id, net_info, info)
+            )
+            decimals = _extract_decimals(net_info, info, chain_id)
             deposit_enabled = _extract_bool_flag(net_info, entry, "deposit")
             withdraw_enabled = _extract_bool_flag(net_info, entry, "withdraw")
             withdraw_fee = _extract_float(
@@ -203,6 +233,7 @@ def parse_ccxt_currencies(
                     raw_network=raw_network,
                     chain_id=chain_id,
                     contract_address=contract_address,
+                    contract_suffix=contract_suffix,
                     decimals=decimals,
                     deposit_enabled=deposit_enabled,
                     withdraw_enabled=withdraw_enabled,

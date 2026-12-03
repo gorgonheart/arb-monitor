@@ -574,3 +574,101 @@ async def test_fetch_lifi_tokens_per_chain_parallel_isolates_failing_chain(
     assert len(lifi_tokens) == 1
     assert lifi_tokens[0].chain_id == "eip155:1"
     assert lifi_tokens[0].symbol == "PEPE"
+
+
+def test_solana_mapping_fallback_defaults_to_9_decimals_not_18(
+    chain_registry: ChainRegistry,
+) -> None:
+    builder = AssetMappingBuilder(chain_registry, enabled_chains=["solana:mainnet"])
+    sol_mint = "So11111111111111111111111111111111111111112"
+    custom_mint = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU"
+
+    parsed = parse_ccxt_currencies(
+        "okx",
+        {
+            "GRAM": {
+                "code": "GRAM",
+                "networks": {
+                    "SOL": {
+                        "network": "SOL",
+                        "deposit": True,
+                        "withdraw": True,
+                        "info": {"ctAddr": custom_mint[-6:]},
+                    }
+                },
+            }
+        },
+        chain_registry,
+    )
+    assert len(parsed) == 1
+    assert parsed[0].decimals == 9
+
+    cg_coins = [
+        RawCoinGeckoCoin(
+            id="gram-sol",
+            symbol="gram",
+            name="Gram",
+            platforms={"solana": custom_mint},
+        )
+    ]
+    cg_tickers = [
+        RawCoinGeckoExchangeTicker(
+            venue_name="okx", base="GRAM", target="USDT", coin_id="gram-sol"
+        )
+    ]
+    mappings = builder.build_mappings(parsed, cg_coins, [], cg_tickers)
+    okx_gram = next(m for m in mappings if m.venue_type == "CEX" and m.venue_name == "okx")
+    assert okx_gram.decimals == 9
+
+
+def test_okx_contract_suffix_rejects_mismatched_coingecko_fallback_and_accepts_match(
+    chain_registry: ChainRegistry,
+) -> None:
+    builder = AssetMappingBuilder(chain_registry, enabled_chains=["eip155:1"])
+    real_addr = "0x744d70fdbe2ba4cf95131626614a1768ac805aaa"
+    wrong_addr = "0x111111111111111111111111111111111111bbbb"
+
+    parsed = parse_ccxt_currencies(
+        "okx",
+        {
+            "SNT": {
+                "code": "SNT",
+                "networks": {
+                    "ERC20": {
+                        "network": "ERC20",
+                        "deposit": True,
+                        "withdraw": True,
+                        "info": {"ctAddr": "805aaa"},
+                    }
+                },
+            }
+        },
+        chain_registry,
+    )
+    assert len(parsed) == 1
+    assert parsed[0].contract_address is None
+    assert parsed[0].contract_suffix == "805aaa"
+
+    cg_coins = [
+        RawCoinGeckoCoin(
+            id="status-fake",
+            symbol="snt",
+            name="Fake Status",
+            platforms={"ethereum": wrong_addr},
+        ),
+        RawCoinGeckoCoin(
+            id="status",
+            symbol="snt",
+            name="Status",
+            platforms={"ethereum": real_addr},
+        ),
+    ]
+    cg_tickers = [
+        RawCoinGeckoExchangeTicker(venue_name="okx", base="SNT", target="USDT", coin_id="status-fake"),
+        RawCoinGeckoExchangeTicker(venue_name="okx", base="SNT", target="USDT", coin_id="status"),
+    ]
+    mappings = builder.build_mappings(parsed, cg_coins, [], cg_tickers)
+    okx_rows = [m for m in mappings if m.venue_type == "CEX" and m.venue_name == "okx"]
+    assert len(okx_rows) == 1
+    assert okx_rows[0].canonical_id == "status"
+    assert okx_rows[0].contract_address == real_addr

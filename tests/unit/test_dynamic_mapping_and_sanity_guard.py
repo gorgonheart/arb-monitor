@@ -351,3 +351,38 @@ def test_pool_stability_tracker_does_not_flag_monotonic_crash_or_deep_pool() -> 
             now_ts=t0 + timedelta(minutes=idx),
         )
         assert unstable == set()
+
+
+def test_sanity_guard_flags_cex_cex_2x_split_or_unverified_but_allows_28pct_black_swan() -> None:
+    # 2.08x CEX-CEX gap (like OKX vs Binance endurance 0.481x) must be quarantined.
+    flags_2x = detect_price_dislocation_suspect(
+        0.481,
+        1.000,
+        canonical_id="endurance",
+        wallet_status_verified=True,
+        sell_vol_15m_usd=50_000.0,
+        has_dex_leg=False,
+    )
+    assert "CEX_CEX_FALSE_MAPPING_SUSPECT" in flags_2x
+
+    # Unverified 2.3x CEX-CEX gap must also be quarantined.
+    flags_unverified = detect_price_dislocation_suspect(
+        1.0,
+        2.3,
+        canonical_id="mystery-coin",
+        wallet_status_verified=False,
+        sell_vol_15m_usd=50_000.0,
+        has_dex_leg=False,
+    )
+    assert "CEX_CEX_FALSE_MAPPING_SUSPECT" in flags_unverified
+
+    # Legitimate 28% black-swan CEX-CEX gap (S6) must NOT be flagged.
+    flags_black_swan = detect_price_dislocation_suspect(
+        1.0,
+        1.28,
+        canonical_id="real-black-swan",
+        wallet_status_verified=True,
+        sell_vol_15m_usd=50_000.0,
+        has_dex_leg=False,
+    )
+    assert flags_black_swan == []
