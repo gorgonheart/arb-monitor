@@ -621,6 +621,97 @@ def test_solana_mapping_fallback_defaults_to_9_decimals_not_18(
     assert okx_gram.decimals == 9
 
 
+def test_cex_row_prefers_lifi_decimals_over_chain_default_for_shared_contract(
+    chain_registry: ChainRegistry,
+) -> None:
+    """An explicit CEX contract must inherit LI.FI's chain-read decimals, not the chain default.
+
+    okx lists XSTRC on Solana with a full mint but no decimals field, so the Solana default (9)
+    used to win even though the mint really has 8 decimals. That 10x gap is what produced the
+    10x phantom PnL on STRCX/XSTRC paper fills.
+    """
+    builder = AssetMappingBuilder(chain_registry, enabled_chains=["solana:mainnet"])
+    mint = "Xs78JED6PFZxWc2wCEPspZW9kL3Se5J7L5TChKgsidH"
+
+    parsed = parse_ccxt_currencies(
+        "okx",
+        {
+            "XSTRC": {
+                "code": "XSTRC",
+                "networks": {
+                    "SOL": {
+                        "network": "SOL",
+                        "deposit": True,
+                        "withdraw": True,
+                        "info": {"ctAddr": mint},
+                    }
+                },
+            }
+        },
+        chain_registry,
+    )
+    assert len(parsed) == 1
+    assert parsed[0].contract_address == mint
+    assert parsed[0].decimals == 9  # chain default, listing carries no decimals field
+
+    lifi_tokens = [
+        RawLifiToken(
+            chain_id="solana",
+            address=mint,
+            symbol="STRCX",
+            name="Strategy xStock",
+            decimals=8,
+        )
+    ]
+
+    mappings = builder.build_mappings(parsed, [], lifi_tokens)
+    cex_row = next(m for m in mappings if m.venue_type == "CEX" and m.venue_name == "okx")
+    onchain_row = next(m for m in mappings if m.venue_type == "DEX")
+    assert cex_row.decimals == 8
+    assert onchain_row.decimals == 8
+    assert cex_row.decimals == onchain_row.decimals
+
+
+def test_cex_row_keeps_own_decimals_when_lifi_has_no_match(
+    chain_registry: ChainRegistry,
+) -> None:
+    """No LI.FI token for the contract -> the CEX-reported value must survive untouched."""
+    builder = AssetMappingBuilder(chain_registry, enabled_chains=["solana:mainnet"])
+    mint = "Xs78JED6PFZxWc2wCEPspZW9kL3Se5J7L5TChKgsidH"
+    other_mint = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU"
+
+    parsed = parse_ccxt_currencies(
+        "okx",
+        {
+            "XSTRC": {
+                "code": "XSTRC",
+                "networks": {
+                    "SOL": {
+                        "network": "SOL",
+                        "deposit": True,
+                        "withdraw": True,
+                        "info": {"ctAddr": mint},
+                    }
+                },
+            }
+        },
+        chain_registry,
+    )
+    lifi_tokens = [
+        RawLifiToken(
+            chain_id="solana",
+            address=other_mint,
+            symbol="OTHER",
+            name="Other",
+            decimals=6,
+        )
+    ]
+
+    mappings = builder.build_mappings(parsed, [], lifi_tokens)
+    cex_row = next(m for m in mappings if m.venue_type == "CEX" and m.venue_name == "okx")
+    assert cex_row.decimals == 9
+
+
 def test_okx_contract_suffix_rejects_mismatched_coingecko_fallback_and_accepts_match(
     chain_registry: ChainRegistry,
 ) -> None:

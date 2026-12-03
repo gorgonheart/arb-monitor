@@ -29,8 +29,17 @@ KYBERSWAP_SLUGS: dict[str, str] = {
 SUNSWAP_V2_ROUTER = "TKzxdSv2FZKQrEqkKVgp5DcwEXBEKMg2Ax"
 TRON_WTRX = "TNUC9Qb1rRpS5CbWLmNMxXBjyFoydXjWFR"
 DEFAULT_JUPITER_BASE_URL = "https://lite-api.jup.ag/swap/v1"
+DEFAULT_JUPITER_TOKENS_BASE = "https://lite-api.jup.ag/tokens/v1"
 # KyberSwap applies a stricter anonymous rate-limit bucket when no client id is sent.
 KYBERSWAP_CLIENT_ID = "arb-monitor"
+
+
+def _jupiter_tokens_base(swap_base_url: str) -> str:
+    """Derive Jupiter's token-metadata base from the configured swap base."""
+    base = (swap_base_url or "").rstrip("/")
+    if base.endswith("/swap/v1"):
+        return base[: -len("/swap/v1")] + "/tokens/v1"
+    return DEFAULT_JUPITER_TOKENS_BASE
 
 
 def _parse_int_amount(val: Any) -> int | None:
@@ -96,6 +105,7 @@ class DexQuoteCollector(AbstractBaseCollector):
             provider_rate_limits=provider_rate_limits,
         )
         self.jupiter_base_url = jupiter_base_url.rstrip("/")
+        self.jupiter_tokens_base = _jupiter_tokens_base(self.jupiter_base_url)
         self.kyberswap_base_url = kyberswap_base_url.rstrip("/")
         self.trongrid_base_url = trongrid_base_url.rstrip("/")
         self.zerox_base_url = zerox_base_url.rstrip("/")
@@ -123,6 +133,10 @@ class DexQuoteCollector(AbstractBaseCollector):
         }
         self._clients_by_proxy: dict[str | None, httpx.AsyncClient] = {}
         self._verified_decimals: dict[tuple[str, str], int] = {}
+        # Mints already probed for authoritative decimals (successful or not), so a 404/outage
+        # costs one request per mint per process instead of one per cycle.
+        self._decimals_probed: set[tuple[str, str]] = set()
+        self._decimals_inflight: dict[tuple[str, str], asyncio.Task[int | None]] = {}
 
     def get_verified_decimals(self, chain_id: str, contract: str) -> int | None:
         """Return authoritative token decimals cached from aggregator quote responses."""
@@ -137,6 +151,54 @@ class DexQuoteCollector(AbstractBaseCollector):
         if isinstance(decimals, int) and not isinstance(decimals, bool) and 0 <= decimals <= 36:
             norm = normalize_contract_address(chain_id, contract)
             self._verified_decimals[(chain_id, norm)] = decimals
+
+    async def _fetch_solana_mint_decimals(self, mint: str) -> int | None:
+        """Read authoritative SPL decimals from Jupiter's token-metadata endpoint (best effort)."""
+        try:
+            payload, reason = await self._get_json_with_reason(
+                "jupiter_token_metadata",
+                f"{self.jupiter_tokens_base}/token/{mint}",
+                partition_key="jupiter:tokens:solana:mainnet",
+                client_factory=lambda: self._ensure_client_for_provider("jupiter"),
+                has_proxy=bool(self.proxy_for_provider("jupiter")),
+            )
+        except Exception:  # metadata must never break quoting
+            return None
+        if reason is not None or not isinstance(payload, dict):
+            return None
+        decimals = payload.get("decimals")
+        if isinstance(decimals, int) and not isinstance(decimals, bool) and 0 <= decimals <= 36:
+            return decimals
+        return None
+
+    async def _prefetch_verified_decimals(self, chain_id: str, *mints: str) -> None:
+        """Populate authoritative decimals for chains whose quote response omits them.
+
+        Jupiter's /quote returns only outAmount, so Solana ladders previously fell back to the
+        asset-mapping decimals. A mapping that disagrees with the SPL mint (e.g. 9 vs 8) skews
+        amount_out by 10**delta, which is how 10x phantom paper PnL happens.
+        """
+        if not str(chain_id).startswith("solana:"):
+            return
+        pending: list[tuple[tuple[str, str], asyncio.Task[int | None]]] = []
+        for mint in mints:
+            if not mint:
+                continue
+            key = (chain_id, normalize_contract_address(chain_id, mint))
+            if key in self._verified_decimals or key in self._decimals_probed:
+                continue
+            task = self._decimals_inflight.get(key)
+            if task is None:
+                task = asyncio.create_task(self._fetch_solana_mint_decimals(mint))
+                self._decimals_inflight[key] = task
+            pending.append((key, task))
+        for key, task in pending:
+            decimals = await task
+            if self._decimals_inflight.get(key) is task:
+                self._decimals_inflight.pop(key, None)
+                self._decimals_probed.add(key)
+            if decimals is not None:
+                self._verified_decimals[key] = decimals
 
     def proxy_for_provider(self, provider: str) -> str | None:
         """Return effective proxy URL (or None for direct) assigned to a quote provider."""
@@ -451,6 +513,10 @@ class DexQuoteCollector(AbstractBaseCollector):
         valid_inputs = [float(x) for x in anchor_inputs if x > 0.0]
         if not valid_inputs:
             return None, "no_route"
+
+        # Resolve authoritative decimals before scaling inputs, otherwise Solana quotes get
+        # divided by the (possibly wrong) asset-mapping value.
+        await self._prefetch_verified_decimals(chain_info.chain_id, from_token, to_token)
 
         eff_from_decimals = self.get_verified_decimals(chain_info.chain_id, from_token)
         if eff_from_decimals is None:

@@ -804,3 +804,55 @@ async def test_kyberswap_disabled_chains_skips_banned_chain_and_falls_back_to_li
     assert seen_hosts[0][0] == "li.quest"
     assert all("kyberswap" not in h for h, _ in seen_hosts[:1])
     assert seen_hosts[1][0] == "aggregator-api.kyberswap.com"
+
+
+@pytest.mark.asyncio
+async def test_solana_ladder_prefetches_authoritative_mint_decimals() -> None:
+    """Jupiter /quote carries no decimals, so the collector must fetch them from token metadata.
+
+    Without the prefetch the ladder divided outAmount by the mapping decimals (here 9) instead of
+    the real SPL mint decimals (8), which is exactly the 10x phantom PnL seen on STRCX paper fills.
+    """
+    sol_chain = CHAIN_REGISTRY.get_chain("solana:mainnet")
+    assert sol_chain is not None
+    mint = "Xs78JED6PFZxWc2wCEPspZW9kL3Se5J7L5TChKgsidH"
+    quote_mint = sol_chain.quote_token.address
+    out_raw = 123_456_789  # 1.23456789 tokens at 8 decimals
+
+    metadata_calls: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/quote"):
+            return httpx.Response(
+                200, json={"outAmount": str(out_raw), "prioritizationFeeUsd": 0.02}
+            )
+        if "/tokens/v1/token/" in path:
+            target = path.rsplit("/", 1)[-1]
+            metadata_calls.append(target)
+            decimals = 8 if target == mint else 6
+            return httpx.Response(200, json={"address": target, "decimals": decimals})
+        return httpx.Response(404)
+
+    collector = DexQuoteCollector(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
+        owns_client=True,
+        rate_limit_rps=100.0,
+        max_retries=0,
+    )
+    try:
+        ladder = await collector.fetch_buy_ladder(sol_chain, mint, 9, anchor_sizes_usd=[100.0])
+        cached = collector.get_verified_decimals("solana:mainnet", mint)
+        # A second ladder must reuse the cache instead of re-probing metadata.
+        ladder_again = await collector.fetch_buy_ladder(
+            sol_chain, mint, 9, anchor_sizes_usd=[100.0]
+        )
+    finally:
+        await collector.close()
+
+    assert cached == 8
+    assert metadata_calls.count(mint) == 1
+    assert quote_mint  # sanity: registry exposes a quote token
+    assert ladder is not None and ladder_again is not None
+    assert ladder.tiers[0].amount_out == pytest.approx(out_raw / 10**8)
+    assert ladder_again.tiers[0].amount_out == pytest.approx(out_raw / 10**8)

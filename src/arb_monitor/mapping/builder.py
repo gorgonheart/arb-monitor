@@ -196,6 +196,15 @@ class AssetMappingBuilder:
                 continue
 
             norm_addr = normalize_contract_address(chain_id, resolved_addr)
+
+            # LI.FI publishes decimals read from the chain itself. A CEX wallet listing that
+            # carries an explicit contract but no decimals field falls back to a chain default
+            # (Solana 9, Tron 6), which is wrong for e.g. tokenized equities whose SPL mint has
+            # 8 decimals. Prefer the chain-read value whenever the contract matches.
+            lifi_tok = lifi_by_contract.get((chain_id, norm_addr))
+            if lifi_tok is not None:
+                resolved_decimals = lifi_tok.decimals
+
             canonical_id, coingecko_id, underlying_symbol = self._resolve_canonical_identity(
                 chain_id, norm_addr, contract_to_cg, lifi_by_contract
             )
