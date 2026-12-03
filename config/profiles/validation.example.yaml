@@ -238,6 +238,8 @@ aggregators:
   trongrid_api_key: null
   enable_zerox: false
   enable_kyberswap: true
+  # Skip IP-banned chains (e.g. ["eip155:1"]) so quotes route straight to LI.FI without cooldown churn.
+  kyberswap_disabled_chains: []
   jupiter_base_url: "https://lite-api.jup.ag/swap/v1"
   provider_rate_limits:
     kyberswap: 2.5

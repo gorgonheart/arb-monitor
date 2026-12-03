@@ -134,3 +134,25 @@ def test_settings_example_defaults_for_300s_cycle_gap_and_goplus_ttl() -> None:
     settings = AppSettings.from_yaml(CONFIG_PATH)
     assert settings.thresholds.max_cycle_gap_s == 300.0
     assert settings.scheduler.goplus_cache_ttl_s == 3600.0
+
+
+@pytest.mark.asyncio
+async def test_stage_timings_accounts_for_full_cycle_duration(tmp_path: Path) -> None:
+    settings = AppSettings.from_yaml(CONFIG_PATH)
+    settings.storage.data_dir = str(tmp_path)
+    settings.scheduler.poll_interval_s = 0.01
+    pipeline = FixturePipelineFactory.build(
+        settings=settings,
+        bundle_path=MULTIHOP_BUNDLE_PATH,
+        repo_root=REPO_ROOT,
+    )
+    await pipeline.run_loop(max_cycles=1)
+    await pipeline.close()
+
+    snap = HandoffCycleSnapshot.model_validate_json(
+        (tmp_path / "handoff" / "latest_candidates.json").read_text(encoding="utf-8")
+    )
+    assert "other_s" in snap.stage_timings_s
+    assert snap.stage_timings_s["other_s"] >= 0.0
+    total_stages = sum(snap.stage_timings_s.values())
+    assert abs(total_stages - snap.cycle_duration_s) <= 0.1

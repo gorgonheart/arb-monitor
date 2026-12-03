@@ -13,7 +13,10 @@ from arb_monitor.collectors.base import (
     FetchFailureReason,
     merge_failure_reasons,
 )
-from arb_monitor.mapping.chain_normalizer import tron_base58_to_evm_hex
+from arb_monitor.mapping.chain_normalizer import (
+    normalize_contract_address,
+    tron_base58_to_evm_hex,
+)
 from arb_monitor.models.asset import ChainInfo
 from arb_monitor.models.market import DexQuoteLadder, DexQuoteTier
 
@@ -59,6 +62,7 @@ class DexQuoteCollector(AbstractBaseCollector):
         lifi_api_key: str | None = None,
         trongrid_api_key: str | None = None,
         enable_kyberswap: bool = False,
+        kyberswap_disabled_chains: Sequence[str] = (),
         taker_address: str = "0x000000000000000000000000000000000000dEaD",
         rate_limit_rps: float = 5.0,
         timeout_s: float = 10.0,
@@ -103,6 +107,9 @@ class DexQuoteCollector(AbstractBaseCollector):
         self.lifi_api_key = lifi_api_key
         self.trongrid_api_key = trongrid_api_key
         self.enable_kyberswap = enable_kyberswap
+        self.kyberswap_disabled_chains: frozenset[str] = frozenset(
+            c.strip() for c in kyberswap_disabled_chains if c and c.strip()
+        )
         self.zerox_taker_address: str | None = (
             zerox_taker_address.strip()
             if (zerox_taker_address and zerox_taker_address.strip())
@@ -115,6 +122,21 @@ class DexQuoteCollector(AbstractBaseCollector):
             if k and k.strip()
         }
         self._clients_by_proxy: dict[str | None, httpx.AsyncClient] = {}
+        self._verified_decimals: dict[tuple[str, str], int] = {}
+
+    def get_verified_decimals(self, chain_id: str, contract: str) -> int | None:
+        """Return authoritative token decimals cached from aggregator quote responses."""
+        if not chain_id or not contract:
+            return None
+        norm = normalize_contract_address(chain_id, contract)
+        return self._verified_decimals.get((chain_id, norm))
+
+    def _record_verified_decimals(self, chain_id: str, contract: str, decimals: Any) -> None:
+        if not chain_id or not contract:
+            return
+        if isinstance(decimals, int) and not isinstance(decimals, bool) and 0 <= decimals <= 36:
+            norm = normalize_contract_address(chain_id, contract)
+            self._verified_decimals[(chain_id, norm)] = decimals
 
     def proxy_for_provider(self, provider: str) -> str | None:
         """Return effective proxy URL (or None for direct) assigned to a quote provider."""
@@ -320,7 +342,11 @@ class DexQuoteCollector(AbstractBaseCollector):
             else:
                 reasons.append("no_route")
 
-        if self.enable_kyberswap and chain_info.chain_id in KYBERSWAP_SLUGS:
+        if (
+            self.enable_kyberswap
+            and chain_info.chain_id in KYBERSWAP_SLUGS
+            and chain_info.chain_id not in self.kyberswap_disabled_chains
+        ):
             slug = KYBERSWAP_SLUGS[chain_info.chain_id]
             payload, reason = await self._get_json_with_reason(
                 "kyberswap_quote",
@@ -373,6 +399,22 @@ class DexQuoteCollector(AbstractBaseCollector):
         if not isinstance(payload, dict):
             reasons.append("no_route")
             return None, merge_failure_reasons(reasons) or "no_route"
+        action = payload.get("action")
+        if isinstance(action, dict):
+            from_tok_meta = action.get("fromToken")
+            if isinstance(from_tok_meta, dict):
+                self._record_verified_decimals(
+                    chain_info.chain_id,
+                    str(from_tok_meta.get("address") or from_token),
+                    from_tok_meta.get("decimals"),
+                )
+            to_tok_meta = action.get("toToken")
+            if isinstance(to_tok_meta, dict):
+                self._record_verified_decimals(
+                    chain_info.chain_id,
+                    str(to_tok_meta.get("address") or to_token),
+                    to_tok_meta.get("decimals"),
+                )
         estimate = payload.get("estimate") or {}
         out_raw = _parse_int_amount(estimate.get("toAmount"))
         if out_raw is None:
@@ -410,17 +452,41 @@ class DexQuoteCollector(AbstractBaseCollector):
         if not valid_inputs:
             return None, "no_route"
 
+        eff_from_decimals = self.get_verified_decimals(chain_info.chain_id, from_token)
+        if eff_from_decimals is None:
+            eff_from_decimals = from_decimals
+
         results = await asyncio.gather(
             *[
                 self._fetch_single_quote_with_reason(
                     chain_info=chain_info,
                     from_token=from_token,
                     to_token=to_token,
-                    from_amount_raw=int(round(amt * (10**from_decimals))),
+                    from_amount_raw=int(round(amt * (10**eff_from_decimals))),
                 )
                 for amt in valid_inputs
             ]
         )
+
+        # Single bounded re-quote if aggregator returned authoritative fromToken.decimals differing from caller.
+        discovered_from_decimals = self.get_verified_decimals(chain_info.chain_id, from_token)
+        if discovered_from_decimals is not None and discovered_from_decimals != eff_from_decimals:
+            eff_from_decimals = discovered_from_decimals
+            results = await asyncio.gather(
+                *[
+                    self._fetch_single_quote_with_reason(
+                        chain_info=chain_info,
+                        from_token=from_token,
+                        to_token=to_token,
+                        from_amount_raw=int(round(amt * (10**eff_from_decimals))),
+                    )
+                    for amt in valid_inputs
+                ]
+            )
+
+        eff_to_decimals = self.get_verified_decimals(chain_info.chain_id, to_token)
+        if eff_to_decimals is None:
+            eff_to_decimals = to_decimals
 
         tiers: list[DexQuoteTier] = []
         reasons: list[FetchFailureReason | None] = []
@@ -432,7 +498,7 @@ class DexQuoteCollector(AbstractBaseCollector):
             tiers.append(
                 DexQuoteTier(
                     amount_in=amt_in,
-                    amount_out=out_raw / (10**to_decimals),
+                    amount_out=out_raw / (10**eff_to_decimals),
                     gas_cost_usd=gas_usd,
                 )
             )
@@ -447,6 +513,8 @@ class DexQuoteCollector(AbstractBaseCollector):
                 side=side,
                 tiers=tiers,
                 quote_includes_dex_fee=True,
+                resolved_from_decimals=eff_from_decimals,
+                resolved_to_decimals=eff_to_decimals,
             ),
             None,
         )

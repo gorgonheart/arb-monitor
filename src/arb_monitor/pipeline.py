@@ -544,6 +544,7 @@ class MonitorPipeline:
             lifi_api_key=settings.aggregators.lifi_api_key,
             trongrid_api_key=settings.aggregators.trongrid_api_key,
             enable_kyberswap=settings.aggregators.enable_kyberswap,
+            kyberswap_disabled_chains=settings.aggregators.kyberswap_disabled_chains,
             provider_rate_limits=settings.aggregators.provider_rate_limits,
             proxy=_provider_proxy("dex_quote")
             or provider_proxies.get("jupiter")
@@ -3909,6 +3910,14 @@ class MonitorPipeline:
         )
         await self.sink.enqueue_cycle_telemetry(telemetry)
         stage3_s = round(time.monotonic() - t_stage3, 4)
+        other_s = round(
+            max(
+                0.0,
+                cycle_duration_s
+                - (stage0_s + stage1_s + graph_s + stage2_prefetch_s + stage2_sim_s + stage3_s),
+            ),
+            4,
+        )
         stage_timings_s = {
             "stage0_s": stage0_s,
             "stage1_s": stage1_s,
@@ -3916,6 +3925,7 @@ class MonitorPipeline:
             "stage2_prefetch_s": stage2_prefetch_s,
             "stage2_sim_s": stage2_sim_s,
             "stage3_s": stage3_s,
+            "other_s": other_s,
         }
         self._logger.info(
             "cycle_stage_timings",

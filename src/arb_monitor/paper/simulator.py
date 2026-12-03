@@ -312,15 +312,30 @@ class PaperDriftSimulator:
             chain_info = self.chain_registry.get_chain(chain_id)
             if chain_info is None or not leg.in_contract or not leg.out_contract:
                 return 0.0, 0.0, "insufficient_dex_liquidity"
+            get_verified = getattr(self.dex_quote, "get_verified_decimals", None)
+            cached_in_dec = (
+                get_verified(chain_id, leg.in_contract) if callable(get_verified) else None
+            )
+            cached_out_dec = (
+                get_verified(chain_id, leg.out_contract) if callable(get_verified) else None
+            )
             in_dec = (
-                leg.in_decimals
-                if leg.in_decimals is not None
-                else self._resolve_token_decimals(chain_id, leg.in_contract, leg.in_asset)
+                cached_in_dec
+                if cached_in_dec is not None
+                else (
+                    leg.in_decimals
+                    if leg.in_decimals is not None
+                    else self._resolve_token_decimals(chain_id, leg.in_contract, leg.in_asset)
+                )
             )
             out_dec = (
-                leg.out_decimals
-                if leg.out_decimals is not None
-                else self._resolve_token_decimals(chain_id, leg.out_contract, leg.out_asset)
+                cached_out_dec
+                if cached_out_dec is not None
+                else (
+                    leg.out_decimals
+                    if leg.out_decimals is not None
+                    else self._resolve_token_decimals(chain_id, leg.out_contract, leg.out_asset)
+                )
             )
             side: Literal["BUY", "SELL"] = (
                 "SELL" if leg.out_asset.strip().upper() in _USD_STABLE_SYMBOLS else "BUY"

@@ -656,3 +656,151 @@ def test_ccxt_gateio_alias_falls_back_to_gate_when_missing(monkeypatch) -> None:
     monkeypatch.setattr(cex_mod, "ccxt_async", _FakeCcxtAsync)
     client = CEXCollector._build_ccxt_client(CEXVenueConfig(id="gate", ccxt_id="gateio"))
     assert isinstance(client, _FakeGate)
+
+
+@pytest.mark.asyncio
+async def test_lifi_quote_detects_from_decimals_mismatch_caches_and_requotes_once() -> None:
+    eth_chain = CHAIN_REGISTRY.get_chain("eip155:1")
+    assert eth_chain is not None
+    gram_addr = "0x1111111111111111111111111111111111111111"
+    usdc_addr = eth_chain.quote_token.address
+    seen_from_amounts: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen_from_amounts.append(request.url.params["fromAmount"])
+        amt_raw = int(request.url.params["fromAmount"])
+        # Real GRAM has 9 decimals, USDC has 6 decimals; price = 100 USDC/GRAM.
+        out_raw = int((amt_raw / (10**9)) * 100.0 * (10**6))
+        return httpx.Response(
+            200,
+            json={
+                "action": {
+                    "fromToken": {"address": gram_addr, "decimals": 9},
+                    "toToken": {"address": usdc_addr, "decimals": 6},
+                },
+                "estimate": {
+                    "toAmount": str(out_raw),
+                    "gasCosts": [{"amountUSD": "0.5"}],
+                },
+            },
+        )
+
+    collector = DexQuoteCollector(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
+        owns_client=True,
+        rate_limit_rps=100.0,
+        max_retries=0,
+        enable_kyberswap=False,
+    )
+    try:
+        # Caller wrongly passes from_decimals=18 (stale mapping); collector must detect 9 and requote once.
+        ladder = await collector.fetch_pair_ladder(
+            eth_chain,
+            from_token=gram_addr,
+            from_decimals=18,
+            to_token=usdc_addr,
+            to_decimals=6,
+            anchor_inputs=[2.0],
+            side="SELL",
+        )
+        assert collector.get_verified_decimals("eip155:1", gram_addr) == 9
+    finally:
+        await collector.close()
+
+    assert ladder is not None
+    assert len(seen_from_amounts) == 2
+    assert seen_from_amounts[0] == str(int(round(2.0 * (10**18))))
+    assert seen_from_amounts[1] == str(int(round(2.0 * (10**9))))
+    assert ladder.tiers[0].amount_out == pytest.approx(200.0)
+    assert ladder.resolved_from_decimals == 9
+    assert ladder.resolved_to_decimals == 6
+
+
+@pytest.mark.asyncio
+async def test_lifi_quote_uses_action_to_token_decimals_for_output_scaling() -> None:
+    eth_chain = CHAIN_REGISTRY.get_chain("eip155:1")
+    assert eth_chain is not None
+    usdc_addr = eth_chain.quote_token.address
+    gram_addr = "0x2222222222222222222222222222222222222222"
+
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        # 500 USDC buys 5 GRAM (9 decimals => 5_000_000_000 raw).
+        return httpx.Response(
+            200,
+            json={
+                "action": {
+                    "fromToken": {"address": usdc_addr, "decimals": 6},
+                    "toToken": {"address": gram_addr, "decimals": 9},
+                },
+                "estimate": {
+                    "toAmount": "5000000000",
+                    "gasCosts": [{"amountUSD": "0.4"}],
+                },
+            },
+        )
+
+    collector = DexQuoteCollector(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
+        owns_client=True,
+        rate_limit_rps=100.0,
+        max_retries=0,
+        enable_kyberswap=False,
+    )
+    try:
+        # Caller wrongly passes to_decimals=18; collector must scale by LI.FI action.toToken.decimals=9.
+        ladder = await collector.fetch_pair_ladder(
+            eth_chain,
+            from_token=usdc_addr,
+            from_decimals=6,
+            to_token=gram_addr,
+            to_decimals=18,
+            anchor_inputs=[500.0],
+            side="BUY",
+        )
+        assert collector.get_verified_decimals("eip155:1", gram_addr) == 9
+    finally:
+        await collector.close()
+
+    assert ladder is not None
+    assert ladder.tiers[0].amount_out == pytest.approx(5.0)
+    assert ladder.resolved_to_decimals == 9
+
+
+@pytest.mark.asyncio
+async def test_kyberswap_disabled_chains_skips_banned_chain_and_falls_back_to_lifi() -> None:
+    eth_chain = CHAIN_REGISTRY.get_chain("eip155:1")
+    bsc_chain = CHAIN_REGISTRY.get_chain("eip155:56")
+    assert eth_chain is not None and bsc_chain is not None
+    tok = "0x3333333333333333333333333333333333333333"
+    seen_hosts: list[tuple[str, str]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen_hosts.append((request.url.host, request.url.path))
+        if "kyberswap" in request.url.host:
+            return httpx.Response(
+                200,
+                json={"code": 0, "data": {"routeSummary": {"amountOut": "200000000", "gasUsd": "0.1"}}},
+            )
+        return httpx.Response(
+            200,
+            json={"estimate": {"toAmount": "200000000", "gasCosts": [{"amountUSD": "0.5"}]}},
+        )
+
+    collector = DexQuoteCollector(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
+        owns_client=True,
+        rate_limit_rps=100.0,
+        max_retries=0,
+        enable_kyberswap=True,
+        kyberswap_disabled_chains=["eip155:1"],
+    )
+    try:
+        eth_ladder = await collector.fetch_buy_ladder(eth_chain, tok, 6, anchor_sizes_usd=[100.0])
+        bsc_ladder = await collector.fetch_buy_ladder(bsc_chain, tok, 6, anchor_sizes_usd=[100.0])
+    finally:
+        await collector.close()
+
+    assert eth_ladder is not None and bsc_ladder is not None
+    assert seen_hosts[0][0] == "li.quest"
+    assert all("kyberswap" not in h for h, _ in seen_hosts[:1])
+    assert seen_hosts[1][0] == "aggregator-api.kyberswap.com"

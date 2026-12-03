@@ -901,3 +901,55 @@ async def test_paper_exit_allows_normal_transit_drift_within_unit_mismatch_bound
     assert rec.exit_feasible is True
     assert rec.exit_infeasible_reason is None
     assert rec.realized_v_out_usd == pytest.approx(90.0)
+
+
+@pytest.mark.asyncio
+async def test_paper_exit_prefers_dex_quote_verified_decimals_cache(
+    tmp_path: Path,
+) -> None:
+    t0 = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
+    seen_amount_in: list[int] = []
+
+    async def fake_sleep(_sec: float) -> None:
+        return None
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        amt_in = int(request.url.params["amountIn"])
+        seen_amount_in.append(amt_in)
+        return httpx.Response(
+            200,
+            json={"code": 0, "data": {"routeSummary": {"amountOut": "120000000", "gasUsd": "0.2"}}},
+        )
+
+    base_pkt = _make_multihop_packet(ts=t0)
+    updated_legs = list(base_pkt.legs)
+    # Even if packet leg carries stale 18 decimals, DexQuoteCollector's verified cache (9) must win.
+    updated_legs[2] = updated_legs[2].model_copy(update={"in_decimals": 18, "out_decimals": 6})
+    pkt = base_pkt.model_copy(update={"legs": updated_legs, "trial_legs": updated_legs})
+
+    dex_quote = DexQuoteCollector(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
+        owns_client=True,
+        rate_limit_rps=100.0,
+        max_retries=0,
+        enable_kyberswap=True,
+    )
+    dex_quote._verified_decimals[("eip155:1", TOK_ADDR.lower())] = 9
+
+    sim = PaperDriftSimulator(
+        settings=AppSettings(),
+        chain_registry=CHAIN_REGISTRY,
+        cex_collectors={},
+        dex_quote=dex_quote,
+        sink=PaperTradeSink(tmp_path),
+        sleep_fn=fake_sleep,
+        clock=lambda: t0,
+    )
+    try:
+        rec = await sim.execute_paper_trade(pkt)
+    finally:
+        await dex_quote.close()
+
+    assert seen_amount_in == [int(round(98.9 * (10**9)))]
+    assert rec.exit_feasible is True
+    assert rec.realized_v_out_usd == pytest.approx(120.0)

@@ -215,6 +215,7 @@ class AggregatorsConfig(BaseModel):
     coingecko_api_key: str | None = None
     trongrid_api_key: str | None = None
     enable_kyberswap: bool = True
+    kyberswap_disabled_chains: list[str] = Field(default_factory=list)
     jupiter_base_url: str = "https://lite-api.jup.ag/swap/v1"
     # Per-provider request budgets (requests/second) shared across all chains. Upstream quotas
     # are per provider, so leaving these unset lets each chain run its own full-rate limiter.
