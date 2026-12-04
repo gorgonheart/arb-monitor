@@ -1,8 +1,9 @@
 """Stage 1 extensible hub-constrained multi-hop arbitrage path graph engine."""
 
 import math
+import time
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from statistics import median
@@ -247,6 +248,10 @@ def discover_multihop_paths(
     max_paths_per_target: int = 3,
     venue_transfer_timings: dict[tuple[str, str | None], tuple[int, int]] | None = None,
     gas_oracle: Any | None = None,
+    max_search_seconds: float | None = 25.0,
+    search_stats: dict[str, Any] | None = None,
+    _clock: Callable[[], float] = time.monotonic,
+    _deadline_check_interval: int = 256,
     _enable_branch_and_bound: bool = True,
 ) -> list[CandidatePath]:
     """Discover bounded USD-anchored multi-hop arbitrage cycles across CEX, DEX, and bridges."""
@@ -859,8 +864,17 @@ def discover_multihop_paths(
     ref_capital_usd = 500.0
     required_final_usd = ref_capital_usd * (1.0 + min_coarse_net_spread_pct)
 
-    # 6. Bounded DFS from ANCHOR -> ANCHOR
+    # 6. Bounded DFS from ANCHOR -> ANCHOR with soft wall-clock deadline
     discovered: list[CandidatePath] = []
+    start_t = float(_clock())
+    deadline: float | None = (
+        start_t + float(max_search_seconds)
+        if (max_search_seconds is not None and max_search_seconds > 0.0)
+        else None
+    )
+    check_interval = max(1, int(_deadline_check_interval))
+    expansions = 0
+    truncated = False
 
     def _dfs(
         curr: tuple[str, str],
@@ -871,7 +885,17 @@ def discover_multihop_paths(
         non_hub_targets: set[str],
         running_amt: float,
     ) -> None:
+        nonlocal expansions, truncated
+        if truncated:
+            return
         for edge in adj.get(curr, ()):
+            if truncated:
+                return
+            expansions += 1
+            if deadline is not None and (expansions % check_interval == 0):
+                if float(_clock()) >= deadline:
+                    truncated = True
+                    return
             new_leg_count = len(edges_so_far) + 1
             if new_leg_count > max_total_legs:
                 continue
@@ -1049,6 +1073,11 @@ def discover_multihop_paths(
                 non_hub_targets.remove(added_cid)
 
     _dfs(_ANCHOR_NODE, [], {_ANCHOR_NODE}, 0, 0, set(), ref_capital_usd)
+    if search_stats is not None:
+        search_stats["truncated"] = truncated
+        search_stats["expansions"] = expansions
+        search_stats["elapsed_s"] = round(max(0.0, float(_clock()) - start_t), 4)
+        search_stats["discovered_raw"] = len(discovered)
 
     # Deduplicate per (target_canonical_id, entry_venue, exit_venue) and cap per target token
     discovered.sort(key=lambda p: (-_stage1_priority_score(p), -p.coarse_net_spread_pct))

@@ -104,6 +104,8 @@ class ThresholdsConfig(BaseModel):
     persistent_dislocation_min_minutes: int = 60
     persistent_dislocation_max_abs_decay_slope: float = 0.001
     persistent_dislocation_min_spread_pct: float = 0.05
+    max_graph_search_seconds: float = 25.0
+    max_symbol_trades_per_hour: int = 4
 
     @model_validator(mode="after")
     def validate_spread_hierarchy(self) -> "ThresholdsConfig":

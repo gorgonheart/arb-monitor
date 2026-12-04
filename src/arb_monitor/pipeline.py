@@ -3217,6 +3217,7 @@ class MonitorPipeline:
             if cex_cfg.ccxt_id == "hyperliquid" or cex_cfg.id == "hyperliquid":
                 venue_transfer_timings[(cex_cfg.id, "eip155:999")] = (5, 5)
 
+        graph_search_stats: dict[str, Any] = {}
         graph_kwargs: dict[str, Any] = {
             "cex_taker_fees": cex_taker_fees,
             "core_hub_symbols": thresholds.core_hub_symbols,
@@ -3233,6 +3234,8 @@ class MonitorPipeline:
             "max_paths": thresholds.max_stage2_candidates_per_cycle,
             "venue_transfer_timings": venue_transfer_timings,
             "gas_oracle": self.gas_oracle,
+            "max_search_seconds": thresholds.max_graph_search_seconds,
+            "search_stats": graph_search_stats,
         }
         if len(coarse_quotes) >= self.settings.scheduler.graph_thread_offload_min_quotes:
             candidate_paths = await asyncio.to_thread(
@@ -3248,6 +3251,14 @@ class MonitorPipeline:
                 self.mappings,
                 self.chain_registry,
                 **graph_kwargs,
+            )
+        if graph_search_stats.get("truncated"):
+            self._logger.warning(
+                "graph_search_truncated",
+                budget_s=thresholds.max_graph_search_seconds,
+                elapsed_s=graph_search_stats.get("elapsed_s"),
+                expansions=graph_search_stats.get("expansions"),
+                discovered_paths=len(candidate_paths),
             )
 
         raw_candidates = scan_coarse_candidates(

@@ -1067,3 +1067,109 @@ def test_bridge_leg_derives_implied_fee_when_lifi_fee_costs_empty():
     assert br_leg.trading_fee_usd == pytest.approx(4.50)
     assert br_leg.gas_fee_usd == pytest.approx(0.50)
     assert sim.simulation.total_fixed_cost_usd == pytest.approx(0.03 + 0.50 + 0.08)
+
+
+def test_discover_multihop_paths_truncates_cleanly_on_search_timeout_and_returns_partial_best():
+    now = datetime(2026, 12, 4, 0, 0, tzinfo=timezone.utc)
+    reg = ChainRegistry.from_yaml(Path("config/chain_registry.yaml"))
+
+    quotes: list[CoarseQuote] = []
+    mappings: list[VenueAssetMapping] = []
+    for i in range(6):
+        cid = f"tok-{i}"
+        sym = f"TOK{i}"
+        mint = f"Mint{i}1111111111111111111111111111111111111"
+        quotes.extend(
+            [
+                CoarseQuote(
+                    ts=now,
+                    canonical_id=cid,
+                    symbol=sym,
+                    venue_type="CEX",
+                    venue_name="binance",
+                    venue_key="binance",
+                    pool_or_pair=f"{sym}/USDT",
+                    price_usd=1.0,
+                    ask_usd=1.0,
+                    bid_usd=0.999,
+                    volume_24h_usd=500_000.0,
+                    vol_15m_usd=20_000.0,
+                ),
+                CoarseQuote(
+                    ts=now,
+                    canonical_id=cid,
+                    symbol=sym,
+                    venue_type="DEX",
+                    venue_name="raydium",
+                    venue_key="raydium:solana:mainnet",
+                    chain_id="solana:mainnet",
+                    pool_or_pair=f"{sym}/USDC",
+                    price_usd=1.20 + i * 0.01,
+                    bid_usd=1.20 + i * 0.01,
+                    ask_usd=1.21 + i * 0.01,
+                    liquidity_usd=200_000.0,
+                    volume_24h_usd=500_000.0,
+                    vol_15m_usd=20_000.0,
+                ),
+            ]
+        )
+        mappings.extend(
+            [
+                VenueAssetMapping(
+                    canonical_id=cid,
+                    venue_type="CEX",
+                    venue_name="binance",
+                    venue_symbol=f"{sym}/USDT",
+                    base_symbol=sym,
+                    chain_id="solana:mainnet",
+                    contract_address=mint,
+                    decimals=9,
+                    deposit_enabled=True,
+                    withdraw_enabled=True,
+                    withdraw_fee_tokens=0.1,
+                    wallet_status_verified=True,
+                ),
+                VenueAssetMapping(
+                    canonical_id=cid,
+                    venue_type="DEX",
+                    venue_name="raydium",
+                    venue_symbol=sym,
+                    base_symbol=sym,
+                    chain_id="solana:mainnet",
+                    contract_address=mint,
+                    decimals=9,
+                    wallet_status_verified=True,
+                ),
+            ]
+        )
+
+    # Synthetic clock advances past the 1.0s budget after several expansions so at least 1 path
+    # is discovered before truncation kicks in.
+    ticks = iter([100.0, 100.1, 100.2, 100.3, 100.4, 100.5, 101.5, 102.0, 103.0])
+    last_t = [100.0]
+
+    def fake_clock() -> float:
+        try:
+            last_t[0] = next(ticks)
+        except StopIteration:
+            last_t[0] += 1.0
+        return last_t[0]
+
+    stats: dict = {}
+    partial = discover_multihop_paths(
+        quotes,
+        mappings,
+        reg,
+        cex_taker_fees={"binance": 0.001},
+        core_hub_symbols=("USDT", "USDC", "SOL"),
+        min_coarse_net_spread_pct=0.05,
+        max_paths=25,
+        max_search_seconds=1.0,
+        search_stats=stats,
+        _clock=fake_clock,
+        _deadline_check_interval=1,
+    )
+    assert stats["truncated"] is True
+    assert stats["expansions"] > 0
+    assert len(partial) >= 1
+    assert len(partial) < 6
