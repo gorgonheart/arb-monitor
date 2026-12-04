@@ -102,10 +102,11 @@ class ThresholdsConfig(BaseModel):
     pool_stability_reversal_pct: float = 0.20
     pool_stability_exempt_liquidity_usd: float = 100_000.0
     persistent_dislocation_min_minutes: int = 15
-    persistent_dislocation_max_abs_decay_slope: float = 0.001
+    persistent_dislocation_max_abs_decay_slope: float = 0.002
     persistent_dislocation_min_spread_pct: float = 0.05
     min_bilateral_turnover_15m_usd: float = 500.0
     max_clip_to_15m_turnover_ratio: float = 2.0
+    max_ref_vs_sim_gross_spread_diff_pct: float = 0.03
     dominance_latency_hurdle_bps_per_s: float = 1.0
     token_parity_cache_ttl_s: float = 300.0
     max_graph_search_seconds: float = 25.0

@@ -44,7 +44,23 @@ def _strip_markdown_fences(raw_text: str) -> str:
 
 
 _FATAL_DISLOCATION_CLAMP_FLAGS = frozenset(
-    {"UNIT_PARITY_UNVERIFIED", "PHANTOM_PERSISTENT_SPREAD"}
+    {
+        "UNIT_PARITY_UNVERIFIED",
+        "PHANTOM_PERSISTENT_SPREAD",
+        "UNVERIFIED_PERSISTENT_CHANNEL",
+        "QUOTE_CONSISTENCY_MISMATCH",
+    }
+)
+_FATAL_TRAP_ROOT_CAUSES = frozenset(
+    {
+        "UNIT_OR_MULTIPLIER_MISMATCH",
+        "PHANTOM_LIQUIDITY_TRAP",
+        "TOKEN_MIGRATION_MISMATCH",
+        "WALLET_MAINTENANCE_OR_DELISTING",
+        "CONTRACT_EXPLOIT_OR_MINT",
+        "HONEYPOT_OR_HIDDEN_TAX",
+        "DOMINATED_OR_STALE_ROUTE",
+    }
 )
 
 
@@ -53,14 +69,11 @@ def map_diligence_to_verdict_label(
     candidate: AnomalyCandidate | None = None,
 ) -> Literal["OPPORTUNITY", "TRAP"]:
     """Map detailed LLM verdict into coarse FSM/audit label with deterministic safety clamps."""
-    if result.root_cause_category in (
-        "UNIT_OR_MULTIPLIER_MISMATCH",
-        "PHANTOM_LIQUIDITY_TRAP",
-    ):
+    if result.root_cause_category in _FATAL_TRAP_ROOT_CAUSES:
         return "TRAP"
-    if (
-        result.falsification_matrix is not None
-        and result.falsification_matrix.U1_unit_parity.status == "FAIL"
+    if result.falsification_matrix is not None and (
+        result.falsification_matrix.U1_unit_parity.status == "FAIL"
+        or result.falsification_matrix.U2_settlement_path.status == "FAIL"
     ):
         return "TRAP"
     if candidate is not None:

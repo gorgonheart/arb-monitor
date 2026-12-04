@@ -45,8 +45,9 @@ SYSTEM_PROMPT_DIRECTIVE = (
     "3. Evaluate all 5 axes in `falsification_matrix` (`PASS` / `FAIL` / `UNKNOWN` + brief evidence):\n"
     "   - `U1_unit_parity`: Are CEX trading units and on-chain tokens strictly 1:1 on withdraw/deposit, "
     "or is there a multiplier/rebase/ScaledUiAmount/ERC-4626 conversion ratio (e.g., OKX shares vs xStocks)?\n"
-    "   - `U2_settlement_path`: Are withdraw/deposit networks, contracts, whitelist reviews, and native "
-    "asset credits genuinely open and 1:1?\n"
+    "   - `U2_settlement_path`: Are withdraw/deposit networks, exact `(chain_id, contract_address)`, "
+    "official bridges (check for bridge sunset/deprecation or orphan wrapped ERC-20/BEP-20 tokens vs native "
+    "CEX tickers after rebrand/migration), and whitelist reviews genuinely open and 1:1?\n"
     "   - `U3_liquidity_reality`: Does bilateral 15m turnover (`min_15m_turnover_usd`) genuinely support "
     "the proposed clip (`clip_to_min_turnover_ratio`), or is it a thin-book/thin-pool illusion?\n"
     "   - `U4_route_dominance`: Is a multi-hop trailing CEX exit genuinely superior to a direct same-chain "
@@ -173,7 +174,7 @@ def build_analyst_user_payload(candidate: AnomalyCandidate) -> dict[str, Any]:
         },
         "suggested_search_queries": [
             f"{raw.symbol} {raw.buy_quote.venue_name} withdrawal conversion ratio OR multiplier OR rebase",
-            f"{raw.symbol} {raw.sell_quote.venue_name} deposit status OR tokenized stock corporate action",
+            f"{raw.symbol} {raw.sell_quote.venue_name} bridge sunset OR deprecated OR migration OR deposit network",
         ],
     }
     if candidate.path_summary is not None:

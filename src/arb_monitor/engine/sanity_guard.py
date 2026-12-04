@@ -75,6 +75,22 @@ def detect_price_dislocation_suspect(
     return flags
 
 
+def detect_quote_consistency_discrepancy(
+    ref_buy_price_usd: float,
+    ref_sell_price_usd: float,
+    sim_gross_spread_pct: float,
+    *,
+    max_abs_diff_pct: float = 0.03,
+) -> list[str]:
+    """Flag severe divergence between displayed buy/sell reference spread and multi-hop gross spread."""
+    if ref_buy_price_usd <= 0.0 or ref_sell_price_usd <= 0.0 or max_abs_diff_pct <= 0.0:
+        return []
+    ref_gross = (ref_sell_price_usd - ref_buy_price_usd) / ref_buy_price_usd
+    if abs(sim_gross_spread_pct - ref_gross) > max_abs_diff_pct:
+        return ["QUOTE_CONSISTENCY_MISMATCH"]
+    return []
+
+
 def estimate_mev_exposure(
     *,
     capital_usd: float,

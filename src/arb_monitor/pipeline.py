@@ -52,7 +52,10 @@ from arb_monitor.engine import (
     simulate_multihop_ladder,
     simulate_multihop_path,
 )
-from arb_monitor.engine.sanity_guard import PoolPriceStabilityTracker
+from arb_monitor.engine.sanity_guard import (
+    PoolPriceStabilityTracker,
+    detect_quote_consistency_discrepancy,
+)
 from arb_monitor.engine.spread_calc import _walk_asks_for_usd
 from arb_monitor.mapping import (
     AssetMappingBuilder,
@@ -3696,6 +3699,15 @@ class MonitorPipeline:
                         ):
                             if p_flag not in dislocation_flags:
                                 dislocation_flags.append(p_flag)
+            if buy_q is not None and sell_q is not None and path.raw_spread_pct > 0.0:
+                for q_flag in detect_quote_consistency_discrepancy(
+                    buy_px,
+                    sell_px,
+                    path.raw_spread_pct,
+                    max_abs_diff_pct=thresholds.max_ref_vs_sim_gross_spread_diff_pct,
+                ):
+                    if q_flag not in dislocation_flags:
+                        dislocation_flags.append(q_flag)
 
             dex_liqs = [leg.pool_liquidity_usd for leg in path.legs if leg.pool_liquidity_usd is not None]
             min_dex_liq = min(dex_liqs) if dex_liqs else None

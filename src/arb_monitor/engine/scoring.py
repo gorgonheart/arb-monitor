@@ -175,6 +175,12 @@ def score_and_classify_candidate(
         and "PHANTOM_PERSISTENT_SPREAD" not in dislocation_list
     ):
         dislocation_list.append("PHANTOM_PERSISTENT_SPREAD")
+    if (
+        "PERSISTENT_STATIC_DISLOCATION" in execution_risk_flags
+        and not wallet_status_verified
+        and "UNVERIFIED_PERSISTENT_CHANNEL" not in dislocation_list
+    ):
+        dislocation_list.append("UNVERIFIED_PERSISTENT_CHANNEL")
     risk_profile = RiskProfile(
         hard_reject_passed=hard_reject_passed,
         hard_reject_reasons=hard_reject_reasons,

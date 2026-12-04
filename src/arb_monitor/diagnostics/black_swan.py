@@ -17,13 +17,15 @@ from arb_monitor.collectors.token_parity import TokenParitySnapshot
 from arb_monitor.config import AppSettings
 from arb_monitor.engine.multihop_sim import ResolvedEdgeData, simulate_multihop_path
 from arb_monitor.engine.path_graph import prune_dominated_multihop_paths
+from arb_monitor.ai.analyst import map_diligence_to_verdict_label
 from arb_monitor.engine.sanity_guard import (
     PoolPriceStabilityTracker,
     detect_price_dislocation_suspect,
+    detect_quote_consistency_discrepancy,
 )
 from arb_monitor.engine.scoring import score_and_classify_candidate
 from arb_monitor.mapping.chain_normalizer import ChainRegistry
-from arb_monitor.models.alert import SecurityReport
+from arb_monitor.models.alert import AIDiligenceResult, SecurityReport
 from arb_monitor.models.analysis import CapacityProfile, SpreadSimulation, StabilityMetrics
 from arb_monitor.models.asset import VenueAssetMapping
 from arb_monitor.models.handoff import (
@@ -911,6 +913,67 @@ def run_black_swan_suite(config_path: Path = DEFAULT_PROD_CONFIG) -> BlackSwanSi
                 and s13_kept[0].path_signature == s13_direct.path_signature
             ),
             detail=f"pruned={s13_pruned}, kept={[p.path_signature for p in s13_kept]}",
+        )
+    )
+
+    # S14: GRAM +19.90% dead-bridge orphan wrapped TONCOIN trap (unverified persistent channel +
+    # ref-vs-sim quote discrepancy + thin $24 buy turnover + TOKEN_MIGRATION_MISMATCH clamp)
+    s14_qflags = detect_quote_consistency_discrepancy(
+        0.7303, 0.8269, 0.2276, max_abs_diff_pct=thresholds.max_ref_vs_sim_gross_spread_diff_pct
+    )
+    s14_stab = StabilityMetrics(
+        consecutive_duration_min=57.0,
+        decay_slope_10m=-0.0012,
+        bilateral_turnover_15m_usd=(24.0, 6294.0),
+        low_sell_turnover_warning=False,
+    )
+    _, _, tier_s14, rp_s14, _ = score_and_classify_candidate(
+        path=_dummy_path(
+            canonical_id="toncoin-gram",
+            symbol="GRAM",
+            route_type="MULTI_HOP",
+            entry_venue="uniswap",
+            exit_venue="okx",
+            has_dex=True,
+            est_s=499,
+        ),
+        capacity=_cap(5000.0, 0.1990),
+        stability=s14_stab,
+        security=SecurityReport(
+            chain_id="eip155:1",
+            contract_address="0x582d872a1b094fc48f5de31d3b73f2d9be47def1",
+            is_mintable=True,
+        ),
+        trigger_net_spread_pct=0.1990,
+        wallet_status_verified=False,
+        estimated_total_duration_s=499,
+        max_leg_price_impact_pct=0.03,
+        dex_pool_liquidity_usd=40_000.0,
+        chain_public_mempool=True,
+        dislocation_flags=s14_qflags,
+        thresholds=thresholds,
+    )
+    s14_llm_clamped = map_diligence_to_verdict_label(
+        AIDiligenceResult(
+            verdict="SPECULATIVE_OPPORTUNITY",
+            risk_score=5,
+            root_cause_category="TOKEN_MIGRATION_MISMATCH",
+            recommended_max_capital_usd=5000.0,
+        )
+    )
+    scenarios.append(
+        BlackSwanScenarioResult(
+            scenario_id="S14",
+            name="GRAM +19.90% Dead-Bridge Orphan Wrapped TONCOIN Trap",
+            category="Dead-Bridge & Migration Defense",
+            passed=(
+                tier_s14 == "QUARANTINED"
+                and "UNVERIFIED_PERSISTENT_CHANNEL" in rp_s14.dislocation_flags
+                and "QUOTE_CONSISTENCY_MISMATCH" in rp_s14.dislocation_flags
+                and "LOW_BUY_TURNOVER" in rp_s14.execution_risk_flags
+                and s14_llm_clamped == "TRAP"
+            ),
+            detail=f"tier={tier_s14}, disloc={rp_s14.dislocation_flags}, llm={s14_llm_clamped}",
         )
     )
 
