@@ -22,8 +22,10 @@ from arb_monitor.collectors import (
     CEXCollector,
     DexQuoteCollector,
     DexScreenerCollector,
+    GasOracle,
     GoPlusSecurityCollector,
     LifiBridgeCollector,
+    extract_native_prices_from_quotes,
 )
 from arb_monitor.config import AppSettings, CEXVenueConfig, WebhookConfig
 from arb_monitor.engine import (
@@ -387,6 +389,7 @@ class MonitorPipeline:
         fsm: AnomalyFSM,
         ai_analyst: AIAnalyst,
         webhook_notifier: WebhookNotifier,
+        gas_oracle: GasOracle | None = None,
         mapping_fetcher: Callable[[], Awaitable[list[VenueAssetMapping]]] | None = None,
         clock: Callable[[], datetime] | None = None,
         before_cycle_hook: Callable[[int, datetime], None] | None = None,
@@ -403,6 +406,10 @@ class MonitorPipeline:
         self.dex_quote = dex_quote
         self.bridge_collector = bridge_collector
         self.goplus_collector = goplus_collector
+        self.gas_oracle = gas_oracle or GasOracle(
+            chain_registry=chain_registry,
+            enable_live_rpc=False,
+        )
         self.sink = sink
         self.repo = repo
         self.fsm = fsm
@@ -585,6 +592,13 @@ class MonitorPipeline:
             proxy=_site_proxy("webhook"),
         )
 
+        gas_oracle = GasOracle(
+            chain_registry=chain_registry,
+            ttl_s=60.0,
+            proxy=_site_proxy("default"),
+            enable_live_rpc=True,
+        )
+
         return cls(
             settings=settings,
             chain_registry=chain_registry,
@@ -593,6 +607,7 @@ class MonitorPipeline:
             dex_quote=dex_quote,
             bridge_collector=bridge_collector,
             goplus_collector=goplus_collector,
+            gas_oracle=gas_oracle,
             sink=sink,
             repo=repo,
             fsm=fsm,
@@ -3158,6 +3173,8 @@ class MonitorPipeline:
                 denylisted_filtered_count=denylisted_filtered_count,
             )
         await self.sink.enqueue_coarse_quotes(coarse_quotes)
+        native_prices = extract_native_prices_from_quotes(coarse_quotes, self.chain_registry)
+        await self.gas_oracle.refresh(self.settings.enabled_chains, native_prices)
         stage1_s = round(time.monotonic() - t_stage1, 4)
 
         t_graph = time.monotonic()
@@ -4068,6 +4085,7 @@ class MonitorPipeline:
                 self.dex_quote,
                 self.bridge_collector,
                 self.goplus_collector,
+                self.gas_oracle,
             ]
             await asyncio.gather(*(c.close() for c in collectors), return_exceptions=True)
 
