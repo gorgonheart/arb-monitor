@@ -253,14 +253,14 @@
 **Interfaces:**
 - Produces: Lean `build_analyst_user_payload()` with `system_verified_facts` + `cost_breakdown` and `AIDiligenceResult` containing `venue_asset_risk`, `automation_complexity`, and `trade_scale`.
 
-- [ ] **Step 1: Write failing tests in `tests/unit/test_fsm_ai_and_webhook.py`**
+- [x] **Step 1: Write failing tests in `tests/unit/test_fsm_ai_and_webhook.py`**
   - `test_analyst_payload_omits_verbose_ladder_and_includes_cost_breakdown`
   - `test_ai_diligence_result_validates_three_focus_modules_and_legacy_defaults`
   - `test_system_prompt_explicitly_forbids_restating_system_verified_facts`
-- [ ] **Step 2: Run targeted tests and confirm RED**
-- [ ] **Step 3: Implement schema & prompt refactor in `models/alert.py`, `ai/prompts.py`, `ai/analyst.py`**
-- [ ] **Step 4: Run `tests/unit/test_fsm_ai_and_webhook.py` and confirm GREEN**
-- [ ] **Step 5: Commit Task C1** (`feat(ai): refocus Stage 3 LLM audit on venue/asset risk, automation complexity, and trade scale`)
+- [x] **Step 2: Run targeted tests and confirm RED**
+- [x] **Step 3: Implement schema & prompt refactor in `models/alert.py`, `ai/prompts.py`, `ai/analyst.py`**
+- [x] **Step 4: Run `tests/unit/test_fsm_ai_and_webhook.py` and confirm GREEN**
+- [x] **Step 5: Commit Task C1** (`6e99402` — `feat(ai): refocus Stage 3 LLM audit on venue/asset risk, automation complexity, and trade scale`)
 
 ---
 
@@ -273,12 +273,12 @@
 **Interfaces:**
 - Produces: Alert cards displaying (1) 3-part cost breakdown (手续费 / Gas / 滑点) and (2) 3 structured LLM blocks (渠道与标的风险 / 自动化搭建复杂度 / 潜在交易规模), respecting WeCom 4096-byte & zero-backtick rules.
 
-- [ ] **Step 1: Write failing tests in `tests/unit/test_m3a_wecom_window_and_replay.py`**
+- [x] **Step 1: Write failing tests in `tests/unit/test_m3a_wecom_window_and_replay.py`**
   - `test_wecom_card_renders_cost_breakdown_and_three_llm_focus_sections_within_4096_bytes`
-- [ ] **Step 2: Run targeted test and confirm RED**
-- [ ] **Step 3: Update `src/arb_monitor/notifier/webhook.py`**
-- [ ] **Step 4: Run `tests/unit/test_m3a_wecom_window_and_replay.py` and `tests/unit/test_fsm_ai_and_webhook.py` and confirm GREEN**
-- [ ] **Step 5: Commit Task C2** (`feat(notifier): render 3-part cost breakdown and focused LLM audit blocks in alert cards`)
+- [x] **Step 2: Run targeted test and confirm RED**
+- [x] **Step 3: Update `src/arb_monitor/notifier/webhook.py`**
+- [x] **Step 4: Run `tests/unit/test_m3a_wecom_window_and_replay.py` and `tests/unit/test_fsm_ai_and_webhook.py` and confirm GREEN**
+- [x] **Step 5: Commit Task C2** (`f556944` — `feat(notifier): render 3-part cost breakdown and focused LLM audit blocks in alert cards`)
 
 ---
 
