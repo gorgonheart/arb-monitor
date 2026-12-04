@@ -210,15 +210,15 @@
 **Interfaces:**
 - Produces: Non-zero realistic `trading_fee_usd`, `gas_fee_usd`, `estimated_slippage_usd`, and `fee_usd` on every simulated leg; `net_profit_usd` reflects full execution cost.
 
-- [ ] **Step 1: Write failing tests in `tests/unit/test_multihop_graph_and_sim.py`**
+- [x] **Step 1: Write failing tests in `tests/unit/test_multihop_graph_and_sim.py`**
   - `test_cex_non_usd_pair_computes_trading_fee_usd_and_queue_slippage`
   - `test_dex_swap_deducts_real_gas_fallback_and_liquidity_slippage_without_double_counting_lp_fee`
   - `test_onchain_withdraw_and_deposit_account_for_fixed_fee_usd_and_transfer_gas`
   - `test_bridge_leg_derives_implied_fee_when_lifi_fee_costs_empty`
-- [ ] **Step 2: Run targeted tests and confirm RED**
-- [ ] **Step 3: Implement cost calculations in `path_graph.py`, `multihop_sim.py`, `scoring.py`, and wire `quote_usd_rates` / `token_prices_usd` from `pipeline.py`**
-- [ ] **Step 4: Run `tests/unit/test_multihop_graph_and_sim.py` and `tests/unit/test_engine_math.py` and confirm GREEN**
-- [ ] **Step 5: Commit Task B3** (`feat(engine): model trading fees, on-chain gas, and execution slippage across all multihop legs`)
+- [x] **Step 2: Run targeted tests and confirm RED**
+- [x] **Step 3: Implement cost calculations in `path_graph.py`, `multihop_sim.py`, `scoring.py`, and wire `quote_usd_rates` / `token_prices_usd` from `pipeline.py`**
+- [x] **Step 4: Run `tests/unit/test_multihop_graph_and_sim.py` and `tests/unit/test_engine_math.py` and confirm GREEN**
+- [x] **Step 5: Commit Task B3** (`e68a695` — `feat(engine): model trading fees, on-chain gas, and execution slippage across all multihop legs`)
 
 ---
 
@@ -231,13 +231,13 @@
 **Interfaces:**
 - Produces: Realized CEX/DEX/bridge/transfer costs persisted in `PaperTradeRecord` (`total_trading_fee_usd`, `total_gas_fee_usd`, `total_slippage_usd`) and summarized in `paper report`.
 
-- [ ] **Step 1: Write failing tests in `tests/unit/test_paper_drift_simulator.py`**
+- [x] **Step 1: Write failing tests in `tests/unit/test_paper_drift_simulator.py`**
   - `test_paper_cex_exit_records_nonzero_trading_fee_and_realized_slippage`
   - `test_paper_trade_record_aggregates_three_part_costs_across_all_legs`
-- [ ] **Step 2: Run targeted tests and confirm RED**
-- [ ] **Step 3: Implement updates in `paper/simulator.py` and `paper/report.py`**
-- [ ] **Step 4: Run `tests/unit/test_paper_drift_simulator.py` and confirm GREEN**
-- [ ] **Step 5: Commit Task B4** (`feat(paper): persist and report realized trading fees, gas, and slippage`)
+- [x] **Step 2: Run targeted tests and confirm RED**
+- [x] **Step 3: Implement updates in `paper/simulator.py` and `paper/report.py`**
+- [x] **Step 4: Run `tests/unit/test_paper_drift_simulator.py` and confirm GREEN**
+- [x] **Step 5: Commit Task B4** (`fd03409` — `feat(paper): persist and report realized trading fees, gas, and slippage`)
 
 ---
 
