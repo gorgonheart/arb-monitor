@@ -31,6 +31,9 @@ class ChainInfo(BaseModel):
     estimated_swap_s: int = 10
     mev_public_mempool: bool = False
     native_gas_symbol: str | None = None
+    default_swap_gas_usd: float = 0.25
+    default_transfer_gas_usd: float = 0.10
+    default_withdraw_fee_usd: float = 1.0
 
 
 class VenueAssetMapping(BaseModel):

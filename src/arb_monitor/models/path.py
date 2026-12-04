@@ -84,6 +84,9 @@ class SimulatedLegResult(BaseModel):
     out_amount: float
     min_out_amount: float
     fee_usd: float
+    trading_fee_usd: float = 0.0
+    gas_fee_usd: float = 0.0
+    estimated_slippage_usd: float = 0.0
     estimated_seconds: int
     price_impact_pct: float = 0.0
     guard_note: str = ""

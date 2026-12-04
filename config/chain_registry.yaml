@@ -17,6 +17,9 @@ chains:
     estimated_deposit_s: 300
     estimated_swap_s: 15
     mev_public_mempool: true
+    default_swap_gas_usd: 4.50
+    default_transfer_gas_usd: 1.80
+    default_withdraw_fee_usd: 5.00
     quote_token:
       symbol: "USDC"
       address: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
@@ -74,6 +77,9 @@ chains:
     estimated_deposit_s: 90
     estimated_swap_s: 6
     mev_public_mempool: true
+    default_swap_gas_usd: 0.15
+    default_transfer_gas_usd: 0.06
+    default_withdraw_fee_usd: 0.50
     quote_token:
       symbol: "USDT"
       address: "0x55d398326f99059ff775485246999027b3197955"
@@ -127,6 +133,9 @@ chains:
     estimated_deposit_s: 60
     estimated_swap_s: 5
     mev_public_mempool: false
+    default_swap_gas_usd: 0.08
+    default_transfer_gas_usd: 0.03
+    default_withdraw_fee_usd: 0.50
     quote_token:
       symbol: "USDC"
       address: "0xaf88d065e77c8cc2239327c5edb3a432268e5831"
@@ -177,6 +186,9 @@ chains:
     estimated_deposit_s: 60
     estimated_swap_s: 5
     mev_public_mempool: false
+    default_swap_gas_usd: 0.03
+    default_transfer_gas_usd: 0.01
+    default_withdraw_fee_usd: 0.50
     quote_token:
       symbol: "USDC"
       address: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
@@ -224,6 +236,9 @@ chains:
     estimated_deposit_s: 30
     estimated_swap_s: 5
     mev_public_mempool: false
+    default_swap_gas_usd: 0.02
+    default_transfer_gas_usd: 0.005
+    default_withdraw_fee_usd: 0.50
     quote_token:
       symbol: "USDC"
       address: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
@@ -267,6 +282,9 @@ chains:
     estimated_deposit_s: 5
     estimated_swap_s: 3
     mev_public_mempool: false
+    default_swap_gas_usd: 0.05
+    default_transfer_gas_usd: 0.02
+    default_withdraw_fee_usd: 0.50
     quote_token:
       symbol: "USDC"
       address: "0xb88339cb7199b77e23db6e890353e22632ba630f"
@@ -304,6 +322,9 @@ chains:
     estimated_deposit_s: 60
     estimated_swap_s: 6
     mev_public_mempool: false
+    default_swap_gas_usd: 1.80
+    default_transfer_gas_usd: 1.20
+    default_withdraw_fee_usd: 1.00
     quote_token:
       symbol: "USDT"
       address: "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"

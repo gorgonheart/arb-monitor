@@ -403,3 +403,122 @@ def test_parse_multiplier_symbol_handles_1m_and_1k_without_breaking_1inch() -> N
     assert parse_multiplier_symbol("1000PEPE") == (Decimal("1000"), "PEPE")
     assert parse_multiplier_symbol("1INCH") == (Decimal("1"), "1INCH")
     assert parse_multiplier_symbol("1M") == (Decimal("1"), "1M")
+
+
+def test_chain_registry_loads_default_gas_and_withdraw_fallbacks() -> None:
+    reg = ChainRegistry.from_yaml(Path("config/chain_registry.yaml"))
+    expected = {
+        "eip155:1": (4.50, 1.80, 5.00),
+        "eip155:56": (0.15, 0.06, 0.50),
+        "eip155:42161": (0.08, 0.03, 0.50),
+        "eip155:8453": (0.03, 0.01, 0.50),
+        "solana:mainnet": (0.02, 0.005, 0.50),
+        "eip155:999": (0.05, 0.02, 0.50),
+        "tron:mainnet": (1.80, 1.20, 1.00),
+    }
+    for chain_id, (swap_gas, transfer_gas, wd_fee) in expected.items():
+        info = reg.get_chain(chain_id)
+        assert info is not None
+        assert info.default_swap_gas_usd == pytest.approx(swap_gas)
+        assert info.default_transfer_gas_usd == pytest.approx(transfer_gas)
+        assert info.default_withdraw_fee_usd == pytest.approx(wd_fee)
+
+
+def test_legacy_leg_and_paper_models_deserialize_with_zero_cost_defaults() -> None:
+    from arb_monitor.models.handoff import ExecutionLegSpec
+    from arb_monitor.models.path import SimulatedLegResult
+    from arb_monitor.paper.models import PaperTradeLegEval, PaperTradeRecord
+
+    now = datetime(2026, 12, 4, 0, 0, tzinfo=timezone.utc)
+
+    sim_leg = SimulatedLegResult.model_validate(
+        {
+            "step": 1,
+            "kind": "CEX_SPOT_BUY",
+            "venue": "binance",
+            "pair_or_route": "SOL/USDT",
+            "in_asset": "USDT",
+            "out_asset": "SOL",
+            "in_amount": 500.0,
+            "out_amount": 2.5,
+            "min_out_amount": 2.47,
+            "fee_usd": 0.5,
+            "estimated_seconds": 2,
+        }
+    )
+    assert sim_leg.trading_fee_usd == 0.0
+    assert sim_leg.gas_fee_usd == 0.0
+    assert sim_leg.estimated_slippage_usd == 0.0
+
+    exec_leg = ExecutionLegSpec.model_validate(
+        {
+            "step": 1,
+            "kind": "DEX_SWAP",
+            "venue": "raydium",
+            "chain_id": "solana:mainnet",
+            "pair_or_route": "SOL->USDC",
+            "in_asset": "SOL",
+            "out_asset": "USDC",
+            "in_amount": 2.5,
+            "expected_out_amount": 520.0,
+            "min_out_amount": 514.8,
+            "fee_usd": 0.02,
+            "estimated_seconds": 5,
+        }
+    )
+    assert exec_leg.trading_fee_usd == 0.0
+    assert exec_leg.gas_fee_usd == 0.0
+    assert exec_leg.estimated_slippage_usd == 0.0
+
+    spread_sim = SpreadSimulation.model_validate(
+        {"capital_usd": 500.0, "feasible": True, "net_profit_usd": 19.5, "net_spread_pct": 0.039}
+    )
+    assert spread_sim.total_trading_fee_usd == 0.0
+    assert spread_sim.total_gas_fee_usd == 0.0
+    assert spread_sim.total_slippage_usd == 0.0
+
+    paper_leg = PaperTradeLegEval.model_validate(
+        {
+            "step": 1,
+            "kind": "CEX_SPOT_BUY",
+            "venue": "binance",
+            "pair_or_route": "SOL/USDT",
+            "phase": "ENTRY_LOCKED",
+            "in_amount": 500.0,
+            "predicted_out_amount": 2.5,
+            "realized_out_amount": 2.5,
+        }
+    )
+    assert paper_leg.trading_fee_usd == 0.0
+    assert paper_leg.gas_fee_usd == 0.0
+    assert paper_leg.estimated_slippage_usd == 0.0
+
+    paper_rec = PaperTradeRecord.model_validate(
+        {
+            "trade_id": "t-1",
+            "candidate_id": "c-1",
+            "path_signature": "sig-1",
+            "route_type": "CEX_DEX",
+            "target_canonical_id": "solana",
+            "target_symbol": "SOL",
+            "handoff_tier": "TIER_A_TRIAL_EXEC",
+            "capital_mode": "trial",
+            "t0_ts": now,
+            "t_exit_ts": now,
+            "simulated_transit_s": 30.0,
+            "capital_usd": 500.0,
+            "predicted_net_spread_pct": 0.08,
+            "predicted_net_profit_usd": 40.0,
+            "realized_v_out_usd": 538.0,
+            "realized_net_spread_pct": 0.076,
+            "realized_net_profit_usd": 38.0,
+            "drift_usd": -2.0,
+            "drift_bps": -40.0,
+            "exit_feasible": True,
+            "win": True,
+            "legs_json": "[]",
+        }
+    )
+    assert paper_rec.total_trading_fee_usd == 0.0
+    assert paper_rec.total_gas_fee_usd == 0.0
+    assert paper_rec.total_slippage_usd == 0.0

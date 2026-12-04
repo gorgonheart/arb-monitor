@@ -39,6 +39,9 @@ class SpreadSimulation(BaseModel):
     transfer_usd: float = 0.0
     gas_sell_usd: float = 0.0
     total_fixed_cost_usd: float = 0.0
+    total_trading_fee_usd: float = 0.0
+    total_gas_fee_usd: float = 0.0
+    total_slippage_usd: float = 0.0
     net_profit_usd: float = 0.0
     net_spread_pct: float = 0.0
 

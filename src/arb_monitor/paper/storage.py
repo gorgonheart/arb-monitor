@@ -54,6 +54,9 @@ PAPER_TRADES_ARROW_SCHEMA = pa.schema(
         pa.field("wallet_status_verified", pa.bool_(), nullable=True),
         pa.field("ai_verdict", pa.string(), nullable=True),
         pa.field("downsized_from_usd", pa.float64(), nullable=True),
+        pa.field("total_trading_fee_usd", pa.float64(), nullable=True),
+        pa.field("total_gas_fee_usd", pa.float64(), nullable=True),
+        pa.field("total_slippage_usd", pa.float64(), nullable=True),
         pa.field("legs_json", pa.string(), nullable=False),
     ]
 )
@@ -93,6 +96,9 @@ def _record_to_row(record: PaperTradeRecord) -> dict[str, Any]:
         "wallet_status_verified": record.wallet_status_verified,
         "ai_verdict": record.ai_verdict,
         "downsized_from_usd": record.downsized_from_usd,
+        "total_trading_fee_usd": float(record.total_trading_fee_usd),
+        "total_gas_fee_usd": float(record.total_gas_fee_usd),
+        "total_slippage_usd": float(record.total_slippage_usd),
         "legs_json": record.legs_json,
     }
 

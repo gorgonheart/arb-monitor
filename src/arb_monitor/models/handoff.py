@@ -60,6 +60,9 @@ class ExecutionLegSpec(BaseModel):
     expected_out_amount: float
     min_out_amount: float
     fee_usd: float = 0.0
+    trading_fee_usd: float = 0.0
+    gas_fee_usd: float = 0.0
+    estimated_slippage_usd: float = 0.0
     estimated_seconds: int = 0
     price_impact_pct: float = 0.0
     guard_note: str = ""

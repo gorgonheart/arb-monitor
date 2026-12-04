@@ -25,6 +25,9 @@ class PaperTradeLegEval(BaseModel):
     predicted_out_amount: float
     realized_out_amount: float
     fee_usd: float = 0.0
+    trading_fee_usd: float = 0.0
+    gas_fee_usd: float = 0.0
+    estimated_slippage_usd: float = 0.0
     estimated_seconds: int = 0
     status: str = "ok"
 
@@ -58,6 +61,9 @@ class PaperTradeRecord(BaseModel):
     wallet_status_verified: bool | None = None
     ai_verdict: str | None = None
     downsized_from_usd: float | None = None
+    total_trading_fee_usd: float = 0.0
+    total_gas_fee_usd: float = 0.0
+    total_slippage_usd: float = 0.0
     legs_json: str
 
 
