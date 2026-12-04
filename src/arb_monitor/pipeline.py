@@ -4084,6 +4084,7 @@ class MonitorPipeline:
         self._logger.info(
             "cycle_stage_timings",
             cycle=self._cycle_count,
+            pruned_dominated_multihop=graph_search_stats.get("pruned_dominated_multihop", 0),
             **stage_timings_s,
         )
 
