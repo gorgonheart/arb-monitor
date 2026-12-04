@@ -294,12 +294,12 @@
 **Interfaces:**
 - Produces: Deterministic soft-timeout truncation returning best paths found before deadline, eliminating `948s` tail cycles.
 
-- [ ] **Step 1: Write failing test in `tests/unit/test_multihop_graph_and_sim.py`**
+- [x] **Step 1: Write failing test in `tests/unit/test_multihop_graph_and_sim.py`**
   - `test_discover_multihop_paths_truncates_cleanly_on_search_timeout_and_returns_partial_best`
-- [ ] **Step 2: Run targeted test and confirm RED**
-- [ ] **Step 3: Implement deadline guard in `path_graph.py` and wire config in `pipeline.py`**
-- [ ] **Step 4: Run `tests/unit/test_multihop_graph_and_sim.py` and confirm GREEN**
-- [ ] **Step 5: Commit Task D1** (`feat(graph): add bounded DFS time budget to eliminate multi-minute tail cycles`)
+- [x] **Step 2: Run targeted test and confirm RED**
+- [x] **Step 3: Implement deadline guard in `path_graph.py` and wire config in `pipeline.py`**
+- [x] **Step 4: Run `tests/unit/test_multihop_graph_and_sim.py` and confirm GREEN**
+- [x] **Step 5: Commit Task D1** (`1b41f88` — `feat(graph): add bounded DFS time budget to eliminate multi-minute tail cycles`)
 
 ---
 
@@ -313,12 +313,13 @@
 **Interfaces:**
 - Produces: Per-symbol hourly cap preventing single-asset dominance (`GRAM`/`XSTRC` 40/72 pattern) plus memory/swap visibility in health telemetry.
 
-- [ ] **Step 1: Write failing tests in `tests/unit/test_m3a_sizing_and_audit.py`**
+- [x] **Step 1: Write failing tests in `tests/unit/test_m3a_sizing_and_audit.py`**
   - `test_paper_simulator_caps_hourly_admissions_per_symbol_with_audit_reason`
-- [ ] **Step 2: Run targeted test and confirm RED**
-- [ ] **Step 3: Implement concentration guard and health RSS/swap snapshot**
-- [ ] **Step 4: Run `tests/unit/test_m3a_sizing_and_audit.py` and confirm GREEN**
-- [ ] **Step 5: Commit Task D2** (`feat(paper,ops): add per-symbol hourly concentration guard and RSS/swap telemetry`)
+  - `test_health_monitor_status_summary_reports_rss_and_swap_telemetry`
+- [x] **Step 2: Run targeted test and confirm RED**
+- [x] **Step 3: Implement concentration guard and health RSS/swap snapshot**
+- [x] **Step 4: Run `tests/unit/test_m3a_sizing_and_audit.py` and confirm GREEN**
+- [x] **Step 5: Commit Task D2** (`251113c` — `feat(paper,ops): add per-symbol hourly concentration guard and RSS/swap telemetry`)
 
 ---
 
@@ -327,7 +328,7 @@
 - [ ] **Full unit & integration test suite:**
   - `PYTHONPATH=E:/arbitrage/src C:\Users\Administrator\miniconda3\envs\alpha311\python.exe -m pytest -v -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest`
   - Expected: All existing + new tests PASS (`0` failed).
-- [ ] **Black-Swan regression gate:**
+- [x] **Black-Swan regression gate:**
   - `PYTHONPATH=E:/arbitrage/src C:\Users\Administrator\miniconda3\envs\alpha311\python.exe -m arb_monitor.diagnostics.black_swan --json`
   - Expected: `9/9 PASS`.
 - [ ] **Preflight gate:**
