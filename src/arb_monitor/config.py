@@ -47,13 +47,13 @@ class ThresholdsConfig(BaseModel):
         default_factory=lambda: [100.0, 500.0, 5000.0]
     )
     max_combined_tax: float = 0.15
-    max_transform_hops: int = 4
-    max_total_legs: int = 6
+    max_transform_hops: int = 3
+    max_total_legs: int = 5
     multihop_coarse_spread_pct: float = 0.12
     max_stage2_candidates_per_cycle: int = 25
     max_single_bridge_seconds: int = 600
     max_total_path_duration_s: int = 900
-    min_projected_arrival_spread_pct: float = 0.05
+    min_projected_arrival_spread_pct: float = 0.07
     min_handoff_net_spread_pct: float = 0.15
     min_net_profit_usd: float = 25.0
     tier_a_min_profit_usd: float = 35.0
@@ -90,7 +90,7 @@ class ThresholdsConfig(BaseModel):
     enable_dynamic_hubs: bool = True
     hub_min_volume_24h_usd: float = 5_000_000.0
     hub_min_dex_liquidity_usd: float = 500_000.0
-    max_dynamic_hubs: int = 20
+    max_dynamic_hubs: int = 10
     amm_fallback_chains: list[str] = Field(default_factory=lambda: ["tron:mainnet"])
     amm_fallback_haircut_bps: int = 50
     symbol_denylist: list[str] = Field(default_factory=list)

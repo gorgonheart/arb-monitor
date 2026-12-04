@@ -32,8 +32,10 @@ def test_chain_registry_loads_expanded_hubs_and_latency_defaults():
 
 def test_settings_example_loads_phase2_latency_hub_and_scoring_defaults():
     settings = AppSettings.from_yaml(Path("config/settings.example.yaml"))
-    assert settings.thresholds.max_transform_hops == 4
-    assert settings.thresholds.max_total_legs == 6
+    assert settings.thresholds.max_transform_hops == 3
+    assert settings.thresholds.max_total_legs == 5
+    assert settings.thresholds.max_dynamic_hubs == 10
+    assert settings.thresholds.min_projected_arrival_spread_pct == 0.07
     assert settings.thresholds.max_single_bridge_seconds == 600
     assert settings.thresholds.max_total_path_duration_s == 900
     assert settings.thresholds.enable_dynamic_hubs is True
@@ -141,7 +143,10 @@ def test_dual_track_profile_templates_and_settings_example_load_cleanly():
     assert prod_cfg.thresholds.min_handoff_net_spread_pct == 0.15
     assert prod_cfg.thresholds.net_spread_pct == 0.20
     assert prod_cfg.thresholds.marginal_capacity_spread_pct == 0.05
-    assert prod_cfg.thresholds.min_projected_arrival_spread_pct == 0.05
+    assert prod_cfg.thresholds.min_projected_arrival_spread_pct == 0.07
+    assert prod_cfg.thresholds.max_dynamic_hubs == 10
+    assert prod_cfg.thresholds.max_transform_hops == 3
+    assert prod_cfg.thresholds.max_total_legs == 5
     assert prod_cfg.thresholds.trial_capital_usd == 500.0
     assert prod_cfg.thresholds.min_net_profit_usd == 25.0
     assert prod_cfg.thresholds.tier_a_min_profit_usd == 35.0
@@ -152,12 +157,15 @@ def test_dual_track_profile_templates_and_settings_example_load_cleanly():
 
     assert val_cfg.thresholds.min_dex_liquidity_usd == 30000.0
     assert val_cfg.thresholds.min_volume_24h_usd == 20000.0
-    assert val_cfg.thresholds.coarse_spread_pct == 0.015
-    assert val_cfg.thresholds.multihop_coarse_spread_pct == 0.010
-    assert val_cfg.thresholds.min_handoff_net_spread_pct == 0.010
-    assert val_cfg.thresholds.net_spread_pct == 0.020
-    assert val_cfg.thresholds.marginal_capacity_spread_pct == 0.005
-    assert val_cfg.thresholds.min_projected_arrival_spread_pct == 0.003
+    assert val_cfg.thresholds.coarse_spread_pct == 0.07
+    assert val_cfg.thresholds.multihop_coarse_spread_pct == 0.06
+    assert val_cfg.thresholds.min_handoff_net_spread_pct == 0.07
+    assert val_cfg.thresholds.net_spread_pct == 0.07
+    assert val_cfg.thresholds.marginal_capacity_spread_pct == 0.03
+    assert val_cfg.thresholds.min_projected_arrival_spread_pct == 0.07
+    assert val_cfg.thresholds.max_dynamic_hubs == 10
+    assert val_cfg.thresholds.max_transform_hops == 3
+    assert val_cfg.thresholds.max_total_legs == 5
     assert val_cfg.thresholds.trial_capital_usd == 500.0
     assert val_cfg.thresholds.min_net_profit_usd == 2.0
     assert val_cfg.thresholds.tier_a_min_profit_usd == 5.0

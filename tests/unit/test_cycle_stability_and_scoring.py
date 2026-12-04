@@ -482,3 +482,67 @@ def test_persistent_static_dislocation_caps_tier_a_to_tier_b():
     assert score_f > 80.0
     assert "PERSISTENT_STATIC_DISLOCATION" not in risk_f.execution_risk_flags
     assert tier_f == "TIER_A_TRIAL_EXEC"
+
+
+def test_high_threshold_7pct_validation_profile_blocks_sub_7pct_from_handoff_and_admits_8pct():
+    from pathlib import Path
+    from arb_monitor.config import AppSettings
+
+    cfg = AppSettings.from_yaml(Path("config/profiles/validation.example.yaml"))
+    thresholds = cfg.thresholds
+    assert thresholds.multihop_coarse_spread_pct >= 0.06
+    assert thresholds.min_handoff_net_spread_pct >= 0.07
+    assert thresholds.min_projected_arrival_spread_pct >= 0.07
+    assert thresholds.net_spread_pct >= 0.07
+    assert thresholds.max_dynamic_hubs == 10
+    assert thresholds.max_transform_hops == 3
+    assert thresholds.max_total_legs == 5
+
+    path = _sample_path()
+    stab = StabilityMetrics(
+        consecutive_duration_min=3,
+        decay_slope_10m=0.0,
+        bilateral_turnover_15m_usd=(30_000.0, 25_000.0),
+        low_sell_turnover_warning=False,
+    )
+    clean_sec = SecurityReport(
+        chain_id="solana:mainnet",
+        contract_address="7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr",
+    )
+
+    sub7_cap = _sample_capacity(1000.0, 0.065)
+    _, _, tier_sub7, risk_sub7, _ = score_and_classify_candidate(
+        path=path,
+        capacity=sub7_cap,
+        stability=stab,
+        security=clean_sec,
+        trigger_net_spread_pct=0.065,
+        wallet_status_verified=True,
+        estimated_total_duration_s=95,
+        max_leg_price_impact_pct=0.002,
+        dex_pool_liquidity_usd=250_000.0,
+        chain_public_mempool=False,
+        dislocation_flags=[],
+        thresholds=thresholds,
+    )
+    assert tier_sub7 == "WATCHLIST"
+    assert "LATENCY_DECAY_RISK" in risk_sub7.execution_risk_flags
+
+    above7_cap = _sample_capacity(1000.0, 0.08)
+    score_8, _, tier_8, risk_8, _ = score_and_classify_candidate(
+        path=path,
+        capacity=above7_cap,
+        stability=stab,
+        security=clean_sec,
+        trigger_net_spread_pct=0.08,
+        wallet_status_verified=True,
+        estimated_total_duration_s=95,
+        max_leg_price_impact_pct=0.002,
+        dex_pool_liquidity_usd=250_000.0,
+        chain_public_mempool=False,
+        dislocation_flags=[],
+        thresholds=thresholds,
+    )
+    assert score_8 >= thresholds.tier_a_min_score
+    assert "LATENCY_DECAY_RISK" not in risk_8.execution_risk_flags
+    assert tier_8 == "TIER_A_TRIAL_EXEC"

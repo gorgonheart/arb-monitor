@@ -1,4 +1,4 @@
-# Dual-Track Validation Profile (Routine 1%-4% Small-Spread Functional & Paper-Drift Validation)
+# Dual-Track Validation Profile (>= 7% High-Spread Functional & Paper-Drift Validation)
 # Writes strictly into isolated data/validation/ so production data/ is never polluted.
 
 cexs:
@@ -109,9 +109,9 @@ proxies:
     webhook: "auto"
 
 thresholds:
-  coarse_spread_pct: 0.015
-  net_spread_pct: 0.020
-  marginal_capacity_spread_pct: 0.005
+  coarse_spread_pct: 0.07
+  net_spread_pct: 0.07
+  marginal_capacity_spread_pct: 0.03
   min_dex_liquidity_usd: 30000.0
   min_volume_24h_usd: 20000.0
   min_duration_minutes: 2
@@ -127,14 +127,14 @@ thresholds:
     - 500.0
     - 5000.0
   max_combined_tax: 0.15
-  max_transform_hops: 4
-  max_total_legs: 6
-  multihop_coarse_spread_pct: 0.010
+  max_transform_hops: 3
+  max_total_legs: 5
+  multihop_coarse_spread_pct: 0.06
   max_stage2_candidates_per_cycle: 40
   max_single_bridge_seconds: 600
   max_total_path_duration_s: 900
-  min_projected_arrival_spread_pct: 0.003
-  min_handoff_net_spread_pct: 0.010
+  min_projected_arrival_spread_pct: 0.07
+  min_handoff_net_spread_pct: 0.07
   min_net_profit_usd: 2.0
   tier_a_min_profit_usd: 5.0
   tier_a_min_score: 65.0
@@ -167,7 +167,7 @@ thresholds:
   enable_dynamic_hubs: true
   hub_min_volume_24h_usd: 5000000.0
   hub_min_dex_liquidity_usd: 500000.0
-  max_dynamic_hubs: 20
+  max_dynamic_hubs: 10
   amm_fallback_chains:
     - "tron:mainnet"
   amm_fallback_haircut_bps: 50
