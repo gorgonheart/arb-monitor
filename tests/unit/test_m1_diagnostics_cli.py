@@ -731,3 +731,50 @@ async def test_hours_24_window_does_not_bridge_large_pre_boundary_gap(tmp_path: 
     report = generate_shadow_run_report(tmp_path, hours=24.0)
     assert report.observed_span_hours < 24.0
     assert report.exit_gate.span_hours_ok is False
+
+
+@pytest.mark.asyncio
+async def test_m1_report_passes_exit_gate_when_p95_exceeded_in_advisory_mode(
+    tmp_path: Path,
+) -> None:
+    """In default advisory mode, p95 > limit is recorded as an observability warning without failing exit_gate."""
+    await _seed_telemetry_cycles(tmp_path, num_cycles=27, regular_duration_s=210.0)
+    _seed_venue_mapping(tmp_path, {"binance": (10, 10)})
+
+    report = generate_shadow_run_report(tmp_path, hours=72.0)
+    assert report.p95_advisory is True
+    assert report.exit_gate.p95_advisory is True
+    assert report.exit_gate.regular_cycle_p95_ok is False
+    assert report.exit_gate.span_hours_ok is True
+    assert report.exit_gate.wallet_coverage_ok is True
+    assert report.exit_gate.zero_fatal_errors_ok is True
+    assert report.exit_gate.passed is True
+    assert any("p95" in w.lower() and "advisory" in w.lower() for w in report.observability_warnings)
+
+    md = render_shadow_report_markdown(report)
+    assert "advisory" in md.lower()
+    assert "Observability Warnings" in md
+
+
+@pytest.mark.asyncio
+async def test_m1_report_fails_exit_gate_when_strict_p95_enabled(
+    tmp_path: Path,
+) -> None:
+    """With p95_advisory=False (--strict-p95), p95 >= limit remains a blocking exit gate."""
+    from arb_monitor.diagnostics.report import build_arg_parser
+
+    await _seed_telemetry_cycles(tmp_path, num_cycles=27, regular_duration_s=210.0)
+    _seed_venue_mapping(tmp_path, {"binance": (10, 10)})
+
+    report = generate_shadow_run_report(tmp_path, hours=72.0, p95_advisory=False)
+    assert report.p95_advisory is False
+    assert report.exit_gate.p95_advisory is False
+    assert report.exit_gate.regular_cycle_p95_ok is False
+    assert report.exit_gate.passed is False
+    assert any("p95" in r.lower() for r in report.exit_gate.reasons)
+    assert report.observability_warnings == []
+
+    parser = build_arg_parser()
+    assert parser.parse_args([]).p95_advisory is True
+    assert parser.parse_args(["--p95-advisory"]).p95_advisory is True
+    assert parser.parse_args(["--strict-p95"]).p95_advisory is False

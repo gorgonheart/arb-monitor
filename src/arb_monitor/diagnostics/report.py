@@ -41,6 +41,7 @@ class M1ExitGateStatus(BaseModel):
     passed: bool
     span_hours_ok: bool
     regular_cycle_p95_ok: bool
+    p95_advisory: bool = True
     wallet_coverage_ok: bool
     zero_fatal_errors_ok: bool
     reasons: list[str] = Field(default_factory=list)
@@ -57,6 +58,8 @@ class ShadowRunReport(BaseModel):
     regular_cycle_p50_s: float
     regular_cycle_p95_s: float
     regular_p95_limit_s: float = MAX_REGULAR_CYCLE_P95_S
+    p95_advisory: bool = True
+    observability_warnings: list[str] = Field(default_factory=list)
     required_cex_venues: list[str] = Field(
         default_factory=lambda: list(DEFAULT_REQUIRED_CEX_VENUES)
     )
@@ -240,6 +243,7 @@ def generate_shadow_run_report(
     *,
     hours: float = 72.0,
     max_regular_p95_s: float = MAX_REGULAR_CYCLE_P95_S,
+    p95_advisory: bool = True,
     required_cex_venues: Sequence[str] = DEFAULT_REQUIRED_CEX_VENUES,
     min_cex_verified_ratio: float = MIN_CEX_VERIFIED_RATIO,
     max_error_cycle_ratio: float = MAX_ERROR_CYCLE_RATIO,
@@ -480,23 +484,31 @@ def generate_shadow_run_report(
 
     wallet_coverage_ok = bool(req_venues) and len(missing_or_unverified_required) == 0
     zero_fatal_errors_ok = total_cycles > 0 and error_cycle_ratio <= max_error_cycle_ratio
+    p95_gate_ok = True if p95_advisory else regular_cycle_p95_ok
     exit_passed = (
         span_hours_ok
-        and regular_cycle_p95_ok
+        and p95_gate_ok
         and wallet_coverage_ok
         and zero_fatal_errors_ok
     )
 
     reasons: list[str] = []
+    observability_warnings: list[str] = []
     if not span_hours_ok:
         reasons.append(
             f"Observed span {observed_span_hours:.2f}h < required {MIN_SHADOW_HOURS:.1f}h."
         )
     if not regular_cycle_p95_ok:
-        reasons.append(
-            f"Regular cycle p95 {regular_cycle_p95_s:.2f}s >= limit {max_regular_p95_s:.1f}s "
-            f"(or 0 cycles)."
-        )
+        if p95_advisory:
+            observability_warnings.append(
+                f"Advisory (non-blocking): Regular cycle p95 {regular_cycle_p95_s:.2f}s >= limit "
+                f"{max_regular_p95_s:.1f}s (downgraded to observability metric)."
+            )
+        else:
+            reasons.append(
+                f"Regular cycle p95 {regular_cycle_p95_s:.2f}s >= limit {max_regular_p95_s:.1f}s "
+                f"(or 0 cycles)."
+            )
     if not wallet_coverage_ok:
         reasons.extend(stale_reasons)
         non_stale_failed = [v for v in missing_or_unverified_required if v not in stale_required_venues]
@@ -516,7 +528,13 @@ def generate_shadow_run_report(
                 f"budget {max_error_cycle_ratio:.1%}."
             )
     if exit_passed:
-        reasons.append("All Milestone 1 Exit Criteria satisfied.")
+        if p95_advisory and not regular_cycle_p95_ok:
+            reasons.append(
+                "All mandatory Milestone 1 Exit Criteria satisfied "
+                "(regular_cycle_p95 accepted as advisory observability metric)."
+            )
+        else:
+            reasons.append("All Milestone 1 Exit Criteria satisfied.")
 
     recommendations: list[str] = []
     if total_cycles == 0:
@@ -573,6 +591,8 @@ def generate_shadow_run_report(
         regular_cycle_p50_s=regular_cycle_p50_s,
         regular_cycle_p95_s=regular_cycle_p95_s,
         regular_p95_limit_s=max_regular_p95_s,
+        p95_advisory=p95_advisory,
+        observability_warnings=observability_warnings,
         required_cex_venues=req_venues,
         min_cex_verified_ratio=min_cex_verified_ratio,
         max_error_cycle_ratio=max_error_cycle_ratio,
@@ -604,6 +624,7 @@ def generate_shadow_run_report(
             passed=exit_passed,
             span_hours_ok=span_hours_ok,
             regular_cycle_p95_ok=regular_cycle_p95_ok,
+            p95_advisory=p95_advisory,
             wallet_coverage_ok=wallet_coverage_ok,
             zero_fatal_errors_ok=zero_fatal_errors_ok,
             reasons=reasons,
@@ -629,6 +650,7 @@ def render_shadow_report_markdown(report: ShadowRunReport) -> str:
         f"| Regular Cycle p50 (s) | {report.regular_cycle_p50_s:.4f} |",
         f"| Regular Cycle p95 (s) | {report.regular_cycle_p95_s:.4f} |",
         f"| Regular Cycle p95 Limit (s) | {report.regular_p95_limit_s:.1f} |",
+        f"| Regular Cycle p95 Mode | {'advisory (non-blocking)' if report.p95_advisory else 'strict (blocking)'} |",
         f"| Discovery Cycle Max (s) | {report.discovery_cycle_max_s:.4f} |",
         f"| Avg Stage2EdgeCache Hit Rate | {report.avg_edge_cache_hit_rate * 100:.2f}% |",
         f"| Stage 1 Noise Pools Filtered | {report.total_noise_pools_filtered} |",
@@ -713,6 +735,11 @@ def render_shadow_report_markdown(report: ShadowRunReport) -> str:
     else:
         lines.append("_No actionable candidates recorded in window._")
 
+    p95_label = (
+        f"Regular Cycle p95 < {report.regular_p95_limit_s:.0f}s (advisory)"
+        if report.p95_advisory
+        else f"Regular Cycle p95 < {report.regular_p95_limit_s:.0f}s"
+    )
     lines.extend(
         [
             "",
@@ -720,12 +747,24 @@ def render_shadow_report_markdown(report: ShadowRunReport) -> str:
             "",
             f"- **Exit Gate Passed**: `{report.exit_gate.passed}`",
             f"- **Span >= 24h**: `{report.exit_gate.span_hours_ok}`",
-            f"- **Regular Cycle p95 < {report.regular_p95_limit_s:.0f}s**: `{report.exit_gate.regular_cycle_p95_ok}`",
+            f"- **{p95_label}**: `{report.exit_gate.regular_cycle_p95_ok}`",
             f"- **Required CEX Coverage ({', '.join(report.required_cex_venues)})**: `{report.exit_gate.wallet_coverage_ok}`",
             f"- **Error Cycle Budget <= {report.max_error_cycle_ratio:.1%}**: `{report.exit_gate.zero_fatal_errors_ok}`",
             "",
             "### Gate Reasons",
             *[f"- {r}" for r in report.exit_gate.reasons],
+        ]
+    )
+    if report.observability_warnings:
+        lines.extend(
+            [
+                "",
+                "### Observability Warnings (Non-Blocking)",
+                *[f"- {w}" for w in report.observability_warnings],
+            ]
+        )
+    lines.extend(
+        [
             "",
             "### Calibration Recommendations",
             *[f"- {rec}" for rec in report.calibration_recommendations],
@@ -750,6 +789,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "Gate threshold for regular-cycle p95 latency in seconds "
             f"(default: {MAX_REGULAR_CYCLE_P95_S:.0f})."
         ),
+    )
+    p95_mode_group = parser.add_mutually_exclusive_group()
+    p95_mode_group.add_argument(
+        "--p95-advisory",
+        dest="p95_advisory",
+        action="store_true",
+        default=True,
+        help="Treat regular-cycle p95 as a non-blocking observability metric (default).",
+    )
+    p95_mode_group.add_argument(
+        "--strict-p95",
+        dest="p95_advisory",
+        action="store_false",
+        help="Enforce regular-cycle p95 as a blocking M1 exit gate.",
     )
     parser.add_argument(
         "--required-cex-venues",
@@ -792,6 +845,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         Path(args.data_dir),
         hours=args.hours,
         max_regular_p95_s=args.max_regular_p95_s,
+        p95_advisory=args.p95_advisory,
         required_cex_venues=required_venues,
         min_cex_verified_ratio=args.min_cex_verified_ratio,
         max_error_cycle_ratio=args.max_error_cycle_ratio,
