@@ -118,8 +118,8 @@ class AIAnalyst:
                     "function": {
                         "name": "web_search",
                         "description": (
-                            "Search for CEX delisting, deposit/withdraw maintenance notices, "
-                            "token migrations, or project exploit reports."
+                            "Search for CEX/Hybrid-DEX delisting, deposit/withdraw maintenance or freeze notices, "
+                            "tokenized-stock/RWA issuer rules, token migrations, bridge incidents, or project exploits."
                         ),
                         "parameters": {
                             "type": "object",
@@ -203,8 +203,8 @@ class AIAnalyst:
                 {
                     "name": "web_search",
                     "description": (
-                        "Search for CEX delisting, deposit/withdraw maintenance notices, "
-                        "token migrations, or project exploit reports."
+                        "Search for CEX/Hybrid-DEX delisting, deposit/withdraw maintenance or freeze notices, "
+                        "tokenized-stock/RWA issuer rules, token migrations, bridge incidents, or project exploits."
                     ),
                     "input_schema": {
                         "type": "object",
@@ -222,7 +222,7 @@ class AIAnalyst:
         for round_idx in range(_MAX_TOOL_ROUNDS + 1):
             body: dict[str, Any] = {
                 "model": self.config.model,
-                "max_tokens": 1024,
+                "max_tokens": 1536,
                 "system": SYSTEM_PROMPT_DIRECTIVE,
                 "messages": messages,
             }

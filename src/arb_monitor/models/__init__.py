@@ -1,6 +1,13 @@
 """Pydantic v2 domain models for arb_monitor."""
 
-from arb_monitor.models.alert import AIDiligenceResult, AnomalyCandidate, SecurityReport
+from arb_monitor.models.alert import (
+    AIDiligenceResult,
+    AnomalyCandidate,
+    AutomationComplexityAssessment,
+    SecurityReport,
+    TradeScaleAssessment,
+    VenueAssetRiskAssessment,
+)
 from arb_monitor.models.analysis import (
     AIVerdictLabel,
     CapacityProfile,
@@ -50,6 +57,7 @@ __all__ = [
     "AIDiligenceResult",
     "AIVerdictLabel",
     "AnomalyCandidate",
+    "AutomationComplexityAssessment",
     "BridgeQuoteLadder",
     "BridgeQuoteTier",
     "CandidatePath",
@@ -80,6 +88,8 @@ __all__ = [
     "SpreadSimulation",
     "StabilityMetrics",
     "SweetSpotLabel",
+    "TradeScaleAssessment",
     "VenueAssetMapping",
+    "VenueAssetRiskAssessment",
     "VerifiedSpreadRecord",
 ]

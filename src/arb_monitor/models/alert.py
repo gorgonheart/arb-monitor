@@ -62,6 +62,37 @@ class SecurityReport(BaseModel):
         return flags
 
 
+class VenueAssetRiskAssessment(BaseModel):
+    """Stage 3 LLM assessment of venue counterparty/wallet risk and token/asset structural risk."""
+
+    risk_level: Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"]
+    asset_risks: list[str] = Field(default_factory=list)
+    venue_risks: list[str] = Field(default_factory=list)
+    search_findings: str = Field(default="", max_length=400)
+
+
+class AutomationComplexityAssessment(BaseModel):
+    """Stage 3 LLM assessment of engineering complexity to automate this arbitrage route."""
+
+    complexity_level: Literal["LOW", "MEDIUM", "HIGH", "PROHIBITIVE"]
+    estimated_build_effort: str = Field(default="", max_length=200)
+    key_blockers: list[str] = Field(default_factory=list)
+
+
+class TradeScaleAssessment(BaseModel):
+    """Stage 3 LLM assessment of realistic single-clip and daily tradable capacity."""
+
+    estimated_single_trade_usd: float = Field(default=0.0, ge=0.0)
+    estimated_daily_capacity_usd: float = Field(default=0.0, ge=0.0)
+    scale_tier: Literal[
+        "MICRO_<1K",
+        "SMALL_1K_10K",
+        "MEDIUM_10K_100K",
+        "LARGE_>100K",
+    ] = "MICRO_<1K"
+    scaling_bottleneck: str = Field(default="", max_length=300)
+
+
 class AIDiligenceResult(BaseModel):
     """Strict structured output contract for the Stage 3 AI risk auditor."""
 
@@ -83,10 +114,13 @@ class AIDiligenceResult(BaseModel):
         "UNKNOWN",
     ]
     recommended_max_capital_usd: float
-    stability_assessment: str = Field(max_length=300)
-    red_flags: list[str]
-    evidence_summary: str = Field(max_length=500)
-    verification_checklist_for_human: list[str]
+    venue_asset_risk: VenueAssetRiskAssessment | None = None
+    automation_complexity: AutomationComplexityAssessment | None = None
+    trade_scale: TradeScaleAssessment | None = None
+    stability_assessment: str = Field(default="", max_length=300)
+    red_flags: list[str] = Field(default_factory=list)
+    evidence_summary: str = Field(default="", max_length=500)
+    verification_checklist_for_human: list[str] = Field(default_factory=list)
 
 
 class AnomalyCandidate(BaseModel):

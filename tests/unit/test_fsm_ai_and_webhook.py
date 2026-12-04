@@ -330,17 +330,17 @@ def test_fsm_trap_enters_cooldown_and_webhook_suppresses_trap() -> None:
 
 
 async def test_ai_analyst_validates_schema_supports_tool_call_and_falls_back_on_malformed_llm() -> None:
-    assert (
-        "You are a skeptical Web3 arbitrage risk auditor. Assume any net spread > 20% lasting > 2 minutes is a structural trap until proven otherwise."
-        in SYSTEM_PROMPT_DIRECTIVE
-    )
+    assert "DO NOT restate" in SYSTEM_PROMPT_DIRECTIVE or "Do NOT restate" in SYSTEM_PROMPT_DIRECTIVE
+    assert "system_verified_facts" in SYSTEM_PROMPT_DIRECTIVE
     candidate = _make_candidate()
     payload = build_analyst_user_payload(candidate)
-    assert payload["route"]["canonical_id"] == "jupiter-exchange-solana"
-    assert payload["spreads_and_capacity"]["trigger_net_spread_pct"] == pytest.approx(0.25)
-    assert payload["security"]["risk_flags"] == ["MINTABLE"]
-    assert payload["wallet_status_verified"] is True
-    assert len(payload["price_trajectory"]) == 3
+    assert payload["system_verified_facts"]["canonical_id"] == "jupiter-exchange-solana"
+    assert payload["system_verified_facts"]["trigger_net_spread_pct"] == pytest.approx(0.25)
+    assert payload["system_verified_facts"]["security_risk_flags"] == ["MINTABLE"]
+    assert payload["system_verified_facts"]["wallet_status_verified"] is True
+    assert "ladder_simulations" not in payload
+    assert "price_trajectory" not in payload
+    assert "cost_breakdown" in payload
 
     # (a) OpenAI-compatible fenced JSON -> validates & maps OPPORTUNITY / TRAP
     opp_json = json.dumps(_sample_diligence_dict("SPECULATIVE_OPPORTUNITY"))
@@ -672,3 +672,74 @@ async def test_wecom_webhook_field_sends_markdown_once_when_urls_collide() -> No
     # Transport sniffing must not re-convert an already-converted payload; an empty
     # body is rejected by WeCom with errcode 44004.
     assert captured[0]["markdown"]["content"].strip()
+
+
+def test_analyst_payload_omits_verbose_ladder_and_includes_cost_breakdown() -> None:
+    candidate = _make_candidate()
+    candidate.capacity.simulations[1] = candidate.capacity.simulations[1].model_copy(
+        update={
+            "total_trading_fee_usd": 4.20,
+            "total_gas_fee_usd": 1.85,
+            "total_slippage_usd": 3.10,
+        }
+    )
+    payload = build_analyst_user_payload(candidate)
+    assert "ladder_simulations" not in payload
+    assert "price_trajectory" not in payload
+    assert "ladder_simulations" not in payload.get("system_verified_facts", {})
+    assert payload["cost_breakdown"]["trading_fee_usd"] == pytest.approx(4.20)
+    assert payload["cost_breakdown"]["gas_fee_usd"] == pytest.approx(1.85)
+    assert payload["cost_breakdown"]["slippage_usd"] == pytest.approx(3.10)
+    assert payload["cost_breakdown"]["total_cost_usd"] == pytest.approx(9.15)
+
+
+def test_ai_diligence_result_validates_three_focus_modules_and_legacy_defaults() -> None:
+    from arb_monitor.models.alert import (
+        AutomationComplexityAssessment,
+        TradeScaleAssessment,
+        VenueAssetRiskAssessment,
+    )
+
+    v2 = AIDiligenceResult(
+        verdict="SPECULATIVE_OPPORTUNITY",
+        risk_score=5,
+        root_cause_category="BRIDGE_LIQUIDITY_IMBALANCE",
+        recommended_max_capital_usd=2500.0,
+        venue_asset_risk=VenueAssetRiskAssessment(
+            risk_level="MEDIUM",
+            asset_risks=["Tokenized stock issuer redemption window lag"],
+            venue_risks=["Hybrid-DEX withdrawal queue during volatility"],
+            search_findings="未检索到异常公告",
+        ),
+        automation_complexity=AutomationComplexityAssessment(
+            complexity_level="HIGH",
+            estimated_build_effort="1-2周需接入非标Hybrid-DEX签名与MEV防护",
+            key_blockers=["Custom EIP-712 signing", "Jito bundle integration"],
+        ),
+        trade_scale=TradeScaleAssessment(
+            estimated_single_trade_usd=2500.0,
+            estimated_daily_capacity_usd=25000.0,
+            scale_tier="MEDIUM_10K_100K",
+            scaling_bottleneck="DEX pool depth ($150k) and CEX hourly withdrawal cap",
+        ),
+    )
+    assert v2.stability_assessment == ""
+    assert v2.evidence_summary == ""
+    assert v2.venue_asset_risk is not None and v2.venue_asset_risk.risk_level == "MEDIUM"
+    assert v2.automation_complexity is not None and v2.automation_complexity.complexity_level == "HIGH"
+    assert v2.trade_scale is not None and v2.trade_scale.scale_tier == "MEDIUM_10K_100K"
+
+    # Legacy JSON without the 3 new modules still validates cleanly
+    legacy = AIDiligenceResult.model_validate(_sample_diligence_dict("HIGH_CONFIDENCE_OPPORTUNITY"))
+    assert legacy.venue_asset_risk is None
+    assert legacy.automation_complexity is None
+    assert legacy.trade_scale is None
+
+
+def test_system_prompt_explicitly_forbids_restating_system_verified_facts() -> None:
+    lower = SYSTEM_PROMPT_DIRECTIVE.lower()
+    assert "do not restate" in lower or "never restate" in lower
+    assert "system_verified_facts" in SYSTEM_PROMPT_DIRECTIVE
+    assert "venue_asset_risk" in SYSTEM_PROMPT_DIRECTIVE
+    assert "automation_complexity" in SYSTEM_PROMPT_DIRECTIVE
+    assert "trade_scale" in SYSTEM_PROMPT_DIRECTIVE
