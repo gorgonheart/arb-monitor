@@ -1,6 +1,7 @@
 """Stage 1 extensible hub-constrained multi-hop arbitrage path graph engine."""
 
 import math
+import statistics
 import time
 from collections import defaultdict
 from collections.abc import Callable, Sequence
@@ -301,6 +302,15 @@ def prune_dominated_multihop_paths(
     return kept, pruned
 
 
+DEFAULT_LEGACY_CONTRACT_DENYLIST: tuple[str, ...] = (
+    # Legacy 2017 ERC-20 BNB on Ethereum (unbridgeable/depegged ~8.2% vs OKX BNB)
+    "eip155:1:0xb8c77482e45f1f44de1745f52c74426c631bdd52",
+    # Legacy ETH/BSC Wrapped TONCOIN (official TON bridge permanently sunset 2026-09-01)
+    "eip155:1:0x582d872a1b094fc48f5de31d3b73f2d9be47def1",
+    "eip155:56:0x76a797a59ba2c17726896976b7b3747bfd1d220f",
+)
+
+
 def discover_multihop_paths(
     quotes: Sequence[CoarseQuote],
     mappings: Sequence[VenueAssetMapping],
@@ -323,6 +333,8 @@ def discover_multihop_paths(
     venue_transfer_timings: dict[tuple[str, str | None], tuple[int, int]] | None = None,
     gas_oracle: Any | None = None,
     max_search_seconds: float | None = 25.0,
+    contract_denylist: Sequence[str] | None = None,
+    max_hub_dex_cex_deviation_pct: float = 0.03,
     search_stats: dict[str, Any] | None = None,
     _clock: Callable[[], float] = time.monotonic,
     _deadline_check_interval: int = 256,
@@ -361,6 +373,13 @@ def discover_multihop_paths(
             norm_addr_cache[ckey] = cached
         return cached
 
+    raw_deny = (
+        DEFAULT_LEGACY_CONTRACT_DENYLIST
+        if contract_denylist is None
+        else contract_denylist
+    )
+    denied_contracts = {c.strip().lower() for c in raw_deny if c and c.strip()}
+
     contract_by_cid_chain: dict[tuple[str, str], tuple[str, int]] = {}
     dex_contracts_by_cid_chain: dict[tuple[str, str], tuple[str, int]] = {}
     cex_transfer_mappings: list[tuple[VenueAssetMapping, str]] = []
@@ -371,6 +390,10 @@ def discover_multihop_paths(
         if not raw_addr or not raw_addr.strip():
             continue
         norm_addr = _norm_cached(m.chain_id, raw_addr)
+        norm_low = norm_addr.lower()
+        chain_contract_key = f"{m.chain_id.strip().lower()}:{norm_low}"
+        if chain_contract_key in denied_contracts or norm_low in denied_contracts:
+            continue
         key = (m.canonical_id, m.chain_id)
         if m.venue_type == "DEX":
             contract_by_cid_chain.setdefault(key, (norm_addr, m.decimals))
@@ -574,6 +597,18 @@ def discover_multihop_paths(
         if q.venue_type == "DEX" and q.chain_id and q.canonical_id in eligible_cids:
             dex_quotes_by_chain[q.chain_id].append(q)
 
+    cex_prices_for_hub_guard: dict[str, list[float]] = defaultdict(list)
+    for q in clean_quotes:
+        if q.venue_type == "CEX" and q.price_usd > 0.0:
+            cex_prices_for_hub_guard[q.canonical_id].append(q.price_usd)
+    cex_median_for_hub_guard = {
+        cid: statistics.median(prices)
+        for cid, prices in cex_prices_for_hub_guard.items()
+        if prices
+    }
+    disqualified_hub_chains: list[str] = []
+    disqualified_hub_set: set[tuple[str, str]] = set()
+
     active_chain_quotes: set[tuple[str, str]] = set()
     for chain_id, cquotes in dex_quotes_by_chain.items():
         chain_info = chain_registry.get_chain(chain_id)
@@ -588,11 +623,24 @@ def discover_multihop_paths(
         qt = chain_info.quote_token
         qt_addr = normalize_contract_address(chain_id, qt.address)
 
-        chain_hub_quotes = [
-            hq
-            for hq in cquotes
-            if hq.canonical_id in active_hub_ids and hq.symbol.upper() not in _USD_ANCHOR_SYMBOLS
-        ]
+        chain_hub_quotes: list[CoarseQuote] = []
+        for hq in cquotes:
+            if hq.canonical_id not in active_hub_ids or hq.symbol.upper() in _USD_ANCHOR_SYMBOLS:
+                continue
+            if (hq.canonical_id, chain_id) not in contract_by_cid_chain:
+                continue
+            cex_med = cex_median_for_hub_guard.get(hq.canonical_id, 0.0)
+            if (
+                max_hub_dex_cex_deviation_pct > 0.0
+                and cex_med > 0.0
+                and abs(hq.price_usd - cex_med) / cex_med > max_hub_dex_cex_deviation_pct
+            ):
+                disqualified_hub_set.add((hq.canonical_id, chain_id))
+                tag = f"{hq.canonical_id}@{chain_id}"
+                if tag not in disqualified_hub_chains:
+                    disqualified_hub_chains.append(tag)
+                continue
+            chain_hub_quotes.append(hq)
 
         for q in cquotes:
             if q.symbol.upper() in _USD_ANCHOR_SYMBOLS:
@@ -665,6 +713,8 @@ def discover_multihop_paths(
                 )
             )
 
+            if (q.canonical_id, chain_id) in disqualified_hub_set:
+                continue
             for hq in chain_hub_quotes:
                 if hq.canonical_id == q.canonical_id:
                     continue
@@ -1177,4 +1227,5 @@ def discover_multihop_paths(
     kept, pruned_dominated = prune_dominated_multihop_paths(kept, latency_hurdle_bps_per_s=1.0)
     if search_stats is not None:
         search_stats["pruned_dominated_multihop"] = pruned_dominated
+        search_stats["disqualified_hub_chains"] = disqualified_hub_chains
     return kept

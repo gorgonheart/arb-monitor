@@ -73,9 +73,11 @@ class ThresholdsConfig(BaseModel):
             "DAI",
             "ETH",
             "WETH",
+            "WSTETH",
             "BTC",
             "WBTC",
             "CBBTC",
+            "BTCB",
             "SOL",
             "WSOL",
             "BNB",
@@ -96,6 +98,16 @@ class ThresholdsConfig(BaseModel):
     symbol_denylist: list[str] = Field(default_factory=list)
     canonical_id_denylist: list[str] = Field(default_factory=list)
     pool_denylist: list[str] = Field(default_factory=list)
+    contract_denylist: list[str] = Field(
+        default_factory=lambda: [
+            # Legacy 2017 ERC-20 BNB on Ethereum (unbridgeable/depegged ~8.2% vs OKX BNB)
+            "eip155:1:0xb8c77482e45f1f44de1745f52c74426c631bdd52",
+            # Legacy ETH/BSC Wrapped TONCOIN (official TON bridge permanently sunset 2026-09-01)
+            "eip155:1:0x582d872a1b094fc48f5de31d3b73f2d9be47def1",
+            "eip155:56:0x76a797a59ba2c17726896976b7b3747bfd1d220f",
+        ]
+    )
+    max_hub_dex_cex_deviation_pct: float = 0.03
     max_dex_dislocation_ratio: float = 1.80
     enable_pool_price_stability_guard: bool = True
     pool_stability_window_s: float = 360.0
@@ -164,6 +176,7 @@ class LLMConfig(BaseModel):
     timeout_s: float = 20.0
     search_provider: str = "tavily"
     search_api_key: str | None = None
+    native_search_enabled: bool = False
 
 
 class WebhookConfig(BaseModel):

@@ -179,7 +179,10 @@ async def run_preflight(
         )
 
     llm_ready = bool(settings.llm.enabled and settings.llm.api_key and settings.llm.api_key.strip())
-    search_ready = bool(settings.llm.search_api_key and settings.llm.search_api_key.strip())
+    search_ready = bool(
+        (settings.llm.search_api_key and settings.llm.search_api_key.strip())
+        or settings.llm.native_search_enabled
+    )
     webhook_ready = bool(
         (
             settings.webhook.telegram_bot_token

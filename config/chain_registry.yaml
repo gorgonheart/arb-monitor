@@ -57,6 +57,14 @@ chains:
         symbol: "WBTC"
         address: "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599"
         decimals: 8
+      cbBTC:
+        symbol: "cbBTC"
+        address: "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"
+        decimals: 8
+      wstETH:
+        symbol: "wstETH"
+        address: "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0"
+        decimals: 18
 
   "eip155:56":
     name: "BNB Smart Chain"
@@ -108,6 +116,10 @@ chains:
       ETH:
         symbol: "ETH"
         address: "0x2170ed0880ac9a755fd29b2688956bd959f933f8"
+        decimals: 18
+      BTCB:
+        symbol: "BTCB"
+        address: "0x7130d2a12b9bcbfae4f2634d864a1df1ce3ead9c"
         decimals: 18
       CAKE:
         symbol: "CAKE"
@@ -165,6 +177,10 @@ chains:
         symbol: "WBTC"
         address: "0x2f2a2543b76a4166549f7aab2e75bef0aefc5b0f"
         decimals: 8
+      wstETH:
+        symbol: "wstETH"
+        address: "0x5979d7b546e38e414f7e9822514be443a4800529"
+        decimals: 18
       ARB:
         symbol: "ARB"
         address: "0x912ce59144191c1204e64559fe8253a0e49e6548"
@@ -264,6 +280,14 @@ chains:
         symbol: "JitoSOL"
         address: "J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn"
         decimals: 9
+      cbBTC:
+        symbol: "cbBTC"
+        address: "cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij"
+        decimals: 8
+      WBTC:
+        symbol: "WBTC"
+        address: "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh"
+        decimals: 8
 
   "eip155:999":
     name: "HyperEVM"

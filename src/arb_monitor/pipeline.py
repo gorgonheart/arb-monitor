@@ -3312,6 +3312,8 @@ class MonitorPipeline:
             "venue_transfer_timings": venue_transfer_timings,
             "gas_oracle": self.gas_oracle,
             "max_search_seconds": thresholds.max_graph_search_seconds,
+            "contract_denylist": thresholds.contract_denylist,
+            "max_hub_dex_cex_deviation_pct": thresholds.max_hub_dex_cex_deviation_pct,
             "search_stats": graph_search_stats,
         }
         if len(coarse_quotes) >= self.settings.scheduler.graph_thread_offload_min_quotes:

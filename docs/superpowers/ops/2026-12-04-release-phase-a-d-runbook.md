@@ -16,7 +16,7 @@
 
 1. **严禁覆盖受保护文件与数据**：不得覆盖或清空线上 `data/`、`.env`、`config/settings.yaml`、`config/settings.validation.yaml`。
 2. **先备份再操作**：同步代码前必须完成 `tar` 备份与 `md5sum` 基线留存；改 `settings.validation.yaml` 前必须保留 `.bak` 备份。
-3. **线上专属配置严禁改动**：修改 `settings.validation.yaml` 时，**仅允许修改第 4.2 节列出的 `thresholds:` 字段**，绝对保留 `proxies`（7897 代理）、`aggregators.kyberswap_disabled_chains`、`cexs[].enabled`、`thresholds.max_stage2_candidates_per_cycle`、`webhook.env_label`、`console.port`（8790）及 `.env` 中单下划线凭据（`ARB_MONITOR_CEX_*`）。
+3. **线上专属配置严禁改动**：修改 `settings.validation.yaml` 时，**仅允许修改第 4.2 节列出的 `thresholds:` 字段**，绝对保留 `proxies`（7897 代理）、`aggregators.kyberswap_disabled_chains`、`cexs[].enabled`、`thresholds.max_stage2_candidates_per_cycle`、`webhook.env_label`、`console.port`（8787）及 `.env` 中单下划线凭据（`ARB_MONITOR_CEX_*`）。远端脚本统一采用「本地写 `.py` → `scp` → 远端执行」，避免 heredoc 破坏 `\s`/`\n` 正则。
 4. **门禁不绿绝不重启**：服务器端 `pytest`、`black_swan --json`、`preflight --strict` 任意一项失败，立即中止并执行第 8 节回滚，禁止重启 PM2。
 5. **Paper 报表目录规范**：`paper report` 必须分别指向 `data/validation/paper_trial` 和 `data/validation/paper_optimal`，不可只指向上级 `data/validation`。
 
@@ -222,7 +222,8 @@ pm2 status
 # 等待 90 秒后检查首轮运行日志（确认无 Traceback / 语法错误 / 配置崩盘）
 sleep 90
 pm2 status
-pm2 logs arb-monitor-validation --nostream --lines 80 | grep -E "cycle_complete|graph_search_truncated|gas_oracle|ERROR|Traceback" | tail -n 30
+pm2 logs arb-monitor-validation --nostream --lines 80 | grep -E "cycle_stage_timings|graph_search_truncated|gas_oracle|ERROR|Traceback" | tail -n 30
+# 注：graph_s 远低于 25s 上限时不会触发 graph_search_truncated 告警，属正常现象。
 pm2 logs arb-paper-trial --nostream --lines 30
 pm2 logs arb-paper-optimal --nostream --lines 30
 ```
@@ -300,7 +301,7 @@ PY
 
 # 7.4 日志与内存/Swap 核查
 pm2 logs arb-monitor-validation --nostream --lines 500 \
-  | grep -E "cycle_complete|graph_search_truncated|gas_oracle|ERROR|Traceback" | tail -n 60
+  | grep -E "cycle_stage_timings|graph_search_truncated|gas_oracle|ERROR|Traceback" | tail -n 60
 pm2 status && free -m && vmstat 1 5
 ```
 

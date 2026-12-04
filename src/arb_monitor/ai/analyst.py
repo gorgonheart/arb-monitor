@@ -167,7 +167,7 @@ class AIAnalyst:
                     },
                 }
             ]
-            if self.config.search_api_key
+            if (self.config.search_api_key and not self.config.native_search_enabled)
             else None
         )
 
@@ -251,7 +251,7 @@ class AIAnalyst:
                     },
                 }
             ]
-            if self.config.search_api_key
+            if (self.config.search_api_key and not self.config.native_search_enabled)
             else None
         )
 

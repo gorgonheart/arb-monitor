@@ -55,7 +55,8 @@ SYSTEM_PROMPT_DIRECTIVE = (
     "   - `U5_offchain_events`: For tokenized stocks/RWA, check off-hours market closure, ex-dividend "
     "multiplier update windows, or issuer pause/custody risks.\n"
     "4. Also complete `venue_asset_risk`, `automation_complexity`, and `trade_scale` concisely, using "
-    "`web_search` (starting from `suggested_search_queries` when relevant).\n\n"
+    "web search (starting from `suggested_search_queries` when relevant; issue at most 1-2 concise "
+    "sequential searches and avoid parallel multi-search bursts).\n\n"
     "Output ONLY valid JSON matching the following JSON Schema (no prose, no markdown):\n"
     f"{_SCHEMA_JSON}"
 )
