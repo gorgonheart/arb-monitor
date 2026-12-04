@@ -345,7 +345,9 @@ async def test_decision_audit_funnel_and_ai_verdict_report_attribution(
     assert len(records) == 2
     assert {r.candidate_id for r in records} == {"a-uncertain", "b-opp"}
 
-    report = generate_paper_drift_report(tmp_path, hours=24.0, min_trades=1)
+    report = generate_paper_drift_report(
+        tmp_path, hours=24.0, min_trades=1, now_ts=t0 + timedelta(hours=1)
+    )
     assert report.decision_funnel == {
         "ADMITTED": 2,
         "REJECTED_AI_VERDICT": 1,
@@ -407,12 +409,14 @@ def test_legacy_paper_parquet_without_ai_verdict_and_downsized_reads_as_unknown(
         part_dir / "part-legacy.parquet",
     )
 
-    df = query_paper_trades(tmp_path, hours=168.0)
+    df = query_paper_trades(tmp_path, hours=168.0, now_ts=t0 + timedelta(hours=1))
     row = df.to_dicts()[0]
     assert row["ai_verdict"] is None
     assert row["downsized_from_usd"] is None
 
-    report = generate_paper_drift_report(tmp_path, hours=168.0, min_trades=1)
+    report = generate_paper_drift_report(
+        tmp_path, hours=168.0, min_trades=1, now_ts=t0 + timedelta(hours=1)
+    )
     assert "UNKNOWN" in report.by_ai_verdict
     assert report.by_ai_verdict["UNKNOWN"]["trades"] == 1
     assert report.downsized_trades == 0
