@@ -127,6 +127,11 @@ class Stage2EdgeCache:
         self.bridge_ladder_failures: dict[tuple[str, str, str, str], str] = {}
         self.wave_a_rejected_signatures: set[str] = set()
         self.security_by_contract: dict[tuple[str, str], SecurityReport | None] = {}
+        self.quote_usd_rates: dict[str, float] = {}
+        self.token_prices_usd: dict[str, float] = {}
+        self.swap_gas_by_chain: dict[str, float] = {}
+        self.transfer_gas_by_chain: dict[str, float] = {}
+        self.withdraw_fallback_by_chain: dict[str, float] = {}
         self._cex_fetched: set[tuple[str, str]] = set()
         self.hits: int = 0
         self.misses: int = 0
@@ -148,4 +153,9 @@ class Stage2EdgeCache:
             security_by_contract={
                 k: v for k, v in self.security_by_contract.items() if v is not None
             },
+            quote_usd_rates=dict(self.quote_usd_rates),
+            token_prices_usd=dict(self.token_prices_usd),
+            swap_gas_by_chain=dict(self.swap_gas_by_chain),
+            transfer_gas_by_chain=dict(self.transfer_gas_by_chain),
+            withdraw_fallback_by_chain=dict(self.withdraw_fallback_by_chain),
         )

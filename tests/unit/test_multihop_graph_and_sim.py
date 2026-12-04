@@ -671,3 +671,399 @@ async def test_dex_quote_collector_fetch_pair_ladder():
     assert ladder is not None
     assert len(ladder.tiers) == 1
     assert ladder.tiers[0].amount_out == pytest.approx(300.0)
+
+
+def test_cex_non_usd_pair_computes_trading_fee_usd_and_queue_slippage():
+    now = datetime(2026, 12, 4, 0, 0, tzinfo=timezone.utc)
+    path = CandidatePath(
+        ts=now,
+        target_canonical_id="tok-eth",
+        target_symbol="TOK",
+        route_type="MULTI_HOP",
+        path_signature="sig_non_usd_cost",
+        path_summary="USDT->ETH->TOK->USDT",
+        hop_count=3,
+        leg_count=3,
+        estimated_total_duration_s=6,
+        coarse_net_spread_pct=0.10,
+        raw_spread_pct=0.11,
+        entry_venue="binance",
+        exit_venue="binance",
+        legs=[
+            PathLegSpec(
+                step=1,
+                kind="CEX_SPOT_BUY",
+                venue="binance",
+                pair_or_route="ETH/USDT",
+                in_asset_id="tether",
+                out_asset_id="ethereum",
+                in_symbol="USDT",
+                out_symbol="ETH",
+                fee_rate=0.001,
+                estimated_seconds=2,
+                vol_15m_usd=200_000.0,
+            ),
+            PathLegSpec(
+                step=2,
+                kind="CEX_SPOT_BUY",
+                venue="binance",
+                pair_or_route="TOK/ETH",
+                in_asset_id="ethereum",
+                out_asset_id="tok-eth",
+                in_symbol="ETH",
+                out_symbol="TOK",
+                fee_rate=0.001,
+                estimated_seconds=2,
+                vol_15m_usd=20_000.0,
+            ),
+            PathLegSpec(
+                step=3,
+                kind="CEX_SPOT_SELL",
+                venue="binance",
+                pair_or_route="TOK/USDT",
+                in_asset_id="tok-eth",
+                out_asset_id="tether",
+                in_symbol="TOK",
+                out_symbol="USDT",
+                fee_rate=0.001,
+                estimated_seconds=2,
+                vol_15m_usd=50_000.0,
+            ),
+        ],
+    )
+    edge_data = ResolvedEdgeData(
+        cex_books_usd={
+            ("binance", "ETH/USDT"): OrderBookSnapshot(
+                ts=now,
+                venue_name="binance",
+                symbol="ETH/USDT",
+                bids=[OrderBookLevel(price_usd=1999.0, qty=100.0)],
+                asks=[OrderBookLevel(price_usd=2000.0, qty=100.0)],
+            ),
+            ("binance", "TOK/USDT"): OrderBookSnapshot(
+                ts=now,
+                venue_name="binance",
+                symbol="TOK/USDT",
+                bids=[OrderBookLevel(price_usd=11.0, qty=500.0)],
+                asks=[OrderBookLevel(price_usd=11.1, qty=500.0)],
+            ),
+        },
+        cex_books_raw={
+            ("binance", "TOK/ETH"): OrderBookSnapshot(
+                ts=now,
+                venue_name="binance",
+                symbol="TOK/ETH",
+                bids=[OrderBookLevel(price_usd=0.00495, qty=1000.0)],
+                asks=[OrderBookLevel(price_usd=0.005, qty=1000.0)],
+            )
+        },
+        quote_usd_rates={"ETH": 2000.0},
+    )
+
+    sim = simulate_multihop_path(1000.0, path, edge_data)
+    assert sim.simulation.feasible is True
+    # Non-USD leg (TOK/ETH) must compute nonzero USD trading fee (~$0.999) and queue slippage
+    leg2 = sim.leg_results[1]
+    assert leg2.trading_fee_usd == pytest.approx(0.4995 * 2000.0 * 0.001, rel=1e-4)
+    assert leg2.estimated_slippage_usd > 0.0
+    assert leg2.fee_usd == pytest.approx(leg2.trading_fee_usd + leg2.gas_fee_usd + leg2.estimated_slippage_usd)
+    assert sim.simulation.total_trading_fee_usd > 2.5
+    assert sim.simulation.total_slippage_usd > 0.0
+    # Extra queue slippage is deducted from net_profit_usd
+    assert sim.simulation.net_profit_usd < (sim.simulation.v_out_usd - 1000.0)
+
+
+def test_dex_swap_deducts_real_gas_fallback_and_liquidity_slippage_without_double_counting_lp_fee():
+    now = datetime(2026, 12, 4, 0, 0, tzinfo=timezone.utc)
+    path = CandidatePath(
+        ts=now,
+        target_canonical_id="tok",
+        target_symbol="TOK",
+        route_type="CEX_DEX",
+        path_signature="sig_dex_cost",
+        path_summary="USDT->TOK(DEX)->USDT(CEX)",
+        hop_count=2,
+        leg_count=2,
+        estimated_total_duration_s=17,
+        coarse_net_spread_pct=0.12,
+        raw_spread_pct=0.13,
+        entry_venue="uniswap",
+        exit_venue="binance",
+        legs=[
+            PathLegSpec(
+                step=1,
+                kind="DEX_SWAP",
+                venue="uniswap",
+                chain_id="eip155:1",
+                pair_or_route="USDC->TOK",
+                in_asset_id="usd-coin",
+                out_asset_id="tok",
+                in_symbol="USDC",
+                out_symbol="TOK",
+                in_contract="0xusdc",
+                out_contract="0xtok",
+                fee_rate=0.003,
+                estimated_gas_usd=0.0,
+                estimated_seconds=15,
+                pool_liquidity_usd=25_000.0,
+            ),
+            PathLegSpec(
+                step=2,
+                kind="CEX_SPOT_SELL",
+                venue="binance",
+                pair_or_route="TOK/USDT",
+                in_asset_id="tok",
+                out_asset_id="tether",
+                in_symbol="TOK",
+                out_symbol="USDT",
+                fee_rate=0.001,
+                estimated_seconds=2,
+            ),
+        ],
+    )
+    edge_data = ResolvedEdgeData(
+        dex_ladders={
+            ("eip155:1", "0xusdc", "0xtok"): DexQuoteLadder(
+                chain_id="eip155:1",
+                token_address="0xtok",
+                side="BUY",
+                tiers=[DexQuoteTier(amount_in=500.0, amount_out=500.0, gas_cost_usd=0.0)],
+                quote_includes_dex_fee=True,
+            )
+        },
+        cex_books_usd={
+            ("binance", "TOK/USDT"): OrderBookSnapshot(
+                ts=now,
+                venue_name="binance",
+                symbol="TOK/USDT",
+                bids=[OrderBookLevel(price_usd=1.15, qty=1000.0)],
+                asks=[OrderBookLevel(price_usd=1.16, qty=1000.0)],
+            )
+        },
+        swap_gas_by_chain={"eip155:1": 4.50},
+    )
+
+    sim = simulate_multihop_path(500.0, path, edge_data)
+    assert sim.simulation.feasible is True
+    dex_leg = sim.leg_results[0]
+    assert dex_leg.gas_fee_usd == pytest.approx(4.50)
+    assert dex_leg.trading_fee_usd == pytest.approx(500.0 * 0.003)
+    assert dex_leg.estimated_slippage_usd > 0.0
+    # LP fee ($1.50) is ALREADY inside quote_includes_dex_fee=True, so total_fixed_cost_usd
+    # must include gas ($4.50) + liquidity slippage penalty, NOT double-count LP fee ($1.50).
+    assert sim.simulation.total_fixed_cost_usd == pytest.approx(4.50 + dex_leg.estimated_slippage_usd, rel=1e-4)
+    assert sim.simulation.total_gas_fee_usd == pytest.approx(4.50)
+
+
+def test_onchain_withdraw_and_deposit_account_for_fixed_fee_usd_and_transfer_gas():
+    now = datetime(2026, 12, 4, 0, 0, tzinfo=timezone.utc)
+    path = CandidatePath(
+        ts=now,
+        target_canonical_id="tok",
+        target_symbol="TOK",
+        route_type="CEX_CEX",
+        path_signature="sig_wd_dp_cost",
+        path_summary="USDT->TOK(binance)->WD->DP->USDT(okx)",
+        hop_count=2,
+        leg_count=4,
+        estimated_total_duration_s=120,
+        coarse_net_spread_pct=0.10,
+        raw_spread_pct=0.11,
+        entry_venue="binance",
+        exit_venue="okx",
+        legs=[
+            PathLegSpec(
+                step=1,
+                kind="CEX_SPOT_BUY",
+                venue="binance",
+                pair_or_route="TOK/USDT",
+                in_asset_id="tether",
+                out_asset_id="tok",
+                in_symbol="USDT",
+                out_symbol="TOK",
+                fee_rate=0.001,
+                estimated_seconds=2,
+            ),
+            PathLegSpec(
+                step=2,
+                kind="ONCHAIN_WITHDRAW",
+                venue="binance",
+                chain_id="eip155:1",
+                pair_or_route="withdraw:TOK",
+                in_asset_id="tok",
+                out_asset_id="tok",
+                in_symbol="TOK",
+                out_symbol="TOK",
+                fixed_fee_tokens=2.0,
+                min_amount_tokens=5.0,
+                estimated_gas_usd=0.0,
+                estimated_seconds=60,
+                wallet_status_verified=True,
+            ),
+            PathLegSpec(
+                step=3,
+                kind="ONCHAIN_DEPOSIT",
+                venue="okx",
+                chain_id="eip155:1",
+                pair_or_route="deposit:TOK",
+                in_asset_id="tok",
+                out_asset_id="tok",
+                in_symbol="TOK",
+                out_symbol="TOK",
+                estimated_gas_usd=0.0,
+                estimated_seconds=56,
+                wallet_status_verified=True,
+            ),
+            PathLegSpec(
+                step=4,
+                kind="CEX_SPOT_SELL",
+                venue="okx",
+                pair_or_route="TOK/USDT",
+                in_asset_id="tok",
+                out_asset_id="tether",
+                in_symbol="TOK",
+                out_symbol="USDT",
+                fee_rate=0.001,
+                estimated_seconds=2,
+            ),
+        ],
+    )
+    edge_data = ResolvedEdgeData(
+        cex_books_usd={
+            ("binance", "TOK/USDT"): OrderBookSnapshot(
+                ts=now,
+                venue_name="binance",
+                symbol="TOK/USDT",
+                bids=[OrderBookLevel(price_usd=1.99, qty=1000.0)],
+                asks=[OrderBookLevel(price_usd=2.00, qty=1000.0)],
+            ),
+            ("okx", "TOK/USDT"): OrderBookSnapshot(
+                ts=now,
+                venue_name="okx",
+                symbol="TOK/USDT",
+                bids=[OrderBookLevel(price_usd=2.30, qty=1000.0)],
+                asks=[OrderBookLevel(price_usd=2.31, qty=1000.0)],
+            ),
+        },
+        token_prices_usd={"tok": 2.00},
+        transfer_gas_by_chain={"eip155:1": 1.80},
+    )
+
+    sim = simulate_multihop_path(500.0, path, edge_data)
+    assert sim.simulation.feasible is True
+    wd_leg = sim.leg_results[1]
+    dp_leg = sim.leg_results[2]
+    # Withdraw: 2.0 TOK * $2.00 = $4.00 recorded in gas_fee_usd (not double-counted in fixed_cost)
+    assert wd_leg.gas_fee_usd == pytest.approx(4.00)
+    assert wd_leg.fee_usd == pytest.approx(4.00)
+    # Deposit: transfer gas $1.80 recorded in gas_fee_usd AND deducted via total_fixed_cost_usd
+    assert dp_leg.gas_fee_usd == pytest.approx(1.80)
+    assert dp_leg.fee_usd == pytest.approx(1.80)
+    assert sim.simulation.total_fixed_cost_usd == pytest.approx(1.80)
+    assert sim.simulation.total_gas_fee_usd == pytest.approx(5.80)
+
+
+def test_bridge_leg_derives_implied_fee_when_lifi_fee_costs_empty():
+    now = datetime(2026, 12, 4, 0, 0, tzinfo=timezone.utc)
+    path = CandidatePath(
+        ts=now,
+        target_canonical_id="tok",
+        target_symbol="TOK",
+        route_type="DEX_DEX_CROSSCHAIN",
+        path_signature="sig_bridge_implied",
+        path_summary="USDC->TOK(base)->BRIDGE->TOK->USDC(arb)",
+        hop_count=3,
+        leg_count=3,
+        estimated_total_duration_s=130,
+        coarse_net_spread_pct=0.10,
+        raw_spread_pct=0.11,
+        entry_venue="aerodrome",
+        exit_venue="uniswap",
+        legs=[
+            PathLegSpec(
+                step=1,
+                kind="DEX_SWAP",
+                venue="aerodrome",
+                chain_id="eip155:8453",
+                pair_or_route="USDC->TOK",
+                in_asset_id="usd-coin",
+                out_asset_id="tok",
+                in_symbol="USDC",
+                out_symbol="TOK",
+                in_contract="0xusdc_b",
+                out_contract="0xtok_b",
+                estimated_gas_usd=0.03,
+                estimated_seconds=5,
+            ),
+            PathLegSpec(
+                step=2,
+                kind="CROSSCHAIN_BRIDGE",
+                venue="lifi",
+                chain_id="eip155:8453",
+                dest_chain_id="eip155:42161",
+                pair_or_route="eip155:8453->eip155:42161",
+                in_asset_id="tok",
+                out_asset_id="tok",
+                in_symbol="TOK",
+                out_symbol="TOK",
+                in_contract="0xtok_b",
+                out_contract="0xtok_a",
+                estimated_seconds=120,
+            ),
+            PathLegSpec(
+                step=3,
+                kind="DEX_SWAP",
+                venue="uniswap",
+                chain_id="eip155:42161",
+                pair_or_route="TOK->USDC",
+                in_asset_id="tok",
+                out_asset_id="usd-coin",
+                in_symbol="TOK",
+                out_symbol="USDC",
+                in_contract="0xtok_a",
+                out_contract="0xusdc_a",
+                estimated_gas_usd=0.08,
+                estimated_seconds=5,
+            ),
+        ],
+    )
+    edge_data = ResolvedEdgeData(
+        dex_ladders={
+            ("eip155:8453", "0xusdc_b", "0xtok_b"): DexQuoteLadder(
+                chain_id="eip155:8453",
+                token_address="0xtok_b",
+                side="BUY",
+                tiers=[DexQuoteTier(amount_in=500.0, amount_out=500.0, gas_cost_usd=0.03)],
+            ),
+            ("eip155:42161", "0xtok_a", "0xusdc_a"): DexQuoteLadder(
+                chain_id="eip155:42161",
+                token_address="0xtok_a",
+                side="SELL",
+                tiers=[DexQuoteTier(amount_in=495.0, amount_out=560.0, gas_cost_usd=0.08)],
+            ),
+        },
+        bridge_ladders={
+            ("eip155:8453", "eip155:42161", "0xtok_b", "0xtok_a"): BridgeQuoteLadder(
+                from_chain_id="eip155:8453",
+                to_chain_id="eip155:42161",
+                tiers=[
+                    BridgeQuoteTier(
+                        amount_in_tokens=500.0,
+                        to_amount_tokens=495.0,
+                        bridge_fee_usd=0.0,
+                        gas_cost_usd=0.50,
+                        estimated_seconds=120,
+                    )
+                ],
+            )
+        },
+        token_prices_usd={"tok": 1.0},
+    )
+
+    sim = simulate_multihop_path(500.0, path, edge_data)
+    assert sim.simulation.feasible is True
+    br_leg = sim.leg_results[1]
+    # 5 TOK bridge haircut * $1 - $0.50 gas = $4.50 implied bridge fee (not double-counted in fixed cost)
+    assert br_leg.trading_fee_usd == pytest.approx(4.50)
+    assert br_leg.gas_fee_usd == pytest.approx(0.50)
+    assert sim.simulation.total_fixed_cost_usd == pytest.approx(0.03 + 0.50 + 0.08)

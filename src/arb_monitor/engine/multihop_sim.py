@@ -23,7 +23,7 @@ _USD_STABLE_SYMBOLS = frozenset({"USDT", "USDC", "USD", "FDUSD", "DAI", "USDE", 
 
 
 class ResolvedEdgeData(BaseModel):
-    """Per-cycle memoized market depth, DEX ladders, bridge quotes, and GoPlus reports."""
+    """Per-cycle memoized market depth, DEX ladders, bridge quotes, GoPlus reports, and cost rates."""
 
     cex_books_usd: dict[tuple[str, str], OrderBookSnapshot] = Field(default_factory=dict)
     cex_books_raw: dict[tuple[str, str], OrderBookSnapshot] = Field(default_factory=dict)
@@ -32,6 +32,31 @@ class ResolvedEdgeData(BaseModel):
     dex_ladder_failures: dict[tuple[str, str, str], str] = Field(default_factory=dict)
     bridge_ladder_failures: dict[tuple[str, str, str, str], str] = Field(default_factory=dict)
     security_by_contract: dict[tuple[str, str], SecurityReport] = Field(default_factory=dict)
+    quote_usd_rates: dict[str, float] = Field(default_factory=dict)
+    token_prices_usd: dict[str, float] = Field(default_factory=dict)
+    swap_gas_by_chain: dict[str, float] = Field(default_factory=dict)
+    transfer_gas_by_chain: dict[str, float] = Field(default_factory=dict)
+    withdraw_fallback_by_chain: dict[str, float] = Field(default_factory=dict)
+
+
+def _resolve_token_usd_price(
+    asset_id: str,
+    symbol: str,
+    edge_data: ResolvedEdgeData,
+) -> float:
+    sym_upper = symbol.strip().upper()
+    if sym_upper in _USD_STABLE_SYMBOLS:
+        return 1.0
+    by_cid = edge_data.token_prices_usd.get(asset_id)
+    if by_cid is not None and by_cid > 0.0:
+        return float(by_cid)
+    by_sym = edge_data.token_prices_usd.get(sym_upper)
+    if by_sym is not None and by_sym > 0.0:
+        return float(by_sym)
+    by_quote = edge_data.quote_usd_rates.get(sym_upper)
+    if by_quote is not None and by_quote > 0.0:
+        return float(by_quote)
+    return 0.0
 
 
 def _infeasible(
@@ -130,6 +155,9 @@ def simulate_multihop_path(
     slippage_mult = max(0.0, 1.0 - (leg_slippage_guard_bps / 10_000.0))
     current_amount = capital_usd
     total_fixed_cost_usd = 0.0
+    total_trading_fee_usd = 0.0
+    total_gas_fee_usd = 0.0
+    total_slippage_usd = 0.0
     total_duration_s = 0
     max_impact_pct = 0.0
     q_bought = 0.0
@@ -148,7 +176,9 @@ def simulate_multihop_path(
             else None
         )
 
-        fee_usd = 0.0
+        trading_fee_usd = 0.0
+        gas_fee_usd = 0.0
+        estimated_slippage_usd = 0.0
         est_sec = leg.estimated_seconds
         impact_pct = 0.0
         guard_note = "ok"
@@ -188,8 +218,20 @@ def simulate_multihop_path(
             impact_pct = max(0.0, (eff_price - best_ask) / best_ask) if best_ask > 0.0 else 0.0
             out_amount = gross_out * (1.0 - leg.fee_rate)
             min_out_amount = out_amount * slippage_mult
-            if is_usd_quote:
-                fee_usd = current_amount * leg.fee_rate
+            in_usd_rate = (
+                1.0
+                if is_usd_quote
+                else _resolve_token_usd_price(leg.in_asset_id, leg.in_symbol, edge_data)
+            )
+            notional_usd = current_amount * in_usd_rate if in_usd_rate > 0.0 else 0.0
+            trading_fee_usd = notional_usd * leg.fee_rate
+            ob_impact_usd = notional_usd * impact_pct
+            extra_queue_slip_usd = 0.0
+            if notional_usd > 0.0 and leg.vol_15m_usd > 0.0:
+                queue_bps = min(30.0, max(5.0, (notional_usd / leg.vol_15m_usd) * 500.0))
+                extra_queue_slip_usd = notional_usd * (queue_bps / 10_000.0)
+                total_fixed_cost_usd += extra_queue_slip_usd
+            estimated_slippage_usd = ob_impact_usd + extra_queue_slip_usd
 
         elif leg.kind == "CEX_SPOT_SELL":
             is_usd_quote = leg.out_symbol.strip().upper() in _USD_STABLE_SYMBOLS
@@ -226,8 +268,20 @@ def simulate_multihop_path(
             impact_pct = max(0.0, (best_bid - eff_price) / best_bid) if best_bid > 0.0 else 0.0
             out_amount = gross_out * (1.0 - leg.fee_rate)
             min_out_amount = out_amount * slippage_mult
-            if is_usd_quote:
-                fee_usd = gross_out * leg.fee_rate
+            out_usd_rate = (
+                1.0
+                if is_usd_quote
+                else _resolve_token_usd_price(leg.out_asset_id, leg.out_symbol, edge_data)
+            )
+            notional_usd = gross_out * out_usd_rate if out_usd_rate > 0.0 else 0.0
+            trading_fee_usd = notional_usd * leg.fee_rate
+            ob_impact_usd = notional_usd * impact_pct
+            extra_queue_slip_usd = 0.0
+            if notional_usd > 0.0 and leg.vol_15m_usd > 0.0:
+                queue_bps = min(30.0, max(5.0, (notional_usd / leg.vol_15m_usd) * 500.0))
+                extra_queue_slip_usd = notional_usd * (queue_bps / 10_000.0)
+                total_fixed_cost_usd += extra_queue_slip_usd
+            estimated_slippage_usd = ob_impact_usd + extra_queue_slip_usd
 
         elif leg.kind == "DEX_SWAP":
             ladder = _lookup_dex_ladder(leg, edge_data)
@@ -271,9 +325,48 @@ def simulate_multihop_path(
             )
             out_amount = tier.amount_out * (1.0 - extra_fee) * (1.0 - buy_tax) * (1.0 - sell_tax)
             min_out_amount = out_amount * slippage_mult
-            gas_usd = tier.gas_cost_usd if tier.gas_cost_usd > 0.0 else leg.estimated_gas_usd
-            fee_usd = gas_usd
-            total_fixed_cost_usd += gas_usd
+
+            in_sym_upper = leg.in_symbol.strip().upper()
+            out_sym_upper = leg.out_symbol.strip().upper()
+            if in_sym_upper in _USD_STABLE_SYMBOLS:
+                notional_usd = current_amount
+            elif out_sym_upper in _USD_STABLE_SYMBOLS:
+                notional_usd = tier.amount_out
+            else:
+                in_px = _resolve_token_usd_price(leg.in_asset_id, leg.in_symbol, edge_data)
+                if in_px > 0.0:
+                    notional_usd = current_amount * in_px
+                else:
+                    out_px = _resolve_token_usd_price(leg.out_asset_id, leg.out_symbol, edge_data)
+                    notional_usd = tier.amount_out * out_px if out_px > 0.0 else 0.0
+
+            # Record LP + tax fee in trading_fee_usd without double-deducting out_amount
+            lp_rate = leg.fee_rate if leg.fee_rate > 0.0 else 0.003
+            trading_fee_usd = notional_usd * (lp_rate + buy_tax + sell_tax)
+
+            chain_swap_fallback = edge_data.swap_gas_by_chain.get(leg.chain_id or "", 0.0)
+            if tier.gas_cost_usd > 0.0:
+                gas_fee_usd = tier.gas_cost_usd
+            elif leg.estimated_gas_usd > 0.0:
+                gas_fee_usd = leg.estimated_gas_usd
+            else:
+                gas_fee_usd = chain_swap_fallback
+            total_fixed_cost_usd += gas_fee_usd
+
+            ladder_impact_usd = notional_usd * impact_pct
+            extra_liq_slip_usd = 0.0
+            if (
+                leg.pool_liquidity_usd is not None
+                and leg.pool_liquidity_usd > 0.0
+                and notional_usd > 0.0
+            ):
+                liq_mult = 0.50 if ladder.is_amm_fallback else 0.25
+                liq_bps = min(150.0, (notional_usd / leg.pool_liquidity_usd) * 10_000.0 * liq_mult)
+                extra_liq_slip_usd = notional_usd * (liq_bps / 10_000.0)
+                total_fixed_cost_usd += extra_liq_slip_usd
+                impact_pct = max(impact_pct, liq_bps / 10_000.0)
+            estimated_slippage_usd = ladder_impact_usd + extra_liq_slip_usd
+
             if ladder.is_amm_fallback:
                 guard_note = "amm_reserve_estimate"
 
@@ -303,8 +396,19 @@ def simulate_multihop_path(
                     max_impact_pct=max_impact_pct,
                 )
             min_out_amount = out_amount
-            fee_usd = leg.estimated_gas_usd
-            total_fixed_cost_usd += leg.estimated_gas_usd
+            token_px = _resolve_token_usd_price(leg.in_asset_id, leg.in_symbol, edge_data)
+            wd_fixed_usd = leg.fixed_fee_tokens * token_px if token_px > 0.0 else 0.0
+            extra_gas_usd = leg.estimated_gas_usd
+            if (
+                leg.fixed_fee_tokens <= 0.0
+                and extra_gas_usd <= 0.0
+                and not leg.wallet_status_verified
+            ):
+                extra_gas_usd = edge_data.withdraw_fallback_by_chain.get(leg.chain_id or "", 0.0)
+            total_fixed_cost_usd += extra_gas_usd
+            gas_fee_usd = wd_fixed_usd + extra_gas_usd
+            if transfer_tax > 0.0 and token_px > 0.0:
+                trading_fee_usd = max(0.0, current_amount - leg.fixed_fee_tokens) * transfer_tax * token_px
             if not leg.wallet_status_verified:
                 guard_note = "unverified_wallet_status"
 
@@ -323,8 +427,17 @@ def simulate_multihop_path(
                     max_impact_pct=max_impact_pct,
                 )
             min_out_amount = out_amount
-            fee_usd = leg.estimated_gas_usd
-            total_fixed_cost_usd += leg.estimated_gas_usd
+            transfer_gas_usd = (
+                leg.estimated_gas_usd
+                if leg.estimated_gas_usd > 0.0
+                else edge_data.transfer_gas_by_chain.get(leg.chain_id or "", 0.0)
+            )
+            gas_fee_usd = transfer_gas_usd
+            total_fixed_cost_usd += transfer_gas_usd
+            if transfer_tax > 0.0:
+                token_px = _resolve_token_usd_price(leg.in_asset_id, leg.in_symbol, edge_data)
+                if token_px > 0.0:
+                    trading_fee_usd = current_amount * transfer_tax * token_px
             if not leg.wallet_status_verified:
                 guard_note = "unverified_wallet_status"
 
@@ -381,8 +494,19 @@ def simulate_multihop_path(
                     max_impact_pct=max_impact_pct,
                 )
             min_out_amount = out_amount * slippage_mult
-            fee_usd = br_tier.bridge_fee_usd + br_tier.gas_cost_usd
-            total_fixed_cost_usd += fee_usd
+            explicit_bridge_fee = max(0.0, float(br_tier.bridge_fee_usd))
+            gas_fee_usd = max(0.0, float(br_tier.gas_cost_usd))
+            total_fixed_cost_usd += explicit_bridge_fee + gas_fee_usd
+            if explicit_bridge_fee > 0.0:
+                trading_fee_usd = explicit_bridge_fee
+            elif current_amount > br_tier.to_amount_tokens:
+                token_px = _resolve_token_usd_price(leg.in_asset_id, leg.in_symbol, edge_data)
+                if token_px > 0.0:
+                    # Implied fee already deducted from to_amount_tokens; do NOT double-count in fixed cost
+                    trading_fee_usd = max(
+                        0.0,
+                        (current_amount - br_tier.to_amount_tokens) * token_px - gas_fee_usd,
+                    )
             est_sec = br_tier.estimated_seconds
 
         else:
@@ -407,6 +531,11 @@ def simulate_multihop_path(
         if leg.in_asset_id == path.target_canonical_id:
             q_arrived = current_amount
 
+        fee_usd = trading_fee_usd + gas_fee_usd + estimated_slippage_usd
+        total_trading_fee_usd += trading_fee_usd
+        total_gas_fee_usd += gas_fee_usd
+        total_slippage_usd += estimated_slippage_usd
+
         leg_results.append(
             SimulatedLegResult(
                 step=leg.step,
@@ -424,6 +553,9 @@ def simulate_multihop_path(
                 out_amount=out_amount,
                 min_out_amount=min_out_amount,
                 fee_usd=fee_usd,
+                trading_fee_usd=trading_fee_usd,
+                gas_fee_usd=gas_fee_usd,
+                estimated_slippage_usd=estimated_slippage_usd,
                 estimated_seconds=est_sec,
                 price_impact_pct=impact_pct,
                 guard_note=guard_note,
@@ -443,6 +575,9 @@ def simulate_multihop_path(
             q_arrived=q_arrived or q_bought,
             v_out_usd=v_out_usd,
             total_fixed_cost_usd=total_fixed_cost_usd,
+            total_trading_fee_usd=total_trading_fee_usd,
+            total_gas_fee_usd=total_gas_fee_usd,
+            total_slippage_usd=total_slippage_usd,
             net_profit_usd=net_profit_usd,
             net_spread_pct=net_spread_pct,
         ),

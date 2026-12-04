@@ -2422,12 +2422,31 @@ class MonitorPipeline:
         thresholds = self.settings.thresholds
 
         price_by_cid: dict[str, float] = {}
+        price_by_sym: dict[str, float] = {}
         for q in coarse_quotes:
             eff_px = q.ask_usd if (q.ask_usd is not None and q.ask_usd > 0.0) else q.price_usd
             if eff_px >= 1e-12:
                 prev = price_by_cid.get(q.canonical_id)
                 if prev is None or eff_px < prev:
                     price_by_cid[q.canonical_id] = eff_px
+                sym_u = q.symbol.strip().upper()
+                if sym_u and (sym_u not in price_by_sym or q.venue_type == "CEX"):
+                    price_by_sym[sym_u] = eff_px
+
+        cache.token_prices_usd.update(price_by_cid)
+        for sym_u, px in price_by_sym.items():
+            cache.token_prices_usd.setdefault(sym_u, px)
+            cache.quote_usd_rates.setdefault(sym_u, px)
+        for col in self.cex_collectors:
+            for qsym, qrate in getattr(col, "last_quote_usd_rates", {}).items():
+                if qrate > 0.0:
+                    cache.quote_usd_rates[qsym.strip().upper()] = float(qrate)
+        for chain_id in self.chain_registry.chains:
+            cache.swap_gas_by_chain[chain_id] = self.gas_oracle.get_swap_gas_usd(chain_id)
+            cache.transfer_gas_by_chain[chain_id] = self.gas_oracle.get_transfer_gas_usd(chain_id)
+            cache.withdraw_fallback_by_chain[chain_id] = self.gas_oracle.get_withdraw_fallback_usd(
+                chain_id
+            )
 
         anchor_usd = sorted({float(u) for u in thresholds.quote_anchor_sizes_usd if u > 0.0})
         if not anchor_usd:
@@ -3213,6 +3232,7 @@ class MonitorPipeline:
             "max_total_path_duration_s": thresholds.max_total_path_duration_s,
             "max_paths": thresholds.max_stage2_candidates_per_cycle,
             "venue_transfer_timings": venue_transfer_timings,
+            "gas_oracle": self.gas_oracle,
         }
         if len(coarse_quotes) >= self.settings.scheduler.graph_thread_offload_min_quotes:
             candidate_paths = await asyncio.to_thread(

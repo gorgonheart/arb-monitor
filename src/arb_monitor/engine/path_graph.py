@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from statistics import median
+from typing import Any
 
 from arb_monitor.mapping.chain_normalizer import ChainRegistry, normalize_contract_address
 from arb_monitor.models.analysis import RouteType
@@ -245,6 +246,7 @@ def discover_multihop_paths(
     max_paths: int = 25,
     max_paths_per_target: int = 3,
     venue_transfer_timings: dict[tuple[str, str | None], tuple[int, int]] | None = None,
+    gas_oracle: Any | None = None,
     _enable_branch_and_bound: bool = True,
 ) -> list[CandidatePath]:
     """Discover bounded USD-anchored multi-hop arbitrage cycles across CEX, DEX, and bridges."""
@@ -499,7 +501,11 @@ def discover_multihop_paths(
         if chain_info is None:
             continue
         swap_s = chain_info.estimated_swap_s
-        gas_usd = 0.05 if chain_id == "solana:mainnet" else 0.25
+        gas_usd = (
+            float(gas_oracle.get_swap_gas_usd(chain_id))
+            if gas_oracle is not None
+            else float(chain_info.default_swap_gas_usd)
+        )
         qt = chain_info.quote_token
         qt_addr = normalize_contract_address(chain_id, qt.address)
 
@@ -686,6 +692,12 @@ def discover_multihop_paths(
             tkey = ("WD", m.venue_name, m.chain_id, m.canonical_id)
             if tkey not in seen_transfers:
                 seen_transfers.add(tkey)
+                wd_gas_usd = 0.0
+                if m.withdraw_fee_tokens <= 0.0 and not m.wallet_status_verified:
+                    if gas_oracle is not None:
+                        wd_gas_usd = float(gas_oracle.get_withdraw_fallback_usd(m.chain_id))
+                    elif chain_info is not None:
+                        wd_gas_usd = float(chain_info.default_withdraw_fee_usd)
                 adj[cex_node].append(
                     _GraphEdge(
                         src=cex_node,
@@ -708,7 +720,7 @@ def discover_multihop_paths(
                         fee_rate=0.0,
                         fixed_fee_tokens=m.withdraw_fee_tokens,
                         min_amount_tokens=m.min_withdraw_tokens,
-                        estimated_gas_usd=0.0,
+                        estimated_gas_usd=wd_gas_usd,
                         estimated_seconds=wd_s,
                         wallet_status_verified=m.wallet_status_verified,
                         pool_liquidity_usd=None,
@@ -720,6 +732,12 @@ def discover_multihop_paths(
             tkey = ("DP", m.venue_name, m.chain_id, m.canonical_id)
             if tkey not in seen_transfers:
                 seen_transfers.add(tkey)
+                if gas_oracle is not None:
+                    dp_gas_usd = float(gas_oracle.get_transfer_gas_usd(m.chain_id))
+                elif chain_info is not None:
+                    dp_gas_usd = float(chain_info.default_transfer_gas_usd)
+                else:
+                    dp_gas_usd = 0.10
                 adj[chain_node].append(
                     _GraphEdge(
                         src=chain_node,
@@ -742,7 +760,7 @@ def discover_multihop_paths(
                         fee_rate=0.0,
                         fixed_fee_tokens=0.0,
                         min_amount_tokens=0.0,
-                        estimated_gas_usd=0.0,
+                        estimated_gas_usd=dp_gas_usd,
                         estimated_seconds=dp_s,
                         wallet_status_verified=m.wallet_status_verified,
                         pool_liquidity_usd=None,
