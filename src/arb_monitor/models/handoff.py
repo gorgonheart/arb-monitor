@@ -30,6 +30,9 @@ class RiskProfile(BaseModel):
     mev_exposure_level: MEVExposureLevel = "NONE"
     requires_mev_protection: bool = False
     downstream_checks: list[str] = Field(default_factory=list)
+    # Observation-only: the numbers behind QUOTE_CONSISTENCY_MISMATCH so a validation
+    # window can tell a hub-priced false positive from a genuinely thin/stale pool.
+    quote_consistency: dict[str, float] | None = None
 
 
 class ScoreBreakdown(BaseModel):

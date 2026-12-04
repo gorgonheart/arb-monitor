@@ -3708,6 +3708,18 @@ class MonitorPipeline:
                 ):
                     if q_flag not in dislocation_flags:
                         dislocation_flags.append(q_flag)
+                # Observation-only numbers: ref spread comes from the target's own venue
+                # quotes while the sim spread may be priced through a hub asset, so the
+                # diff alone cannot say whether the gate caught a phantom or a real route.
+                ref_gross_pct = (sell_px - buy_px) / buy_px
+                quote_consistency = {
+                    "ref_gross_pct": round(ref_gross_pct, 6),
+                    "sim_gross_pct": round(path.raw_spread_pct, 6),
+                    "diff_pct": round(abs(path.raw_spread_pct - ref_gross_pct), 6),
+                    "threshold_pct": thresholds.max_ref_vs_sim_gross_spread_diff_pct,
+                }
+            else:
+                quote_consistency = None
 
             dex_liqs = [leg.pool_liquidity_usd for leg in path.legs if leg.pool_liquidity_usd is not None]
             min_dex_liq = min(dex_liqs) if dex_liqs else None
@@ -3771,6 +3783,11 @@ class MonitorPipeline:
                             "VENUE_HOURLY_WITHDRAW_CAP",
                         ]
                     }
+                )
+
+            if quote_consistency is not None:
+                risk_profile = risk_profile.model_copy(
+                    update={"quote_consistency": quote_consistency}
                 )
 
             evaluated_items.append(

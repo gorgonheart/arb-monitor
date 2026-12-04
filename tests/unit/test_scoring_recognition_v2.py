@@ -157,3 +157,25 @@ def test_zero_buy_turnover_does_not_raise_zero_division() -> None:
     assert breakdown.liquidity_score >= 0.0
     assert "LOW_BUY_TURNOVER" in risk_profile.execution_risk_flags
     assert tier == "WATCHLIST"
+
+
+def test_risk_profile_carries_quote_consistency_telemetry_roundtrip() -> None:
+    """Observation-only numbers must survive packet serialization so a validation
+    window can separate a hub-priced false positive from a genuinely stale pool."""
+    from arb_monitor.models.handoff import RiskProfile
+
+    profile = RiskProfile(
+        hard_reject_passed=True,
+        quote_consistency={
+            "ref_gross_pct": 0.0123,
+            "sim_gross_pct": 0.2276,
+            "diff_pct": 0.2153,
+            "threshold_pct": 0.03,
+        },
+    )
+    dumped = profile.model_dump()
+    assert dumped["quote_consistency"]["sim_gross_pct"] == 0.2276
+    assert RiskProfile(**dumped).quote_consistency == profile.quote_consistency
+
+    legacy = RiskProfile(hard_reject_passed=True)
+    assert legacy.quote_consistency is None
