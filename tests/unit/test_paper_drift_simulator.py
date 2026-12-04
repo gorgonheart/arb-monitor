@@ -953,3 +953,201 @@ async def test_paper_exit_prefers_dex_quote_verified_decimals_cache(
     assert seen_amount_in == [int(round(98.9 * (10**9)))]
     assert rec.exit_feasible is True
     assert rec.realized_v_out_usd == pytest.approx(120.0)
+
+
+@pytest.mark.asyncio
+async def test_paper_cex_exit_records_nonzero_trading_fee_and_realized_slippage(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import AsyncMock
+    import json
+    from arb_monitor.collectors.cex_ccxt import CEXCollector
+    from arb_monitor.config import CEXVenueConfig
+    from arb_monitor.paper.report import generate_paper_drift_report, render_paper_report_markdown
+
+    t0 = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+
+    async def fake_sleep(_sec: float) -> None:
+        return None
+
+    fake_exchange = AsyncMock()
+    # Two-level bid book so orderbook walk incurs real slippage vs best bid (1.20)
+    fake_exchange.fetch_order_book = AsyncMock(
+        return_value={
+            "bids": [[1.20, 50.0], [1.15, 100.0]],
+            "asks": [[1.21, 100.0]],
+        }
+    )
+    fake_exchange.fetch_trades = AsyncMock(return_value=[])
+    cex = CEXCollector(
+        CEXVenueConfig(id="okx", ccxt_id="okx", enabled=True, taker_fee=0.001),
+        exchange_client=fake_exchange,
+        chain_registry=CHAIN_REGISTRY,
+    )
+
+    pkt = _make_multihop_packet(ts=t0).model_copy(
+        update={
+            "route_type": "CEX_CEX",
+            "legs": [
+                ExecutionLegSpec(
+                    step=1,
+                    kind="CEX_SPOT_BUY",
+                    venue="binance",
+                    pair_or_route="TOK/USDT",
+                    in_asset="USDT",
+                    out_asset="TOK",
+                    in_amount=100.0,
+                    expected_out_amount=99.9,
+                    min_out_amount=98.9,
+                    fee_usd=0.10,
+                    trading_fee_usd=0.10,
+                    gas_fee_usd=0.0,
+                    estimated_slippage_usd=0.05,
+                    estimated_seconds=2,
+                ),
+                ExecutionLegSpec(
+                    step=2,
+                    kind="ONCHAIN_WITHDRAW",
+                    venue="binance",
+                    chain_id="eip155:1",
+                    pair_or_route="withdraw:TOK",
+                    in_asset="TOK",
+                    out_asset="TOK",
+                    in_amount=99.9,
+                    expected_out_amount=98.9,
+                    min_out_amount=98.9,
+                    fee_usd=1.0,
+                    trading_fee_usd=0.0,
+                    gas_fee_usd=1.0,
+                    estimated_slippage_usd=0.0,
+                    estimated_seconds=60,
+                ),
+                ExecutionLegSpec(
+                    step=3,
+                    kind="CEX_SPOT_SELL",
+                    venue="okx",
+                    pair_or_route="TOK/USDT",
+                    in_asset="TOK",
+                    out_asset="USDT",
+                    in_amount=98.9,
+                    expected_out_amount=118.5,
+                    min_out_amount=117.3,
+                    fee_usd=0.12,
+                    trading_fee_usd=0.12,
+                    gas_fee_usd=0.0,
+                    estimated_slippage_usd=0.0,
+                    estimated_seconds=2,
+                ),
+            ],
+            "trial_legs": [],
+        }
+    )
+
+    dex_quote = DexQuoteCollector(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(404))),
+        owns_client=True,
+        max_retries=0,
+    )
+    sim = PaperDriftSimulator(
+        settings=AppSettings(),
+        chain_registry=CHAIN_REGISTRY,
+        cex_collectors={"okx": cex},
+        dex_quote=dex_quote,
+        sink=PaperTradeSink(tmp_path),
+        capital_mode="optimal",
+        sleep_fn=fake_sleep,
+        clock=lambda: t0,
+    )
+    try:
+        rec = await sim.execute_paper_trade(pkt)
+    finally:
+        await dex_quote.close()
+
+    assert rec.exit_feasible is True
+    # 50 * 1.20 + 48.9 * 1.15 = 60.0 + 56.235 = 116.235 gross; * 0.999 = 116.118765 net
+    assert rec.realized_v_out_usd == pytest.approx(116.235 * 0.999, rel=1e-4)
+    legs_data = json.loads(rec.legs_json)
+    exit_leg = legs_data[2]
+    assert exit_leg["trading_fee_usd"] == pytest.approx(116.235 * 0.001, rel=1e-4)
+    assert exit_leg["estimated_slippage_usd"] > 0.0
+    assert exit_leg["fee_usd"] > 0.0
+    assert rec.total_trading_fee_usd > 0.2
+    assert rec.total_gas_fee_usd == pytest.approx(1.0)
+    assert rec.total_slippage_usd > 0.0
+
+    report = generate_paper_drift_report(
+        tmp_path, hours=24.0, min_trades=1, now_ts=t0 + timedelta(minutes=5)
+    )
+    assert report.total_trading_fee_usd == pytest.approx(rec.total_trading_fee_usd, abs=1e-4)
+    assert report.total_gas_fee_usd == pytest.approx(rec.total_gas_fee_usd, abs=1e-4)
+    assert report.total_slippage_usd == pytest.approx(rec.total_slippage_usd, abs=1e-4)
+    md = render_paper_report_markdown(report)
+    assert "Total Trading Fees (USD)" in md
+    assert "Total Gas & Withdraw Fees (USD)" in md
+    assert "Total Slippage Cost (USD)" in md
+
+
+@pytest.mark.asyncio
+async def test_paper_trade_record_aggregates_three_part_costs_across_all_legs(
+    tmp_path: Path,
+) -> None:
+    t0 = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+
+    async def fake_sleep(_sec: float) -> None:
+        return None
+
+    # Exit DEX quote returns 117.0 USDT (3.0 USDT adverse slippage vs 120.0 expected) and $0.45 gas
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"code": 0, "data": {"routeSummary": {"amountOut": "117000000", "gasUsd": "0.45"}}},
+        )
+
+    base_pkt = _make_multihop_packet(ts=t0)
+    legs = [
+        base_pkt.legs[0].model_copy(
+            update={"trading_fee_usd": 0.10, "gas_fee_usd": 0.0, "estimated_slippage_usd": 0.05, "fee_usd": 0.15}
+        ),
+        base_pkt.legs[1].model_copy(
+            update={"trading_fee_usd": 0.0, "gas_fee_usd": 1.00, "estimated_slippage_usd": 0.0, "fee_usd": 1.00}
+        ),
+        base_pkt.legs[2].model_copy(
+            update={"trading_fee_usd": 0.36, "gas_fee_usd": 0.20, "estimated_slippage_usd": 0.10, "fee_usd": 0.66}
+        ),
+    ]
+    pkt = base_pkt.model_copy(update={"legs": legs, "trial_legs": legs})
+
+    dex_quote = DexQuoteCollector(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
+        owns_client=True,
+        rate_limit_rps=100.0,
+        max_retries=0,
+        enable_kyberswap=True,
+    )
+    sim = PaperDriftSimulator(
+        settings=AppSettings(),
+        chain_registry=CHAIN_REGISTRY,
+        cex_collectors={},
+        dex_quote=dex_quote,
+        sink=PaperTradeSink(tmp_path),
+        sleep_fn=fake_sleep,
+        clock=lambda: t0,
+    )
+    try:
+        rec = await sim.execute_paper_trade(pkt)
+    finally:
+        await dex_quote.close()
+
+    assert rec.exit_feasible is True
+    # Trading fees: entry 0.10 + exit DEX implied LP fee (117.0 * 0.003 = 0.351) = 0.451
+    assert rec.total_trading_fee_usd == pytest.approx(0.10 + 117.0 * 0.003, abs=1e-4)
+    # Gas fees: transit 1.00 + exit live gas 0.45 = 1.45
+    assert rec.total_gas_fee_usd == pytest.approx(1.45, abs=1e-4)
+    # Slippage: entry 0.05 + exit adverse shortfall (120.0 - 117.0 = 3.0) = 3.05
+    assert rec.total_slippage_usd == pytest.approx(3.05, abs=1e-4)
+    # Persisted Parquet roundtrip retains all three cost totals
+    df = query_paper_trades(tmp_path, hours=24.0, now_ts=t0 + timedelta(minutes=5))
+    row = df.to_dicts()[0]
+    assert row["total_trading_fee_usd"] == pytest.approx(rec.total_trading_fee_usd, abs=1e-4)
+    assert row["total_gas_fee_usd"] == pytest.approx(rec.total_gas_fee_usd, abs=1e-4)
+    assert row["total_slippage_usd"] == pytest.approx(rec.total_slippage_usd, abs=1e-4)

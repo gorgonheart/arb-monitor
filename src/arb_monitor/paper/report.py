@@ -51,6 +51,10 @@ class PaperDriftReport(BaseModel):
     median_drift_bps: float
     p10_drift_bps: float
     p90_drift_bps: float = 0.0
+    total_trading_fee_usd: float = 0.0
+    total_gas_fee_usd: float = 0.0
+    total_slippage_usd: float = 0.0
+    mean_total_cost_usd: float = 0.0
     by_route_type: dict[str, dict[str, float | int]] = Field(default_factory=dict)
     by_ai_verdict: dict[str, dict[str, float | int]] = Field(default_factory=dict)
     downsized_trades: int = 0
@@ -203,6 +207,21 @@ def generate_paper_drift_report(
     p10_drift_bps = _quantile(drifts, 0.10)
     p90_drift_bps = _quantile(drifts, 0.90)
 
+    total_trading_fee_usd = round(
+        sum(float(r.get("total_trading_fee_usd") or 0.0) for r in feasible_rows), 4
+    )
+    total_gas_fee_usd = round(
+        sum(float(r.get("total_gas_fee_usd") or 0.0) for r in feasible_rows), 4
+    )
+    total_slippage_usd = round(
+        sum(float(r.get("total_slippage_usd") or 0.0) for r in feasible_rows), 4
+    )
+    mean_total_cost_usd = (
+        round((total_trading_fee_usd + total_gas_fee_usd + total_slippage_usd) / feasible_exits, 4)
+        if feasible_exits > 0
+        else 0.0
+    )
+
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     failure_counter: Counter[str] = Counter()
     for r in rows:
@@ -276,6 +295,10 @@ def generate_paper_drift_report(
         median_drift_bps=median_drift_bps,
         p10_drift_bps=p10_drift_bps,
         p90_drift_bps=p90_drift_bps,
+        total_trading_fee_usd=total_trading_fee_usd,
+        total_gas_fee_usd=total_gas_fee_usd,
+        total_slippage_usd=total_slippage_usd,
+        mean_total_cost_usd=mean_total_cost_usd,
         by_route_type=by_route_type,
         by_ai_verdict=by_ai_verdict,
         downsized_trades=downsized_trades,
@@ -319,6 +342,10 @@ def render_paper_report_markdown(report: PaperDriftReport) -> str:
         f"| Median Drift (bps) | {report.median_drift_bps:.2f} |",
         f"| p10 Drift (bps) | {report.p10_drift_bps:.2f} |",
         f"| p90 Drift (bps) | {report.p90_drift_bps:.2f} |",
+        f"| Total Trading Fees (USD) | ${report.total_trading_fee_usd:.4f} |",
+        f"| Total Gas & Withdraw Fees (USD) | ${report.total_gas_fee_usd:.4f} |",
+        f"| Total Slippage Cost (USD) | ${report.total_slippage_usd:.4f} |",
+        f"| Mean Total Execution Cost (USD) | ${report.mean_total_cost_usd:.4f} |",
         "",
         "## 2. Breakdown by Route Type",
         "",

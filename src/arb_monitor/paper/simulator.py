@@ -260,17 +260,20 @@ class PaperDriftSimulator:
             return "EXIT_UNIT_MISMATCH"
         return None
 
-    async def _requote_exit_leg(
+    async def _requote_exit_leg_detailed(
         self,
         leg: ExecutionLegSpec,
         current_amount: float,
         t_exit_ts: datetime,
-    ) -> tuple[float, float, str | None]:
-        """Re-fetch live liquidity at t_exit for one leg; return (out_amount, fixed_fee_usd, failure_reason)."""
+    ) -> tuple[float, float, float, float, float, str | None]:
+        """Re-fetch live liquidity at t_exit; return (out_amount, fixed_fee_usd, trading_fee_usd, gas_fee_usd, slippage_usd, failure_reason)."""
+        scale_ratio = (current_amount / leg.in_amount) if leg.in_amount > 0.0 else 1.0
+        expected_scaled = leg.expected_out_amount * scale_ratio
+
         if leg.kind in ("CEX_SPOT_SELL", "CEX_SPOT_BUY"):
             cex = self.cex_collectors.get(leg.venue)
             if cex is None:
-                return 0.0, 0.0, "missing_cex_collector"
+                return 0.0, 0.0, 0.0, 0.0, 0.0, "missing_cex_collector"
             quote_sym = leg.pair_or_route.split("/", 1)[1].strip().upper() if "/" in leg.pair_or_route else "USDT"
             q_rate = (
                 1.0
@@ -291,27 +294,44 @@ class PaperDriftSimulator:
             book = usd_book if is_usd_quote else raw_book
             if leg.kind == "CEX_SPOT_SELL":
                 if book is None or not book.bids:
-                    return 0.0, 0.0, "insufficient_sell_liquidity"
+                    return 0.0, 0.0, 0.0, 0.0, 0.0, "insufficient_sell_liquidity"
                 gross_out = _walk_bids_for_tokens(book.bids, current_amount)
                 if gross_out is None or gross_out <= 0.0:
-                    return 0.0, 0.0, "insufficient_sell_liquidity"
+                    return 0.0, 0.0, 0.0, 0.0, 0.0, "insufficient_sell_liquidity"
+                best_bid = max(lvl.price_usd for lvl in book.bids if lvl.price_usd > 0.0 and lvl.qty > 0.0)
+                eff_px = gross_out / current_amount if current_amount > 0.0 else 0.0
+                impact_pct = max(0.0, (best_bid - eff_px) / best_bid) if best_bid > 0.0 else 0.0
+                out_usd_rate = 1.0 if is_usd_quote else q_rate
+                notional_usd = gross_out * out_usd_rate
             else:
                 if book is None or not book.asks:
-                    return 0.0, 0.0, "insufficient_buy_liquidity"
+                    return 0.0, 0.0, 0.0, 0.0, 0.0, "insufficient_buy_liquidity"
                 gross_out = _walk_asks_for_usd(book.asks, current_amount)
                 if gross_out is None or gross_out <= 0.0:
-                    return 0.0, 0.0, "insufficient_buy_liquidity"
+                    return 0.0, 0.0, 0.0, 0.0, 0.0, "insufficient_buy_liquidity"
+                best_ask = min(lvl.price_usd for lvl in book.asks if lvl.price_usd > 0.0 and lvl.qty > 0.0)
+                eff_px = current_amount / gross_out if gross_out > 0.0 else 0.0
+                impact_pct = max(0.0, (eff_px - best_ask) / best_ask) if best_ask > 0.0 else 0.0
+                in_usd_rate = 1.0 if is_usd_quote else q_rate
+                notional_usd = current_amount * in_usd_rate
+                out_usd_rate = (notional_usd / gross_out) if gross_out > 0.0 else 0.0
+
             realized_out = gross_out * (1.0 - cex.cfg.taker_fee)
             mismatch = self._check_exit_unit_mismatch(leg, current_amount, realized_out)
             if mismatch is not None:
-                return 0.0, 0.0, mismatch
-            return realized_out, 0.0, None
+                return 0.0, 0.0, 0.0, 0.0, 0.0, mismatch
+            trading_fee_usd = max(0.0, notional_usd * cex.cfg.taker_fee)
+            ob_slippage_usd = max(0.0, notional_usd * impact_pct)
+            adverse_drift_usd = max(0.0, (expected_scaled - realized_out) * out_usd_rate) if out_usd_rate > 0.0 else 0.0
+            realized_slippage_usd = max(ob_slippage_usd, adverse_drift_usd)
+            # fixed_fee_usd remains 0.0 because taker_fee & book slippage are already deducted in realized_out
+            return realized_out, 0.0, trading_fee_usd, 0.0, realized_slippage_usd, None
 
         if leg.kind == "DEX_SWAP":
             chain_id = leg.chain_id or ""
             chain_info = self.chain_registry.get_chain(chain_id)
             if chain_info is None or not leg.in_contract or not leg.out_contract:
-                return 0.0, 0.0, "insufficient_dex_liquidity"
+                return 0.0, 0.0, 0.0, 0.0, 0.0, "insufficient_dex_liquidity"
             get_verified = getattr(self.dex_quote, "get_verified_decimals", None)
             cached_in_dec = (
                 get_verified(chain_id, leg.in_contract) if callable(get_verified) else None
@@ -356,7 +376,7 @@ class PaperDriftSimulator:
                     if ladder is None
                     else "insufficient_dex_liquidity"
                 )
-                return 0.0, 0.0, mapped
+                return 0.0, 0.0, 0.0, 0.0, 0.0, mapped
             extra_fee = 0.0 if ladder.quote_includes_dex_fee else 0.003
             sec_in = self._security_by_contract.get(
                 (chain_id, normalize_contract_address(chain_id, leg.in_contract))
@@ -377,14 +397,44 @@ class PaperDriftSimulator:
             realized_out = tier.amount_out * (1.0 - extra_fee) * (1.0 - buy_tax) * (1.0 - sell_tax)
             mismatch = self._check_exit_unit_mismatch(leg, current_amount, realized_out)
             if mismatch is not None:
-                return 0.0, 0.0, mismatch
-            gas_usd = tier.gas_cost_usd if tier.gas_cost_usd > 0.0 else leg.fee_usd
-            return realized_out, gas_usd, None
+                return 0.0, 0.0, 0.0, 0.0, 0.0, mismatch
+            if tier.gas_cost_usd > 0.0:
+                gas_usd = tier.gas_cost_usd
+            elif leg.gas_fee_usd > 0.0:
+                gas_usd = leg.gas_fee_usd
+            elif leg.fee_usd > 0.0:
+                gas_usd = leg.fee_usd
+            else:
+                gas_usd = float(chain_info.default_swap_gas_usd)
+
+            out_is_usd = leg.out_asset.strip().upper() in _USD_STABLE_SYMBOLS
+            in_is_usd = leg.in_asset.strip().upper() in _USD_STABLE_SYMBOLS
+            notional_usd = tier.amount_out if out_is_usd else (current_amount if in_is_usd else 0.0)
+            trading_fee_usd = notional_usd * (0.003 + buy_tax + sell_tax) if notional_usd > 0.0 else 0.0
+            realized_slippage_usd = (
+                max(0.0, expected_scaled - realized_out)
+                if out_is_usd
+                else max(0.0, leg.estimated_slippage_usd * scale_ratio)
+            )
+            return realized_out, gas_usd, trading_fee_usd, gas_usd, realized_slippage_usd, None
 
         if leg.kind in _SETTLEMENT_KINDS:
-            return current_amount, leg.fee_usd, None
+            gas_usd = leg.gas_fee_usd if leg.gas_fee_usd > 0.0 else leg.fee_usd
+            return current_amount, gas_usd, leg.trading_fee_usd, gas_usd, 0.0, None
 
-        return 0.0, 0.0, f"unsupported_leg_kind:{leg.kind}"
+        return 0.0, 0.0, 0.0, 0.0, 0.0, f"unsupported_leg_kind:{leg.kind}"
+
+    async def _requote_exit_leg(
+        self,
+        leg: ExecutionLegSpec,
+        current_amount: float,
+        t_exit_ts: datetime,
+    ) -> tuple[float, float, str | None]:
+        """Re-fetch live liquidity at t_exit for one leg; return (out_amount, fixed_fee_usd, failure_reason)."""
+        out_amt, fixed_fee, _tf, _gf, _sl, fail = await self._requote_exit_leg_detailed(
+            leg, current_amount, t_exit_ts
+        )
+        return out_amt, fixed_fee, fail
 
     async def execute_paper_trade(
         self,
@@ -448,8 +498,22 @@ class PaperDriftSimulator:
 
         for leg in entry_legs:
             current_amount = leg.expected_out_amount
+            has_breakdown = (
+                leg.trading_fee_usd > 0.0
+                or leg.gas_fee_usd > 0.0
+                or leg.estimated_slippage_usd > 0.0
+            )
+            if has_breakdown:
+                leg_tf = leg.trading_fee_usd
+                leg_gf = leg.gas_fee_usd
+                leg_sl = leg.estimated_slippage_usd
+            elif leg.kind in ("CEX_SPOT_BUY", "CEX_SPOT_SELL"):
+                leg_tf, leg_gf, leg_sl = leg.fee_usd, 0.0, 0.0
+            else:
+                leg_tf, leg_gf, leg_sl = 0.0, leg.fee_usd, 0.0
+
             if leg.kind not in ("CEX_SPOT_BUY", "CEX_SPOT_SELL"):
-                fixed_cost_usd += leg.fee_usd
+                fixed_cost_usd += leg_gf if has_breakdown else leg.fee_usd
             leg_evals.append(
                 PaperTradeLegEval(
                     step=leg.step,
@@ -462,6 +526,9 @@ class PaperDriftSimulator:
                     predicted_out_amount=leg.expected_out_amount,
                     realized_out_amount=leg.expected_out_amount,
                     fee_usd=leg.fee_usd,
+                    trading_fee_usd=leg_tf,
+                    gas_fee_usd=leg_gf,
+                    estimated_slippage_usd=leg_sl,
                     estimated_seconds=leg.estimated_seconds,
                     status="ok",
                 )
@@ -469,8 +536,20 @@ class PaperDriftSimulator:
 
         for leg in transit_legs:
             current_amount = leg.expected_out_amount
+            has_breakdown = (
+                leg.trading_fee_usd > 0.0
+                or leg.gas_fee_usd > 0.0
+                or leg.estimated_slippage_usd > 0.0
+            )
+            if has_breakdown:
+                leg_tf = leg.trading_fee_usd
+                leg_gf = leg.gas_fee_usd
+                leg_sl = leg.estimated_slippage_usd
+            else:
+                leg_tf, leg_gf, leg_sl = 0.0, leg.fee_usd, 0.0
+
             if leg.kind not in ("CEX_SPOT_BUY", "CEX_SPOT_SELL"):
-                fixed_cost_usd += leg.fee_usd
+                fixed_cost_usd += leg_gf if has_breakdown else leg.fee_usd
             leg_evals.append(
                 PaperTradeLegEval(
                     step=leg.step,
@@ -483,6 +562,9 @@ class PaperDriftSimulator:
                     predicted_out_amount=leg.expected_out_amount,
                     realized_out_amount=leg.expected_out_amount,
                     fee_usd=leg.fee_usd,
+                    trading_fee_usd=leg_tf,
+                    gas_fee_usd=leg_gf,
+                    estimated_slippage_usd=leg_sl,
                     estimated_seconds=leg.estimated_seconds,
                     status="ok",
                 )
@@ -517,9 +599,14 @@ class PaperDriftSimulator:
                 continue
 
             ran_exit_requote = True
-            out_amt, leg_fixed_fee, fail_reason = await self._requote_exit_leg(
-                leg, current_amount, t_exit_ts
-            )
+            (
+                out_amt,
+                leg_fixed_fee,
+                leg_trading_fee,
+                leg_gas_fee,
+                leg_slippage_usd,
+                fail_reason,
+            ) = await self._requote_exit_leg_detailed(leg, current_amount, t_exit_ts)
             if fail_reason is not None:
                 exit_feasible = False
                 exit_infeasible_reason = fail_reason
@@ -542,6 +629,7 @@ class PaperDriftSimulator:
                 current_amount = 0.0
             else:
                 fixed_cost_usd += leg_fixed_fee
+                total_leg_fee = leg_trading_fee + leg_gas_fee + leg_slippage_usd
                 leg_evals.append(
                     PaperTradeLegEval(
                         step=leg.step,
@@ -553,7 +641,10 @@ class PaperDriftSimulator:
                         in_amount=current_amount,
                         predicted_out_amount=leg.expected_out_amount,
                         realized_out_amount=out_amt,
-                        fee_usd=leg_fixed_fee if leg_fixed_fee > 0.0 else leg.fee_usd,
+                        fee_usd=total_leg_fee if total_leg_fee > 0.0 else (leg_fixed_fee if leg_fixed_fee > 0.0 else leg.fee_usd),
+                        trading_fee_usd=leg_trading_fee,
+                        gas_fee_usd=leg_gas_fee,
+                        estimated_slippage_usd=leg_slippage_usd,
                         estimated_seconds=leg.estimated_seconds,
                         status="ok",
                     )
@@ -583,6 +674,10 @@ class PaperDriftSimulator:
             drift_bps = 0.0
         win = bool(exit_feasible and realized_net_profit_usd > 0.0)
 
+        total_trading_fee_usd = round(sum(e.trading_fee_usd for e in leg_evals), 6)
+        total_gas_fee_usd = round(sum(e.gas_fee_usd for e in leg_evals), 6)
+        total_slippage_usd = round(sum(e.estimated_slippage_usd for e in leg_evals), 6)
+
         record = PaperTradeRecord(
             trade_id=f"paper-{uuid.uuid4().hex[:12]}",
             candidate_id=packet.candidate_id,
@@ -610,6 +705,9 @@ class PaperDriftSimulator:
             wallet_status_verified=bool(packet.wallet_status_verified),
             ai_verdict=packet.ai_verdict,
             downsized_from_usd=downsized_from_usd,
+            total_trading_fee_usd=total_trading_fee_usd,
+            total_gas_fee_usd=total_gas_fee_usd,
+            total_slippage_usd=total_slippage_usd,
             legs_json=json.dumps([e.model_dump(mode="json") for e in leg_evals]),
         )
         await self.sink.write_trade(record)
