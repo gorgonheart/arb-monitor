@@ -428,3 +428,106 @@ def test_paper_cli_exposes_downsize_and_precheck_spread_flags() -> None:
     )
     assert args.no_optimal_downsize is True
     assert args.min_precheck_spread_pct == pytest.approx(0.01)
+
+
+@pytest.mark.asyncio
+async def test_paper_simulator_caps_hourly_admissions_per_symbol_with_audit_reason(
+    tmp_path: Path,
+) -> None:
+    """Task D2: Rolling 1h per-symbol cap blocks > max_symbol_trades_per_hour with REJECTED_SYMBOL_CONCENTRATION."""
+    base_t0 = datetime(2026, 12, 4, 10, 0, tzinfo=timezone.utc)
+    current_t = [base_t0]
+
+    async def fake_sleep(_sec: float) -> None:
+        return None
+
+    def _ok_dex(request: httpx.Request) -> httpx.Response:
+        amt = int(request.url.params["amountIn"])
+        return httpx.Response(
+            200,
+            json={"code": 0, "data": {"routeSummary": {"amountOut": str(int(amt * 1.10)), "gasUsd": "0.2"}}},
+        )
+
+    poll_idx = [0]
+
+    async def fake_fetch() -> list[ExecutionCandidatePacket]:
+        idx = poll_idx[0]
+        poll_idx[0] += 1
+        return [
+            _make_meme_packet(
+                cid=f"xstrc-{idx}",
+                sig=f"sig-xstrc-{idx}",
+                canonical_id="memecoin-2",
+                symbol="XSTRC",
+                tier="TIER_A_TRIAL_EXEC",
+                score=82.0,
+                ai_verdict="OPPORTUNITY",
+                ts=current_t[0],
+            )
+        ]
+
+    dex_quote = DexQuoteCollector(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(_ok_dex)),
+        owns_client=True,
+        rate_limit_rps=100.0,
+        max_retries=0,
+        enable_kyberswap=True,
+    )
+    settings = AppSettings()
+    assert settings.thresholds.max_symbol_trades_per_hour == 4
+    sim = PaperDriftSimulator(
+        settings=settings,
+        chain_registry=CHAIN_REGISTRY,
+        cex_collectors={},
+        dex_quote=dex_quote,
+        sink=PaperTradeSink(tmp_path),
+        allowed_tiers=("TIER_A_TRIAL_EXEC",),
+        capital_mode="trial",
+        min_repeat_interval_s=0.0,
+        mappings=_meme_mappings(),
+        fetch_candidates_fn=fake_fetch,
+        sleep_fn=fake_sleep,
+        clock=lambda: current_t[0],
+        precheck_exit_before_entry=True,
+        max_symbol_trades_per_hour=2,
+    )
+    try:
+        r1 = await sim.poll_and_simulate_once()
+        current_t[0] = base_t0 + timedelta(minutes=10)
+        r2 = await sim.poll_and_simulate_once()
+        current_t[0] = base_t0 + timedelta(minutes=20)
+        r3 = await sim.poll_and_simulate_once()
+        # After 61 minutes from first trade, rolling 1h window frees a slot
+        current_t[0] = base_t0 + timedelta(minutes=65)
+        r4 = await sim.poll_and_simulate_once()
+    finally:
+        await dex_quote.close()
+
+    assert len(r1) == 1
+    assert len(r2) == 1
+    assert len(r3) == 0
+    assert len(r4) == 1
+
+    report = generate_paper_drift_report(
+        tmp_path, hours=24.0, min_trades=1, now_ts=base_t0 + timedelta(hours=2)
+    )
+    assert report.decision_funnel.get("ADMITTED") == 3
+    assert report.decision_funnel.get("REJECTED_SYMBOL_CONCENTRATION") == 1
+
+
+def test_health_monitor_status_summary_reports_rss_and_swap_telemetry() -> None:
+    from arb_monitor.config import OpsHealthConfig
+    from arb_monitor.ops.health import HealthMonitor, collect_process_memory_snapshot
+
+    snap = collect_process_memory_snapshot()
+    assert "rss_mb" in snap and "swap_used_mb" in snap
+    assert snap["rss_mb"] is None or snap["rss_mb"] > 0.0
+
+    mon = HealthMonitor(
+        OpsHealthConfig(),
+        memory_snapshot_fn=lambda: {"rss_mb": 1227.5, "swap_used_mb": 3100.0},
+    )
+    summary = mon.status_summary()
+    assert summary["healthy"] is True
+    assert summary["rss_mb"] == pytest.approx(1227.5)
+    assert summary["swap_used_mb"] == pytest.approx(3100.0)

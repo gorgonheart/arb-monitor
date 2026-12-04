@@ -7,7 +7,7 @@ import json
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Literal
@@ -88,6 +88,7 @@ class PaperDriftSimulator:
         fetch_candidates_fn: Callable[[], Awaitable[list[ExecutionCandidatePacket]]] | None = None,
         precheck_exit_before_entry: bool = True,
         max_per_canonical_per_cycle: int | None = 1,
+        max_symbol_trades_per_hour: int | None = None,
         require_ai_verdict_for_tier_b: bool = True,
         enable_optimal_downsizing: bool = True,
         min_precheck_net_spread_pct: float | None = None,
@@ -125,6 +126,14 @@ class PaperDriftSimulator:
             if max_per_canonical_per_cycle is not None
             else None
         )
+        self.max_symbol_trades_per_hour = max(
+            0,
+            int(
+                max_symbol_trades_per_hour
+                if max_symbol_trades_per_hour is not None
+                else settings.thresholds.max_symbol_trades_per_hour
+            ),
+        )
         self.require_ai_verdict_for_tier_b = bool(require_ai_verdict_for_tier_b)
 
         self.enable_optimal_downsizing = bool(enable_optimal_downsizing)
@@ -137,6 +146,7 @@ class PaperDriftSimulator:
         self.in_flight_signatures: set[str] = set()
         self.in_flight_canonicals: set[str] = set()
         self.last_traded_at: dict[str, datetime] = {}
+        self._symbol_admission_history: dict[str, list[datetime]] = {}
         self.idle_heartbeat_minutes = max(0.0, float(idle_heartbeat_minutes))
         self.exit_unit_mismatch_min_ratio = max(0.0, float(exit_unit_mismatch_min_ratio))
         self.exit_unit_mismatch_max_ratio = max(
@@ -965,6 +975,24 @@ class PaperDriftSimulator:
                         reason="per_canonical_cap",
                     )
                     continue
+            sym_key = pkt.target_symbol.strip().upper()
+            if self.max_symbol_trades_per_hour > 0 and sym_key:
+                cutoff_1h = now - timedelta(hours=1)
+                recent_sym = [
+                    ts_prev
+                    for ts_prev in self._symbol_admission_history.get(sym_key, ())
+                    if ts_prev > cutoff_1h
+                ]
+                self._symbol_admission_history[sym_key] = recent_sym
+                if len(recent_sym) >= self.max_symbol_trades_per_hour:
+                    self._record_decision(
+                        now=now,
+                        packet=pkt,
+                        requested_capital_usd=req_cap,
+                        outcome="REJECTED_SYMBOL_CONCENTRATION",
+                        reason=f"hourly_symbol_cap:{self.max_symbol_trades_per_hour}",
+                    )
+                    continue
             if len(self.in_flight_signatures) >= self.max_concurrent_trades or (
                 max_new_trades is not None and len(to_run) >= max_new_trades
             ):
@@ -1008,6 +1036,8 @@ class PaperDriftSimulator:
                 self.in_flight_canonicals.add(cid)
                 cycle_canonical_counts[cid] = cycle_canonical_counts.get(cid, 0) + 1
             self.last_traded_at[sig] = now
+            if self.max_symbol_trades_per_hour > 0 and sym_key:
+                self._symbol_admission_history.setdefault(sym_key, []).append(now)
             admitted_final_cap = override_cap if override_cap is not None else req_cap
             self._record_decision(
                 now=now,

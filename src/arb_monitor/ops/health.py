@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import sys
 from typing import Any, Literal
 
 from pydantic import BaseModel
@@ -15,6 +17,109 @@ def _ensure_utc(ts: datetime) -> datetime:
     if ts.tzinfo is None:
         return ts.replace(tzinfo=timezone.utc)
     return ts.astimezone(timezone.utc)
+
+
+def collect_process_memory_snapshot() -> dict[str, float | None]:
+    """Collect current process RSS (MB) and host swap used (MB) without external deps."""
+    rss_mb: float | None = None
+    swap_used_mb: float | None = None
+
+    try:
+        import psutil  # type: ignore[import-not-found]
+
+        rss_mb = round(psutil.Process().memory_info().rss / (1024.0 * 1024.0), 2)
+        swap_used_mb = round(psutil.swap_memory().used / (1024.0 * 1024.0), 2)
+        return {"rss_mb": rss_mb, "swap_used_mb": swap_used_mb}
+    except Exception:
+        pass
+
+    # Linux /proc fallback
+    proc_status = Path("/proc/self/status")
+    if proc_status.exists():
+        try:
+            for line in proc_status.read_text(encoding="utf-8").splitlines():
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        rss_mb = round(float(parts[1]) / 1024.0, 2)
+                    break
+        except Exception:
+            pass
+    proc_meminfo = Path("/proc/meminfo")
+    if proc_meminfo.exists():
+        try:
+            swap_total_kb = 0.0
+            swap_free_kb = 0.0
+            for line in proc_meminfo.read_text(encoding="utf-8").splitlines():
+                if line.startswith("SwapTotal:"):
+                    swap_total_kb = float(line.split()[1])
+                elif line.startswith("SwapFree:"):
+                    swap_free_kb = float(line.split()[1])
+            swap_used_mb = round(max(0.0, swap_total_kb - swap_free_kb) / 1024.0, 2)
+        except Exception:
+            pass
+
+    # Windows Win32 API fallback
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            counters = _PROCESS_MEMORY_COUNTERS()
+            counters.cb = ctypes.sizeof(_PROCESS_MEMORY_COUNTERS)
+            handle = ctypes.windll.kernel32.GetCurrentProcess()
+            if ctypes.windll.psapi.GetProcessMemoryInfo(
+                handle, ctypes.byref(counters), counters.cb
+            ):
+                rss_mb = round(counters.WorkingSetSize / (1024.0 * 1024.0), 2)
+
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", wintypes.DWORD),
+                    ("dwMemoryLoad", wintypes.DWORD),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            mem_status = _MEMORYSTATUSEX()
+            mem_status.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem_status)):
+                total_commit_used = max(0, mem_status.ullTotalPageFile - mem_status.ullAvailPageFile)
+                phys_used = max(0, mem_status.ullTotalPhys - mem_status.ullAvailPhys)
+                swap_used_mb = round(max(0, total_commit_used - phys_used) / (1024.0 * 1024.0), 2)
+        except Exception:
+            pass
+
+    if rss_mb is None:
+        try:
+            import resource
+
+            usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            divisor = (1024.0 * 1024.0) if sys.platform == "darwin" else 1024.0
+            rss_mb = round(float(usage) / divisor, 2)
+        except Exception:
+            pass
+
+    return {"rss_mb": rss_mb, "swap_used_mb": swap_used_mb}
 
 
 class HealthAlertEvent(BaseModel):
@@ -30,8 +135,14 @@ class HealthAlertEvent(BaseModel):
 class HealthMonitor:
     """Stateful cycle-level health evaluator with cooldown suppression and recovery events."""
 
-    def __init__(self, config: OpsHealthConfig) -> None:
+    def __init__(
+        self,
+        config: OpsHealthConfig,
+        *,
+        memory_snapshot_fn: Callable[[], dict[str, float | None]] | None = None,
+    ) -> None:
         self.config = config
+        self._memory_snapshot_fn = memory_snapshot_fn or collect_process_memory_snapshot
         self._consecutive_dex_zero_cycles: int = 0
         self._dex_outage_active: bool = False
         self._open_breakers: set[str] = set()
@@ -188,9 +299,12 @@ class HealthMonitor:
         active_alerts.extend(
             f"REQUIRED_CEX_MISSING:{v}" for v in sorted(self._missing_required_cex)
         )
+        mem_snap = self._memory_snapshot_fn()
         return {
             "healthy": len(active_alerts) == 0,
             "consecutive_dex_zero_cycles": self._consecutive_dex_zero_cycles,
             "open_breakers": sorted(self._open_breakers),
             "active_alerts": active_alerts,
+            "rss_mb": mem_snap.get("rss_mb"),
+            "swap_used_mb": mem_snap.get("swap_used_mb"),
         }
