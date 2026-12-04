@@ -267,6 +267,12 @@ def format_wecom_markdown(
                 f"- **潜在交易规模（{ts.scale_tier}）**：单笔上限 ${ts.estimated_single_trade_usd:,.0f}｜"
                 f"日潜在 ${ts.estimated_daily_capacity_usd:,.0f}{bottleneck}"
             )
+        if diligence.falsification_matrix is not None:
+            fm = diligence.falsification_matrix
+            lines.append(
+                f"- **五维证伪**：U1单位={fm.U1_unit_parity.status} / U2通路={fm.U2_settlement_path.status} / "
+                f"U3流动性={fm.U3_liquidity_reality.status} / U4路径={fm.U4_route_dominance.status} / U5事件={fm.U5_offchain_events.status}"
+            )
         if diligence.evidence_summary:
             lines.append(f"- **核心判断**：{diligence.evidence_summary}")
         lines.append(

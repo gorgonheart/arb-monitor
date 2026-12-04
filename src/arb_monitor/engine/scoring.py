@@ -68,6 +68,7 @@ def score_and_classify_candidate(
     latency_rejected_reason: str | None = None,
     infeasible_reasons: Sequence[str] = (),
     used_amm_fallback: bool = False,
+    unit_parity_verified: bool = True,
 ) -> tuple[float, ScoreBreakdown, HandoffTier, RiskProfile, float]:
     """Compute 0-100 Actionability Score, RiskProfile, projected spread, and HandoffTier."""
     hard_reject_reasons: list[str] = []
@@ -103,11 +104,23 @@ def score_and_classify_candidate(
         0.0, stability.decay_slope_10m
     ) * (estimated_total_duration_s / 60.0)
 
+    buy_15m_turnover = max(0.0, float(stability.bilateral_turnover_15m_usd[0]))
+    sell_15m_turnover = max(0.0, float(stability.bilateral_turnover_15m_usd[1]))
+    min_side_turnover = min(buy_15m_turnover, sell_15m_turnover)
+
     execution_risk_flags: list[str] = []
     if projected_arrival_spread_pct < thresholds.min_projected_arrival_spread_pct:
         execution_risk_flags.append("LATENCY_DECAY_RISK")
     if stability.low_sell_turnover_warning:
         execution_risk_flags.append("LOW_SELL_TURNOVER")
+    if buy_15m_turnover < thresholds.min_bilateral_turnover_15m_usd:
+        execution_risk_flags.append("LOW_BUY_TURNOVER")
+    if (
+        capacity.optimal_size_usd > 0.0
+        and capacity.optimal_size_usd
+        > thresholds.max_clip_to_15m_turnover_ratio * max(min_side_turnover, 1.0)
+    ):
+        execution_risk_flags.append("CLIP_EXCEEDS_TURNOVER")
     if not wallet_status_verified:
         execution_risk_flags.append("UNVERIFIED_WALLET_STATUS")
     if used_amm_fallback:
@@ -156,6 +169,12 @@ def score_and_classify_candidate(
             downstream_checks.append(f"mev_note:{note}")
 
     dislocation_list = list(dislocation_flags)
+    if (
+        "PERSISTENT_STATIC_DISLOCATION" in execution_risk_flags
+        and not unit_parity_verified
+        and "PHANTOM_PERSISTENT_SPREAD" not in dislocation_list
+    ):
+        dislocation_list.append("PHANTOM_PERSISTENT_SPREAD")
     risk_profile = RiskProfile(
         hard_reject_passed=hard_reject_passed,
         hard_reject_reasons=hard_reject_reasons,
@@ -177,7 +196,7 @@ def score_and_classify_candidate(
             1.0,
             math.log1p(max(0.0, capacity.max_single_profit_usd)) / math.log1p(500.0),
         )
-        turnover_coverage_ratio = stability.bilateral_turnover_15m_usd[1] / capacity.optimal_size_usd
+        turnover_coverage_ratio = min_side_turnover / capacity.optimal_size_usd
         liquidity_score = 10.0 * min(1.0, capacity.optimal_size_usd / 1000.0) + 15.0 * min(
             1.0, turnover_coverage_ratio / 5.0
         )
@@ -188,6 +207,8 @@ def score_and_classify_candidate(
     stability_score = 14.0 * min(1.0, stability.consecutive_duration_min / 3.0) + 6.0 * (
         1.0 if -0.02 <= stability.decay_slope_10m <= 0.05 else 0.4
     )
+    if "PERSISTENT_STATIC_DISLOCATION" in execution_risk_flags:
+        stability_score = min(stability_score, 6.0)
     timeliness_simplicity_score = max(
         0.0,
         10.0
@@ -231,6 +252,7 @@ def score_and_classify_candidate(
         stability.consecutive_duration_min >= thresholds.min_duration_minutes
         and wallet_status_verified
         and not stability.low_sell_turnover_warning
+        and "LOW_BUY_TURNOVER" not in execution_risk_flags
         and "LATENCY_DECAY_RISK" not in execution_risk_flags
         and "AMM_RESERVE_ESTIMATE" not in execution_risk_flags
         and "PERSISTENT_STATIC_DISLOCATION" not in execution_risk_flags
@@ -243,6 +265,7 @@ def score_and_classify_candidate(
     elif (
         stability.consecutive_duration_min >= thresholds.min_duration_minutes
         and trigger_net_spread_pct >= thresholds.min_handoff_net_spread_pct
+        and min_side_turnover >= thresholds.min_bilateral_turnover_15m_usd
         and total_score >= thresholds.tier_b_min_score
     ):
         tier = "TIER_B_AI_AUDIT_FIRST"

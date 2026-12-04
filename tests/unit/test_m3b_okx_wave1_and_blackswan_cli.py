@@ -141,10 +141,10 @@ def test_black_swan_signoff_cli_runs_s1_through_s9_and_passes(tmp_path: Path, ca
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["passed"] is True
-    assert payload["total_scenarios"] == 9
-    assert payload["passed_scenarios"] == 9
+    assert payload["total_scenarios"] == 13
+    assert payload["passed_scenarios"] == 13
     ids = [s["scenario_id"] for s in payload["scenarios"]]
-    assert ids == ["S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9"]
+    assert ids == [f"S{i}" for i in range(1, 14)]
     md_text = out_md.read_text(encoding="utf-8")
     assert "M3-B Black-Swan Replay Signoff Report" in md_text
-    assert "S6" in md_text and "S9" in md_text
+    assert "S6" in md_text and "S9" in md_text and "S10" in md_text and "S13" in md_text

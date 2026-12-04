@@ -227,6 +227,80 @@ def _stage1_priority_score(path: CandidatePath) -> float:
     return capped_spread * liq_factor * wallet_mult
 
 
+_DOMINANCE_USD_STABLES = frozenset({"USDT", "USDC", "FDUSD", "DAI", "USD", "USDE", "USDS"})
+
+
+def _primary_dex_chain(path: CandidatePath) -> str | None:
+    for leg in path.legs:
+        if leg.kind == "DEX_SWAP" and leg.chain_id:
+            return leg.chain_id
+    return None
+
+
+def _is_direct_same_chain_stable_exit(path: CandidatePath) -> bool:
+    if not path.legs:
+        return False
+    last = path.legs[-1]
+    if last.kind != "DEX_SWAP" or not last.chain_id:
+        return False
+    if last.out_symbol.strip().upper() not in _DOMINANCE_USD_STABLES:
+        return False
+    return not any(leg.kind == "ONCHAIN_DEPOSIT" for leg in path.legs)
+
+
+def _is_trailing_cex_multihop(path: CandidatePath) -> bool:
+    if len(path.legs) < 3:
+        return False
+    last = path.legs[-1]
+    prev = path.legs[-2]
+    return (
+        last.kind == "CEX_SPOT_SELL"
+        and prev.kind == "ONCHAIN_DEPOSIT"
+        and any(leg.kind == "DEX_SWAP" for leg in path.legs[:-2])
+    )
+
+
+def prune_dominated_multihop_paths(
+    paths: Sequence[CandidatePath],
+    *,
+    latency_hurdle_bps_per_s: float = 1.0,
+) -> tuple[list[CandidatePath], int]:
+    """Prune trailing-CEX multi-hop exits dominated by a same-chain direct stablecoin DEX exit."""
+    if not paths or latency_hurdle_bps_per_s < 0.0:
+        return list(paths), 0
+
+    best_direct: dict[tuple[str, str, str], CandidatePath] = {}
+    for p in paths:
+        if not _is_direct_same_chain_stable_exit(p):
+            continue
+        chain_id = _primary_dex_chain(p)
+        if not chain_id:
+            continue
+        key = (p.target_canonical_id, p.entry_venue.lower(), chain_id)
+        prev = best_direct.get(key)
+        if prev is None or p.coarse_net_spread_pct > prev.coarse_net_spread_pct:
+            best_direct[key] = p
+
+    if not best_direct:
+        return list(paths), 0
+
+    kept: list[CandidatePath] = []
+    pruned = 0
+    for p in paths:
+        if _is_trailing_cex_multihop(p):
+            chain_id = _primary_dex_chain(p)
+            if chain_id:
+                direct = best_direct.get((p.target_canonical_id, p.entry_venue.lower(), chain_id))
+                if direct is not None:
+                    extra_s = max(0, p.estimated_total_duration_s - direct.estimated_total_duration_s)
+                    hurdle = extra_s * (latency_hurdle_bps_per_s / 10_000.0)
+                    if p.coarse_net_spread_pct <= direct.coarse_net_spread_pct + hurdle:
+                        pruned += 1
+                        continue
+        kept.append(p)
+    return kept, pruned
+
+
 def discover_multihop_paths(
     quotes: Sequence[CoarseQuote],
     mappings: Sequence[VenueAssetMapping],
@@ -1100,4 +1174,7 @@ def discover_multihop_paths(
         if len(kept) >= max_paths:
             break
 
+    kept, pruned_dominated = prune_dominated_multihop_paths(kept, latency_hurdle_bps_per_s=1.0)
+    if search_stats is not None:
+        search_stats["pruned_dominated_multihop"] = pruned_dominated
     return kept

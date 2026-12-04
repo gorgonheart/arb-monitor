@@ -22,6 +22,10 @@ from arb_monitor.models.path import (
 _USD_STABLE_SYMBOLS = frozenset({"USDT", "USDC", "USD", "FDUSD", "DAI", "USDE", "USDD"})
 
 
+from arb_monitor.collectors.token_parity import TokenParitySnapshot
+from arb_monitor.mapping.chain_normalizer import normalize_contract_address
+
+
 class ResolvedEdgeData(BaseModel):
     """Per-cycle memoized market depth, DEX ladders, bridge quotes, GoPlus reports, and cost rates."""
 
@@ -32,6 +36,8 @@ class ResolvedEdgeData(BaseModel):
     dex_ladder_failures: dict[tuple[str, str, str], str] = Field(default_factory=dict)
     bridge_ladder_failures: dict[tuple[str, str, str, str], str] = Field(default_factory=dict)
     security_by_contract: dict[tuple[str, str], SecurityReport] = Field(default_factory=dict)
+    token_parity: dict[tuple[str, str], TokenParitySnapshot] = Field(default_factory=dict)
+    cex_unit_basis: dict[tuple[str, str], str] = Field(default_factory=dict)
     quote_usd_rates: dict[str, float] = Field(default_factory=dict)
     token_prices_usd: dict[str, float] = Field(default_factory=dict)
     swap_gas_by_chain: dict[str, float] = Field(default_factory=dict)
@@ -383,7 +389,24 @@ def simulate_multihop_path(
                     max_impact_pct=max_impact_pct,
                 )
             transfer_tax = sec_in.effective_transfer_tax if sec_in is not None else 0.0
-            out_amount = max(0.0, (current_amount - leg.fixed_fee_tokens) * (1.0 - transfer_tax))
+            parity_note = ""
+            effective_in = current_amount
+            if leg.chain_id and leg.in_contract:
+                norm_c = normalize_contract_address(leg.chain_id, leg.in_contract)
+                parity = edge_data.token_parity.get((leg.chain_id, norm_c)) or edge_data.token_parity.get(
+                    (leg.chain_id, leg.in_contract)
+                )
+                basis = edge_data.cex_unit_basis.get((leg.venue.lower(), leg.in_asset_id), "RAW_TOKEN")
+                if (
+                    basis == "SHARE_EQUIVALENT"
+                    and parity is not None
+                    and parity.probe_succeeded
+                    and parity.effective_multiplier > 0.0
+                    and abs(parity.effective_multiplier - 1.0) > 1e-4
+                ):
+                    effective_in = current_amount / parity.effective_multiplier
+                    parity_note = f"parity_withdraw_div:{parity.effective_multiplier:.6f}"
+            out_amount = max(0.0, (effective_in - leg.fixed_fee_tokens) * (1.0 - transfer_tax))
             if out_amount <= 0.0:
                 return _infeasible(
                     capital_usd,
@@ -408,13 +431,33 @@ def simulate_multihop_path(
             total_fixed_cost_usd += extra_gas_usd
             gas_fee_usd = wd_fixed_usd + extra_gas_usd
             if transfer_tax > 0.0 and token_px > 0.0:
-                trading_fee_usd = max(0.0, current_amount - leg.fixed_fee_tokens) * transfer_tax * token_px
-            if not leg.wallet_status_verified:
+                trading_fee_usd = max(0.0, effective_in - leg.fixed_fee_tokens) * transfer_tax * token_px
+            if parity_note and not leg.wallet_status_verified:
+                guard_note = f"{parity_note};unverified_wallet_status"
+            elif parity_note:
+                guard_note = parity_note
+            elif not leg.wallet_status_verified:
                 guard_note = "unverified_wallet_status"
 
         elif leg.kind in ("ONCHAIN_DEPOSIT", "ONCHAIN_TRANSFER"):
             transfer_tax = sec_in.effective_transfer_tax if sec_in is not None else 0.0
             out_amount = max(0.0, current_amount * (1.0 - transfer_tax))
+            parity_note = ""
+            if leg.kind == "ONCHAIN_DEPOSIT" and leg.chain_id and leg.in_contract:
+                norm_c = normalize_contract_address(leg.chain_id, leg.in_contract)
+                parity = edge_data.token_parity.get((leg.chain_id, norm_c)) or edge_data.token_parity.get(
+                    (leg.chain_id, leg.in_contract)
+                )
+                basis = edge_data.cex_unit_basis.get((leg.venue.lower(), leg.out_asset_id), "RAW_TOKEN")
+                if (
+                    basis == "SHARE_EQUIVALENT"
+                    and parity is not None
+                    and parity.probe_succeeded
+                    and parity.effective_multiplier > 0.0
+                    and abs(parity.effective_multiplier - 1.0) > 1e-4
+                ):
+                    out_amount = out_amount * parity.effective_multiplier
+                    parity_note = f"parity_deposit_mul:{parity.effective_multiplier:.6f}"
             if out_amount <= 0.0:
                 return _infeasible(
                     capital_usd,
@@ -438,7 +481,11 @@ def simulate_multihop_path(
                 token_px = _resolve_token_usd_price(leg.in_asset_id, leg.in_symbol, edge_data)
                 if token_px > 0.0:
                     trading_fee_usd = current_amount * transfer_tax * token_px
-            if not leg.wallet_status_verified:
+            if parity_note and not leg.wallet_status_verified:
+                guard_note = f"{parity_note};unverified_wallet_status"
+            elif parity_note:
+                guard_note = parity_note
+            elif not leg.wallet_status_verified:
                 guard_note = "unverified_wallet_status"
 
         elif leg.kind == "CROSSCHAIN_BRIDGE":

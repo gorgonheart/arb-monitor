@@ -451,7 +451,7 @@ def test_persistent_static_dislocation_caps_tier_a_to_tier_b():
         dislocation_flags=[],
         thresholds=thresholds,
     )
-    assert score_p > 80.0
+    assert score_p > thresholds.tier_a_min_score
     assert "PERSISTENT_STATIC_DISLOCATION" in risk_p.execution_risk_flags
     assert (
         "verify_token_contract_and_cross_venue_bridgeability_for_persistent_gap"

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -93,6 +93,23 @@ class TradeScaleAssessment(BaseModel):
     scaling_bottleneck: str = Field(default="", max_length=300)
 
 
+class FalsificationAxisResult(BaseModel):
+    """Single adversarial falsification check result (PASS / FAIL / UNKNOWN)."""
+
+    status: Literal["PASS", "FAIL", "UNKNOWN"] = "UNKNOWN"
+    evidence: str = Field(default="", max_length=240)
+
+
+class FalsificationMatrix(BaseModel):
+    """Mandatory 5-axis adversarial falsification checklist for Stage 3 AI audit."""
+
+    U1_unit_parity: FalsificationAxisResult = Field(default_factory=FalsificationAxisResult)
+    U2_settlement_path: FalsificationAxisResult = Field(default_factory=FalsificationAxisResult)
+    U3_liquidity_reality: FalsificationAxisResult = Field(default_factory=FalsificationAxisResult)
+    U4_route_dominance: FalsificationAxisResult = Field(default_factory=FalsificationAxisResult)
+    U5_offchain_events: FalsificationAxisResult = Field(default_factory=FalsificationAxisResult)
+
+
 class AIDiligenceResult(BaseModel):
     """Strict structured output contract for the Stage 3 AI risk auditor."""
 
@@ -111,12 +128,16 @@ class AIDiligenceResult(BaseModel):
         "CONTRACT_EXPLOIT_OR_MINT",
         "HONEYPOT_OR_HIDDEN_TAX",
         "TOKEN_MIGRATION_MISMATCH",
+        "UNIT_OR_MULTIPLIER_MISMATCH",
+        "PHANTOM_LIQUIDITY_TRAP",
+        "DOMINATED_OR_STALE_ROUTE",
         "UNKNOWN",
     ]
     recommended_max_capital_usd: float
     venue_asset_risk: VenueAssetRiskAssessment | None = None
     automation_complexity: AutomationComplexityAssessment | None = None
     trade_scale: TradeScaleAssessment | None = None
+    falsification_matrix: FalsificationMatrix | None = None
     stability_assessment: str = Field(default="", max_length=300)
     red_flags: list[str] = Field(default_factory=list)
     evidence_summary: str = Field(default="", max_length=500)
@@ -136,3 +157,4 @@ class AnomalyCandidate(BaseModel):
     path_summary: str | None = None
     multihop_legs: list[ExecutionLegSpec] | None = None
     risk_profile: RiskProfile | None = None
+    token_parity: dict[str, Any] | None = None

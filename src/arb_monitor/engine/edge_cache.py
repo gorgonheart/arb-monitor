@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from collections import OrderedDict
 from collections.abc import Sequence
-from typing import Literal
+from typing import Any, Literal
 
 from arb_monitor.engine.multihop_sim import ResolvedEdgeData
 from arb_monitor.models import (
@@ -127,6 +127,8 @@ class Stage2EdgeCache:
         self.bridge_ladder_failures: dict[tuple[str, str, str, str], str] = {}
         self.wave_a_rejected_signatures: set[str] = set()
         self.security_by_contract: dict[tuple[str, str], SecurityReport | None] = {}
+        self.token_parity: dict[tuple[str, str], Any] = {}
+        self.cex_unit_basis: dict[tuple[str, str], str] = {}
         self.quote_usd_rates: dict[str, float] = {}
         self.token_prices_usd: dict[str, float] = {}
         self.swap_gas_by_chain: dict[str, float] = {}
@@ -153,6 +155,10 @@ class Stage2EdgeCache:
             security_by_contract={
                 k: v for k, v in self.security_by_contract.items() if v is not None
             },
+            token_parity={
+                k: v for k, v in self.token_parity.items() if v is not None
+            },
+            cex_unit_basis=dict(self.cex_unit_basis),
             quote_usd_rates=dict(self.quote_usd_rates),
             token_prices_usd=dict(self.token_prices_usd),
             swap_gas_by_chain=dict(self.swap_gas_by_chain),

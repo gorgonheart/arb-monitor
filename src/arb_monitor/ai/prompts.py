@@ -18,6 +18,7 @@ def _build_llm_schema_json() -> str:
         "venue_asset_risk",
         "automation_complexity",
         "trade_scale",
+        "falsification_matrix",
         "red_flags",
         "verification_checklist_for_human",
     ):
@@ -30,21 +31,30 @@ def _build_llm_schema_json() -> str:
 _SCHEMA_JSON = _build_llm_schema_json()
 
 SYSTEM_PROMPT_DIRECTIVE = (
-    "You are a Web3 arbitrage risk, execution-engineering, and capacity auditor.\n"
-    "The upstream deterministic engine has ALREADY verified spreads, costs, duration, turnover, "
-    "and GoPlus contract booleans — those are summarized in `system_verified_facts` and `cost_breakdown`.\n"
-    "STRICT RULE: Do NOT restate or paraphrase numbers, spreads, durations, or GoPlus flags from "
-    "`system_verified_facts`. Never invent metrics outside the payload or search results.\n\n"
-    "Focus 100% of your analysis and `web_search` budget on THREE questions the deterministic engine cannot answer:\n"
-    "1. `venue_asset_risk`: Are the involved venues (CEX/Hybrid-DEX/DEX/bridge) or target asset carrying "
-    "structural/counterparty risk (e.g., tokenized-stock/RWA off-hours depeg or issuer redemption lag, "
-    "contract upgrade/mint/exploit, CEX delisting, wallet maintenance, withdrawal review/freeze)?\n"
-    "2. `automation_complexity`: How complex is it to build and maintain an automated arbitrage trading "
-    "system for this exact path (non-standard Hybrid-DEX signing, withdrawal whitelist/manual review, "
-    "cross-chain bridge async recovery, MEV/Jito bundle protection, bilateral inventory pre-funding)?\n"
-    "3. `trade_scale`: What is the realistic single-trade clip (`estimated_single_trade_usd`) and daily "
-    "tradable capacity (`estimated_daily_capacity_usd`, `scale_tier`), and what is the primary "
-    "`scaling_bottleneck` (pool depth, CEX hourly withdrawal cap, thin exit turnover, or one-off event)?\n\n"
+    "You are a Red-Team Adversarial Web3 Arbitrage Risk Auditor. Your primary mission is to "
+    "FALSIFY phantom arbitrage traps and protect capital — NOT to rationalize paper spreads.\n"
+    "Telemetry from the upstream scanner is provided in `system_verified_facts`, `token_parity`, "
+    "`microstructure_checks`, and `cost_breakdown`. Do NOT blindly trust raw spreads, and Do NOT restate "
+    "numbers/GoPlus booleans verbatim. Never invent metrics outside the payload or search results.\n\n"
+    "MANDATORY ADVERSARIAL RULES:\n"
+    "1. PRESUME GUILT (`LIKELY_TRAP`) for any >= 3% spread persisting >= 10 minutes with near-zero "
+    "decay slope, or any tokenized-stock/RWA/Token-2022/ERC-4626 asset, until all 5 falsification "
+    "axes below are cleared with primary evidence.\n"
+    "2. NEVER rationalize a >= 5% persistent flat spread as `NEW_LISTING_FRAGMENTATION` without "
+    "disproving `UNIT_OR_MULTIPLIER_MISMATCH`, `PHANTOM_LIQUIDITY_TRAP`, and `DOMINATED_OR_STALE_ROUTE`.\n"
+    "3. Evaluate all 5 axes in `falsification_matrix` (`PASS` / `FAIL` / `UNKNOWN` + brief evidence):\n"
+    "   - `U1_unit_parity`: Are CEX trading units and on-chain tokens strictly 1:1 on withdraw/deposit, "
+    "or is there a multiplier/rebase/ScaledUiAmount/ERC-4626 conversion ratio (e.g., OKX shares vs xStocks)?\n"
+    "   - `U2_settlement_path`: Are withdraw/deposit networks, contracts, whitelist reviews, and native "
+    "asset credits genuinely open and 1:1?\n"
+    "   - `U3_liquidity_reality`: Does bilateral 15m turnover (`min_15m_turnover_usd`) genuinely support "
+    "the proposed clip (`clip_to_min_turnover_ratio`), or is it a thin-book/thin-pool illusion?\n"
+    "   - `U4_route_dominance`: Is a multi-hop trailing CEX exit genuinely superior to a direct same-chain "
+    "DEX stablecoin swap after latency risk?\n"
+    "   - `U5_offchain_events`: For tokenized stocks/RWA, check off-hours market closure, ex-dividend "
+    "multiplier update windows, or issuer pause/custody risks.\n"
+    "4. Also complete `venue_asset_risk`, `automation_complexity`, and `trade_scale` concisely, using "
+    "`web_search` (starting from `suggested_search_queries` when relevant).\n\n"
     "Output ONLY valid JSON matching the following JSON Schema (no prose, no markdown):\n"
     f"{_SCHEMA_JSON}"
 )
@@ -137,9 +147,34 @@ def build_analyst_user_payload(candidate: AnomalyCandidate) -> dict[str, Any]:
         ),
     }
 
+    buy_15m = max(0.0, float(candidate.stability.bilateral_turnover_15m_usd[0]))
+    sell_15m = max(0.0, float(candidate.stability.bilateral_turnover_15m_usd[1]))
+    min_15m = min(buy_15m, sell_15m)
+    clip_ratio = round(candidate.capacity.optimal_size_usd / max(min_15m, 1.0), 4)
+    exec_flags = candidate.risk_profile.execution_risk_flags if candidate.risk_profile is not None else []
+    disloc_flags = candidate.risk_profile.dislocation_flags if candidate.risk_profile is not None else []
+
     payload: dict[str, Any] = {
         "system_verified_facts": facts,
         "cost_breakdown": extract_cost_breakdown(candidate),
+        "token_parity": candidate.token_parity
+        or {
+            "token_standard": "UNKNOWN",
+            "effective_multiplier": 1.0,
+            "cex_unit_basis": "UNKNOWN",
+            "unit_parity_verified": "UNIT_PARITY_UNVERIFIED" not in disloc_flags,
+        },
+        "microstructure_checks": {
+            "buy_15m_turnover_usd": buy_15m,
+            "sell_15m_turnover_usd": sell_15m,
+            "min_15m_turnover_usd": min_15m,
+            "clip_to_min_turnover_ratio": clip_ratio,
+            "persistent_static_dislocation": "PERSISTENT_STATIC_DISLOCATION" in exec_flags,
+        },
+        "suggested_search_queries": [
+            f"{raw.symbol} {raw.buy_quote.venue_name} withdrawal conversion ratio OR multiplier OR rebase",
+            f"{raw.symbol} {raw.sell_quote.venue_name} deposit status OR tokenized stock corporate action",
+        ],
     }
     if candidate.path_summary is not None:
         payload["path_summary"] = candidate.path_summary

@@ -27,6 +27,12 @@ from arb_monitor.collectors import (
     LifiBridgeCollector,
     extract_native_prices_from_quotes,
 )
+from arb_monitor.collectors.token_parity import (
+    TokenParityCollector,
+    detect_parity_dislocation_flags,
+    is_tokenized_stock_asset,
+    resolve_venue_unit_basis,
+)
 from arb_monitor.config import AppSettings, CEXVenueConfig, WebhookConfig
 from arb_monitor.engine import (
     ExecutionContext,
@@ -447,6 +453,11 @@ class MonitorPipeline:
         self._resolved_proxies: dict[str, str | None] = {
             str(k).strip().lower(): v for k, v in (resolved_proxies or {}).items() if k and str(k).strip()
         }
+        self.token_parity = TokenParityCollector(
+            ttl_s=getattr(settings.thresholds, "token_parity_cache_ttl_s", 300.0),
+            enable_live_rpc=getattr(self.gas_oracle, "enable_live_rpc", True),
+            proxy=self._resolved_proxies.get("default"),
+        )
         self.health_monitor = HealthMonitor(settings.ops)
         self.connectivity_guard = connectivity_guard or ConnectivityGuard(
             settings.ops,
@@ -2630,6 +2641,32 @@ class MonitorPipeline:
         for k, (c_info, norm_c) in goplus_requests.items():
             wave1_tasks.append(("goplus", k, self._safe_fetch_goplus(c_info, norm_c)))
 
+        parity_requests: dict[tuple[str, str], str] = {}
+        for path in paths:
+            is_tok_stock = is_tokenized_stock_asset(path.target_canonical_id, path.target_symbol)
+            for leg in path.legs:
+                if not leg.chain_id:
+                    continue
+                for contract_addr, contract_sym in (
+                    (leg.in_contract, leg.in_symbol),
+                    (leg.out_contract, leg.out_symbol),
+                ):
+                    if not (contract_addr and contract_sym.upper() not in _USD_STABLES):
+                        continue
+                    if not (leg.chain_id.startswith("solana:") or is_tok_stock):
+                        continue
+                    norm_c = normalize_contract_address(leg.chain_id, contract_addr)
+                    p_key = (leg.chain_id, norm_c)
+                    if p_key not in cache.token_parity and p_key not in parity_requests:
+                        cached_p = self.token_parity.get_cached(leg.chain_id, contract_addr)
+                        if cached_p is not None:
+                            cache.token_parity[p_key] = cached_p
+                        else:
+                            parity_requests[p_key] = contract_addr
+
+        for k, raw_addr in parity_requests.items():
+            wave1_tasks.append(("parity", k, self.token_parity.get_parity(k[0], raw_addr)))
+
         if wave1_tasks:
             wave1_res = await asyncio.gather(*(t[2] for t in wave1_tasks), return_exceptions=True)
             for (kind, key, _), res in zip(wave1_tasks, wave1_res):
@@ -2658,6 +2695,43 @@ class MonitorPipeline:
                 elif kind == "goplus":
                     cache.security_by_contract[key] = res
                     self._goplus_ttl_cache.put(key, res)
+                elif kind == "parity":
+                    cache.token_parity[key] = res
+
+        # Populate CEX unit basis and merge Token-2022 transfer fee / pause status into SecurityReport
+        for path in paths:
+            for leg in path.legs:
+                if leg.kind in ("ONCHAIN_WITHDRAW", "ONCHAIN_DEPOSIT") and leg.chain_id:
+                    contract_addr = leg.in_contract or leg.out_contract
+                    asset_id = leg.in_asset_id if leg.kind == "ONCHAIN_WITHDRAW" else leg.out_asset_id
+                    sym = leg.in_symbol if leg.kind == "ONCHAIN_WITHDRAW" else leg.out_symbol
+                    parity_snap = None
+                    if contract_addr:
+                        p_key = (leg.chain_id, normalize_contract_address(leg.chain_id, contract_addr))
+                        parity_snap = cache.token_parity.get(p_key)
+                        if parity_snap is not None and parity_snap.probe_succeeded:
+                            existing_sec = cache.security_by_contract.get(p_key)
+                            onchain_fee = parity_snap.transfer_fee_bps / 10_000.0
+                            onchain_paused = parity_snap.is_paused or parity_snap.is_non_transferable
+                            if existing_sec is not None:
+                                if onchain_fee > existing_sec.transfer_fee or (
+                                    onchain_paused and not existing_sec.transfer_pausable
+                                ):
+                                    cache.security_by_contract[p_key] = existing_sec.model_copy(
+                                        update={
+                                            "transfer_fee": max(existing_sec.transfer_fee, onchain_fee),
+                                            "transfer_pausable": existing_sec.transfer_pausable or onchain_paused,
+                                        }
+                                    )
+                            elif onchain_fee > 0.0 or onchain_paused:
+                                cache.security_by_contract[p_key] = SecurityReport(
+                                    chain_id=leg.chain_id,
+                                    contract_address=contract_addr,
+                                    transfer_fee=onchain_fee,
+                                    transfer_pausable=onchain_paused,
+                                )
+                    basis = resolve_venue_unit_basis(leg.venue, asset_id, sym, parity_snap)
+                    cache.cex_unit_basis[(leg.venue.lower(), asset_id)] = basis
 
         # Wave 2: Target-token DEX sells & Cross-chain bridge ladders
         dex_wave2_requests: dict[
@@ -3522,6 +3596,10 @@ class MonitorPipeline:
                     sell_vol_15m = edge_cache.cex_vol_15m.get(
                         (leg.venue, leg.pair_or_route), sell_vol_15m
                     )
+                if leg.kind == "CEX_SPOT_BUY" and leg.out_asset_id == path.target_canonical_id:
+                    c_key = (leg.venue, leg.pair_or_route)
+                    if c_key not in edge_cache.cex_vol_15m and buy_vol_15m <= 0.0 and buy_q is not None and buy_q.volume_24h_usd > 0.0:
+                        buy_vol_15m = buy_q.volume_24h_usd / 96.0
             low_sell_warn = bool(
                 capacity.optimal_size_usd > 0.0 and sell_vol_15m < capacity.optimal_size_usd
             )
@@ -3602,6 +3680,22 @@ class MonitorPipeline:
             ):
                 if "UNSTABLE_THIN_POOL_QUOTE" not in dislocation_flags:
                     dislocation_flags.append("UNSTABLE_THIN_POOL_QUOTE")
+
+            # Fail-closed Token-2022 / ERC-4626 / tokenized-stock unit parity check
+            is_tok_stock = is_tokenized_stock_asset(path.target_canonical_id, path.target_symbol)
+            for leg in path.legs:
+                if leg.kind in ("ONCHAIN_WITHDRAW", "ONCHAIN_DEPOSIT") and leg.chain_id:
+                    c_addr = leg.in_contract or leg.out_contract
+                    asset_id = leg.in_asset_id if leg.kind == "ONCHAIN_WITHDRAW" else leg.out_asset_id
+                    if c_addr and asset_id == path.target_canonical_id:
+                        p_key = (leg.chain_id, normalize_contract_address(leg.chain_id, c_addr))
+                        p_snap = edge_cache.token_parity.get(p_key)
+                        c_basis = edge_cache.cex_unit_basis.get((leg.venue.lower(), asset_id), "RAW_TOKEN")
+                        for p_flag in detect_parity_dislocation_flags(
+                            p_snap, c_basis, is_tokenized_stock=is_tok_stock
+                        ):
+                            if p_flag not in dislocation_flags:
+                                dislocation_flags.append(p_flag)
 
             dex_liqs = [leg.pool_liquidity_usd for leg in path.legs if leg.pool_liquidity_usd is not None]
             min_dex_liq = min(dex_liqs) if dex_liqs else None

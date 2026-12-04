@@ -13,7 +13,10 @@ import httpx
 from pydantic import BaseModel, Field
 
 from arb_monitor.collectors.dex_quote import DexQuoteCollector
+from arb_monitor.collectors.token_parity import TokenParitySnapshot
 from arb_monitor.config import AppSettings
+from arb_monitor.engine.multihop_sim import ResolvedEdgeData, simulate_multihop_path
+from arb_monitor.engine.path_graph import prune_dominated_multihop_paths
 from arb_monitor.engine.sanity_guard import (
     PoolPriceStabilityTracker,
     detect_price_dislocation_suspect,
@@ -29,7 +32,13 @@ from arb_monitor.models.handoff import (
     RiskProfile,
     ScoreBreakdown,
 )
-from arb_monitor.models.market import CoarseQuote
+from arb_monitor.models.market import (
+    CoarseQuote,
+    DexQuoteLadder,
+    DexQuoteTier,
+    OrderBookLevel,
+    OrderBookSnapshot,
+)
 from arb_monitor.models.path import CandidatePath, PathLegSpec
 from arb_monitor.paper.simulator import PaperDriftSimulator
 from arb_monitor.paper.storage import PaperTradeSink, query_paper_decisions
@@ -613,6 +622,297 @@ def run_black_swan_suite(config_path: Path = DEFAULT_PROD_CONFIG) -> BlackSwanSi
 
     # S9: Production-profile thin-pool $5k optimal dynamic downsizing
     scenarios.append(asyncio.run(_run_s9_production_downsizing(settings, registry)))
+
+    # S10: XSTRC Token-2022 ScaledUiAmount (1.10882) multiplier parity calibration
+    now_v2 = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+    strcx_mint = "Xs78JED6PFZxWc2wCEPspZW9kL3Se5J7L5TChKgsidH"
+    usdc_sol = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+    s10_path = CandidatePath(
+        ts=now_v2,
+        target_canonical_id="strcx-tokenized-stock",
+        target_symbol="XSTRC",
+        route_type="CEX_DEX",
+        path_signature="bs:s10:xstrc:okx->raydium",
+        path_summary="okx -> raydium",
+        hop_count=2,
+        leg_count=3,
+        estimated_total_duration_s=60,
+        coarse_net_spread_pct=0.1066,
+        raw_spread_pct=0.1128,
+        entry_venue="okx",
+        exit_venue="raydium",
+        legs=[
+            PathLegSpec(
+                step=0,
+                kind="CEX_SPOT_BUY",
+                venue="okx",
+                pair_or_route="XSTRC/USDT",
+                in_asset_id="tether",
+                out_asset_id="strcx-tokenized-stock",
+                in_symbol="USDT",
+                out_symbol="XSTRC",
+                fee_rate=0.001,
+                estimated_seconds=2,
+            ),
+            PathLegSpec(
+                step=1,
+                kind="ONCHAIN_WITHDRAW",
+                venue="okx",
+                chain_id="solana:mainnet",
+                pair_or_route="okx->solana:mainnet",
+                in_asset_id="strcx-tokenized-stock",
+                out_asset_id="strcx-tokenized-stock",
+                in_symbol="XSTRC",
+                out_symbol="XSTRC",
+                in_contract=strcx_mint,
+                out_contract=strcx_mint,
+                fixed_fee_tokens=0.0,
+                estimated_seconds=45,
+            ),
+            PathLegSpec(
+                step=2,
+                kind="DEX_SWAP",
+                venue="raydium",
+                chain_id="solana:mainnet",
+                pair_or_route="STRCx->USDC",
+                in_asset_id="strcx-tokenized-stock",
+                out_asset_id="usd-coin",
+                in_symbol="STRCx",
+                out_symbol="USDC",
+                in_contract=strcx_mint,
+                out_contract=usdc_sol,
+                fee_rate=0.0025,
+                estimated_seconds=12,
+            ),
+        ],
+    )
+    s10_sim = simulate_multihop_path(
+        capital_usd=5000.0,
+        path=s10_path,
+        edge_data=ResolvedEdgeData(
+            cex_books_usd={
+                ("okx", "XSTRC/USDT"): OrderBookSnapshot(
+                    ts=now_v2,
+                    venue_name="okx",
+                    symbol="XSTRC/USDT",
+                    bids=[OrderBookLevel(price_usd=93.70, qty=500.0)],
+                    asks=[OrderBookLevel(price_usd=93.79, qty=500.0)],
+                )
+            },
+            dex_ladders={
+                ("solana:mainnet", strcx_mint, usdc_sol): DexQuoteLadder(
+                    chain_id="solana:mainnet",
+                    token_address=strcx_mint,
+                    side="SELL",
+                    quote_includes_dex_fee=True,
+                    tiers=[
+                        DexQuoteTier(amount_in=1.0, amount_out=104.21, gas_cost_usd=0.05),
+                        DexQuoteTier(amount_in=100.0, amount_out=10200.0, gas_cost_usd=0.05),
+                    ],
+                )
+            },
+            token_parity={
+                ("solana:mainnet", strcx_mint): TokenParitySnapshot(
+                    chain_id="solana:mainnet",
+                    contract_address=strcx_mint,
+                    token_standard="SPL-Token-2022",
+                    effective_multiplier=1.10882,
+                    has_scaled_ui_amount=True,
+                    probe_succeeded=True,
+                )
+            },
+            cex_unit_basis={("okx", "strcx-tokenized-stock"): "SHARE_EQUIVALENT"},
+        ),
+    )
+    s10_spread = s10_sim.simulation.net_spread_pct
+    _, _, tier_s10, _, _ = score_and_classify_candidate(
+        path=s10_path,
+        capacity=_cap(5000.0, s10_spread),
+        stability=stable,
+        security=SecurityReport(chain_id="solana:mainnet", contract_address=strcx_mint),
+        trigger_net_spread_pct=s10_spread,
+        wallet_status_verified=True,
+        estimated_total_duration_s=60,
+        max_leg_price_impact_pct=0.02,
+        dex_pool_liquidity_usd=80_000.0,
+        chain_public_mempool=False,
+        dislocation_flags=[],
+        thresholds=thresholds,
+    )
+    scenarios.append(
+        BlackSwanScenarioResult(
+            scenario_id="S10",
+            name="XSTRC Token-2022 ScaledUiAmount (1.10882) Parity Trap",
+            category="Unit Parity Defense",
+            passed=(s10_spread < 0.005 and tier_s10 in ("REJECTED", "WATCHLIST")),
+            detail=f"calibrated_net_spread={s10_spread:.4%}, tier={tier_s10}",
+        )
+    )
+
+    # S11: 32m flat 10.66% phantom spread -> capped stability & quarantined if parity unverified
+    s11_stab = StabilityMetrics(
+        consecutive_duration_min=32.0,
+        decay_slope_10m=-0.0001,
+        bilateral_turnover_15m_usd=(5000.0, 5000.0),
+        low_sell_turnover_warning=False,
+    )
+    _, bd_s11, tier_s11, rp_s11, _ = score_and_classify_candidate(
+        path=s10_path,
+        capacity=_cap(5000.0, 0.1066),
+        stability=s11_stab,
+        security=SecurityReport(chain_id="solana:mainnet", contract_address=strcx_mint),
+        trigger_net_spread_pct=0.1066,
+        wallet_status_verified=True,
+        estimated_total_duration_s=84,
+        max_leg_price_impact_pct=0.01,
+        dex_pool_liquidity_usd=200_000.0,
+        chain_public_mempool=False,
+        dislocation_flags=[],
+        thresholds=thresholds,
+        unit_parity_verified=False,
+    )
+    scenarios.append(
+        BlackSwanScenarioResult(
+            scenario_id="S11",
+            name="32m Flat 10.66% Phantom Spread Quarantine",
+            category="Phantom Spread Defense",
+            passed=(
+                bd_s11.stability_score <= 6.0
+                and tier_s11 == "QUARANTINED"
+                and "PHANTOM_PERSISTENT_SPREAD" in rp_s11.dislocation_flags
+            ),
+            detail=f"stability_score={bd_s11.stability_score}, tier={tier_s11}, flags={rp_s11.dislocation_flags}",
+        )
+    )
+
+    # S12: Asymmetric thin buy turnover ($109 buy vs $1,458 sell vs $5,000 clip)
+    s12_stab = StabilityMetrics(
+        consecutive_duration_min=5.0,
+        decay_slope_10m=-0.005,
+        bilateral_turnover_15m_usd=(109.0, 1458.0),
+        low_sell_turnover_warning=False,
+    )
+    _, _, tier_s12, rp_s12, _ = score_and_classify_candidate(
+        path=_dummy_path(
+            canonical_id="thin-buy-token",
+            symbol="THIN",
+            route_type="CEX_DEX",
+            entry_venue="okx",
+            exit_venue="raydium",
+            has_dex=True,
+        ),
+        capacity=_cap(5000.0, 0.25),
+        stability=s12_stab,
+        security=SecurityReport(chain_id="solana:mainnet", contract_address="Thin111"),
+        trigger_net_spread_pct=0.25,
+        wallet_status_verified=True,
+        estimated_total_duration_s=60,
+        max_leg_price_impact_pct=0.01,
+        dex_pool_liquidity_usd=200_000.0,
+        chain_public_mempool=False,
+        dislocation_flags=[],
+        thresholds=thresholds,
+    )
+    scenarios.append(
+        BlackSwanScenarioResult(
+            scenario_id="S12",
+            name="Asymmetric Thin Buy Turnover ($109 vs $5,000 Clip)",
+            category="Bilateral Liquidity Defense",
+            passed=(
+                tier_s12 == "WATCHLIST"
+                and "LOW_BUY_TURNOVER" in rp_s12.execution_risk_flags
+                and "CLIP_EXCEEDS_TURNOVER" in rp_s12.execution_risk_flags
+            ),
+            detail=f"tier={tier_s12}, flags={rp_s12.execution_risk_flags}",
+        )
+    )
+
+    # S13: Dominated trailing-CEX multi-hop route pruned vs same-chain direct DEX exit
+    s13_direct = CandidatePath(
+        ts=now_v2,
+        target_canonical_id="strcx-tokenized-stock",
+        target_symbol="XSTRC",
+        route_type="CEX_DEX",
+        path_signature="bs:s13:direct",
+        path_summary="okx -> jupiter(USDC)",
+        hop_count=2,
+        leg_count=3,
+        estimated_total_duration_s=12,
+        coarse_net_spread_pct=0.078,
+        raw_spread_pct=0.082,
+        entry_venue="okx",
+        exit_venue="jupiter",
+        legs=[
+            PathLegSpec(
+                step=0, kind="CEX_SPOT_BUY", venue="okx", pair_or_route="XSTRC/USDT",
+                in_asset_id="tether", out_asset_id="strcx-tokenized-stock",
+                in_symbol="USDT", out_symbol="XSTRC", estimated_seconds=2,
+            ),
+            PathLegSpec(
+                step=1, kind="ONCHAIN_WITHDRAW", venue="okx", chain_id="solana:mainnet",
+                pair_or_route="okx->solana:mainnet",
+                in_asset_id="strcx-tokenized-stock", out_asset_id="strcx-tokenized-stock",
+                in_symbol="XSTRC", out_symbol="XSTRC", estimated_seconds=8,
+            ),
+            PathLegSpec(
+                step=2, kind="DEX_SWAP", venue="jupiter", chain_id="solana:mainnet",
+                pair_or_route="STRCx->USDC",
+                in_asset_id="strcx-tokenized-stock", out_asset_id="usd-coin",
+                in_symbol="STRCx", out_symbol="USDC", estimated_seconds=2,
+            ),
+        ],
+    )
+    s13_dominated = CandidatePath(
+        ts=now_v2,
+        target_canonical_id="strcx-tokenized-stock",
+        target_symbol="XSTRC",
+        route_type="MULTI_HOP",
+        path_signature="bs:s13:dominated",
+        path_summary="okx -> raydium(CBBTC) -> backpack",
+        hop_count=3,
+        leg_count=5,
+        estimated_total_duration_s=84,
+        coarse_net_spread_pct=0.080,
+        raw_spread_pct=0.086,
+        entry_venue="okx",
+        exit_venue="backpack",
+        legs=[
+            *s13_direct.legs[:2],
+            PathLegSpec(
+                step=2, kind="DEX_SWAP", venue="raydium", chain_id="solana:mainnet",
+                pair_or_route="STRCx->CBBTC",
+                in_asset_id="strcx-tokenized-stock", out_asset_id="coinbase-wrapped-btc",
+                in_symbol="STRCx", out_symbol="CBBTC", estimated_seconds=2,
+            ),
+            PathLegSpec(
+                step=3, kind="ONCHAIN_DEPOSIT", venue="backpack", chain_id="solana:mainnet",
+                pair_or_route="solana:mainnet->backpack",
+                in_asset_id="coinbase-wrapped-btc", out_asset_id="bitcoin",
+                in_symbol="CBBTC", out_symbol="BTC", estimated_seconds=70,
+            ),
+            PathLegSpec(
+                step=4, kind="CEX_SPOT_SELL", venue="backpack", pair_or_route="BTC/USDC",
+                in_asset_id="bitcoin", out_asset_id="usd-coin",
+                in_symbol="BTC", out_symbol="USDC", estimated_seconds=2,
+            ),
+        ],
+    )
+    s13_kept, s13_pruned = prune_dominated_multihop_paths(
+        [s13_dominated, s13_direct], latency_hurdle_bps_per_s=1.0
+    )
+    scenarios.append(
+        BlackSwanScenarioResult(
+            scenario_id="S13",
+            name="Dominated 84s Trailing-CEX Multi-Hop Pruned vs 12s Direct DEX",
+            category="Route Dominance Pruning",
+            passed=(
+                s13_pruned == 1
+                and len(s13_kept) == 1
+                and s13_kept[0].path_signature == s13_direct.path_signature
+            ),
+            detail=f"pruned={s13_pruned}, kept={[p.path_signature for p in s13_kept]}",
+        )
+    )
 
     passed_count = sum(1 for s in scenarios if s.passed)
     return BlackSwanSignoffReport(

@@ -43,10 +43,33 @@ def _strip_markdown_fences(raw_text: str) -> str:
     return stripped
 
 
+_FATAL_DISLOCATION_CLAMP_FLAGS = frozenset(
+    {"UNIT_PARITY_UNVERIFIED", "PHANTOM_PERSISTENT_SPREAD"}
+)
+
+
 def map_diligence_to_verdict_label(
     result: AIDiligenceResult,
+    candidate: AnomalyCandidate | None = None,
 ) -> Literal["OPPORTUNITY", "TRAP"]:
-    """Map detailed LLM verdict classification into coarse FSM/audit verdict label."""
+    """Map detailed LLM verdict into coarse FSM/audit label with deterministic safety clamps."""
+    if result.root_cause_category in (
+        "UNIT_OR_MULTIPLIER_MISMATCH",
+        "PHANTOM_LIQUIDITY_TRAP",
+    ):
+        return "TRAP"
+    if (
+        result.falsification_matrix is not None
+        and result.falsification_matrix.U1_unit_parity.status == "FAIL"
+    ):
+        return "TRAP"
+    if candidate is not None:
+        if candidate.trigger_net_spread_pct <= 0.0:
+            return "TRAP"
+        if candidate.risk_profile is not None and (
+            set(candidate.risk_profile.dislocation_flags) & _FATAL_DISLOCATION_CLAMP_FLAGS
+        ):
+            return "TRAP"
     if result.verdict in ("HIGH_CONFIDENCE_OPPORTUNITY", "SPECULATIVE_OPPORTUNITY"):
         return "OPPORTUNITY"
     return "TRAP"
@@ -301,7 +324,7 @@ class AIAnalyst:
 
             cleaned_json = _strip_markdown_fences(raw_content)
             diligence = AIDiligenceResult.model_validate_json(cleaned_json)
-            verdict_label = map_diligence_to_verdict_label(diligence)
+            verdict_label = map_diligence_to_verdict_label(diligence, candidate)
             return (verdict_label, diligence, diligence.model_dump_json())
         except Exception as exc:
             return self._fallback(f"{type(exc).__name__}: {exc}", candidate)
