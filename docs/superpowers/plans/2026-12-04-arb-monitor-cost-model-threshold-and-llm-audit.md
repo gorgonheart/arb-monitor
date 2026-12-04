@@ -169,13 +169,13 @@
 **Interfaces:**
 - Produces: Backward-compatible `trading_fee_usd`, `gas_fee_usd`, `estimated_slippage_usd` on leg models and `total_trading_fee_usd`, `total_gas_fee_usd`, `total_slippage_usd` on simulation/paper models; per-chain fallback gas/withdraw defaults in `ChainInfo`.
 
-- [ ] **Step 1: Write failing tests in `tests/unit/test_models_and_chain_normalizer.py`**
+- [x] **Step 1: Write failing tests in `tests/unit/test_models_and_chain_normalizer.py`**
   - `test_chain_registry_loads_default_gas_and_withdraw_fallbacks`
   - `test_legacy_leg_and_paper_models_deserialize_with_zero_cost_defaults`
-- [ ] **Step 2: Run targeted tests and confirm RED**
-- [ ] **Step 3: Implement schema and `chain_registry.yaml` updates**
-- [ ] **Step 4: Run `tests/unit/test_models_and_chain_normalizer.py` and confirm GREEN**
-- [ ] **Step 5: Commit Task B1** (`feat(models): add 3-part cost breakdown fields and per-chain fallback cost defaults`)
+- [x] **Step 2: Run targeted tests and confirm RED**
+- [x] **Step 3: Implement schema and `chain_registry.yaml` updates**
+- [x] **Step 4: Run `tests/unit/test_models_and_chain_normalizer.py` and confirm GREEN**
+- [x] **Step 5: Commit Task B1** (`d0ae941` — `feat(models): add 3-part cost breakdown fields and per-chain fallback cost defaults`)
 
 ---
 
@@ -188,14 +188,14 @@
 **Interfaces:**
 - Produces: `GasOracle.get_swap_gas_usd(chain_id: str) -> float`, `GasOracle.get_transfer_gas_usd(chain_id: str) -> float`, `GasOracle.get_withdraw_fallback_usd(chain_id: str) -> float` with non-throwing fallback to `ChainRegistry`.
 
-- [ ] **Step 1: Write failing tests in `tests/unit/test_gas_oracle.py`**
+- [x] **Step 1: Write failing tests in `tests/unit/test_gas_oracle.py`**
   - `test_gas_oracle_computes_evm_swap_and_transfer_usd_from_gwei_and_native_price`
   - `test_gas_oracle_falls_back_to_chain_registry_on_rpc_timeout`
   - `test_gas_oracle_respects_ttl_cache`
-- [ ] **Step 2: Run targeted tests and confirm RED**
-- [ ] **Step 3: Implement `src/arb_monitor/collectors/gas_oracle.py` and wire into `pipeline.py`**
-- [ ] **Step 4: Run `tests/unit/test_gas_oracle.py` and confirm GREEN**
-- [ ] **Step 5: Commit Task B2** (`feat(collectors): add TTL-cached per-chain GasOracle with registry fallback`)
+- [x] **Step 2: Run targeted tests and confirm RED**
+- [x] **Step 3: Implement `src/arb_monitor/collectors/gas_oracle.py` and wire into `pipeline.py`**
+- [x] **Step 4: Run `tests/unit/test_gas_oracle.py` and confirm GREEN**
+- [x] **Step 5: Commit Task B2** (`1c6f167` — `feat(collectors): add TTL-cached per-chain GasOracle with registry fallback`)
 
 ---
 
