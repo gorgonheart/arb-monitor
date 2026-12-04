@@ -279,6 +279,125 @@ async def test_wecom_card_renders_clear_chinese_3color_decision_format_with_pack
     assert "人工核查清单" in captured[0]["markdown"]["content"]
 
 
+def test_wecom_card_renders_cost_breakdown_and_three_llm_focus_sections_within_4096_bytes() -> None:
+    from arb_monitor.models.alert import (
+        AutomationComplexityAssessment,
+        TradeScaleAssessment,
+        VenueAssetRiskAssessment,
+    )
+    from arb_monitor.notifier.webhook import format_feishu_card, format_telegram_html
+
+    now = datetime(2026, 12, 4, 8, 0, tzinfo=timezone.utc)
+    buy_q = CoarseQuote(
+        ts=now,
+        canonical_id="xstrc",
+        symbol="XSTRC",
+        venue_type="CEX",
+        venue_name="okx",
+        venue_key="cex:okx",
+        pool_or_pair="XSTRC/USDT",
+        price_usd=10.0,
+        ask_usd=10.02,
+    )
+    sell_q = CoarseQuote(
+        ts=now,
+        canonical_id="xstrc",
+        symbol="XSTRC",
+        venue_type="DEX",
+        venue_name="raydium",
+        venue_key="dex:solana:mainnet:raydium",
+        chain_id="solana:mainnet",
+        pool_or_pair="XSTRC/USDC",
+        price_usd=11.10,
+        bid_usd=11.08,
+    )
+    cand = AnomalyCandidate(
+        raw_candidate=RawSpreadCandidate(
+            ts=now,
+            canonical_id="xstrc",
+            symbol="XSTRC",
+            route_type="CEX_DEX",
+            buy_quote=buy_q,
+            sell_quote=sell_q,
+            raw_spread_pct=0.105,
+        ),
+        capacity=CapacityProfile(
+            optimal_size_usd=1000.0,
+            max_viable_capital_usd=2500.0,
+            max_single_profit_usd=88.50,
+            sweet_spot_label="SMALL",
+            simulations=[
+                SpreadSimulation(
+                    capital_usd=1000.0,
+                    feasible=True,
+                    net_spread_pct=0.0885,
+                    net_profit_usd=88.50,
+                    total_fixed_cost_usd=6.50,
+                    total_trading_fee_usd=4.00,
+                    total_gas_fee_usd=1.50,
+                    total_slippage_usd=3.20,
+                )
+            ],
+        ),
+        stability=StabilityMetrics(
+            consecutive_duration_min=5,
+            decay_slope_10m=-0.001,
+            bilateral_turnover_15m_usd=(80_000.0, 50_000.0),
+        ),
+        security=SecurityReport(chain_id="solana:mainnet", contract_address="XSTRCMint111"),
+        trigger_net_spread_pct=0.0885,
+        wallet_status_verified=True,
+    )
+    diligence = AIDiligenceResult(
+        verdict="SPECULATIVE_OPPORTUNITY",
+        risk_score=6,
+        root_cause_category="BRIDGE_LIQUIDITY_IMBALANCE",
+        recommended_max_capital_usd=1500.0,
+        venue_asset_risk=VenueAssetRiskAssessment(
+            risk_level="MEDIUM",
+            asset_risks=["代币化股票存在美股休市脱锚风险"],
+            venue_risks=["OKX 提现偶发风控审核"],
+            search_findings="未检索到下架或维护公告",
+        ),
+        automation_complexity=AutomationComplexityAssessment(
+            complexity_level="MEDIUM",
+            estimated_build_effort="3-5天复用CCXT+Jupiter执行器",
+            key_blockers=["需双边底仓对冲在途风险", "需接入Jito防夹子"],
+        ),
+        trade_scale=TradeScaleAssessment(
+            estimated_single_trade_usd=1500.0,
+            estimated_daily_capacity_usd=18000.0,
+            scale_tier="MEDIUM_10K_100K",
+            scaling_bottleneck="Raydium池子深度及代币化股票做市商补单频率",
+        ),
+        red_flags=["TOKENIZED_STOCK_OFF_HOURS_DEPEG"],
+        verification_checklist_for_human=["确认美股盘前/盘后参考价差", "核实 OKX SPL 实时提现额度"],
+    )
+
+    wecom = format_wecom_markdown(cand, "OPPORTUNITY", diligence, env_label="验证环境")
+    content = wecom["markdown"]["content"]
+    assert "`" not in content
+    assert len(content.encode("utf-8")) <= 4096
+    assert "成本拆解" in content
+    assert "$4.00" in content and "$1.50" in content and "$3.20" in content
+    assert "渠道与标的风险" in content
+    assert "代币化股票存在美股休市脱锚风险" in content
+    assert "自动化搭建复杂度" in content
+    assert "3-5天复用CCXT+Jupiter执行器" in content
+    assert "潜在交易规模" in content
+    assert "MEDIUM_10K_100K" in content
+
+    feishu_str = json.dumps(format_feishu_card(cand, "OPPORTUNITY", diligence), ensure_ascii=False)
+    assert "MEDIUM_10K_100K" in feishu_str
+    assert "3-5天复用CCXT+Jupiter执行器" in feishu_str
+    assert "$4.00" in feishu_str
+
+    tg_html = format_telegram_html(cand, "OPPORTUNITY", diligence)
+    assert "MEDIUM_10K_100K" in tg_html
+    assert "3-5天复用CCXT+Jupiter执行器" in tg_html
+    assert "$4.00" in tg_html
+
+
 @pytest.mark.asyncio
 async def test_paper_run_loop_emits_idle_heartbeat_during_supply_drought(
     tmp_path: Path,

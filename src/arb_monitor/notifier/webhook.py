@@ -99,6 +99,43 @@ def _truncate_utf8(text: str, max_bytes: int = 3950) -> str:
     return trimmed + suffix
 
 
+def _extract_alert_cost_breakdown(
+    candidate: AnomalyCandidate,
+    packet: ExecutionCandidatePacket | None = None,
+) -> dict[str, float]:
+    """Return 3-part USD cost totals from optimal simulation or packet/candidate legs."""
+    cap = candidate.capacity
+    best_sim = None
+    for sim in cap.simulations:
+        if sim.feasible and abs(sim.capital_usd - cap.optimal_size_usd) <= 1e-6:
+            best_sim = sim
+            break
+    if best_sim is None:
+        feasible_sims = [s for s in cap.simulations if s.feasible]
+        if feasible_sims:
+            best_sim = max(feasible_sims, key=lambda s: s.net_profit_usd)
+
+    trading_fee = float(best_sim.total_trading_fee_usd) if best_sim is not None else 0.0
+    gas_fee = float(best_sim.total_gas_fee_usd) if best_sim is not None else 0.0
+    slippage = float(best_sim.total_slippage_usd) if best_sim is not None else 0.0
+
+    legs = (packet.legs if (packet is not None and packet.legs) else None) or candidate.multihop_legs
+    if (trading_fee + gas_fee + slippage) <= 0.0 and legs:
+        trading_fee = sum(float(leg.trading_fee_usd) for leg in legs)
+        gas_fee = sum(float(leg.gas_fee_usd) for leg in legs)
+        slippage = sum(float(leg.estimated_slippage_usd) for leg in legs)
+
+    if (trading_fee + gas_fee + slippage) <= 0.0 and best_sim is not None and best_sim.total_fixed_cost_usd > 0.0:
+        gas_fee = float(best_sim.total_fixed_cost_usd)
+
+    return {
+        "trading_fee_usd": trading_fee,
+        "gas_fee_usd": gas_fee,
+        "slippage_usd": slippage,
+        "total_cost_usd": trading_fee + gas_fee + slippage,
+    }
+
+
 def format_wecom_markdown(
     candidate: AnomalyCandidate,
     ai_verdict: str,
@@ -165,6 +202,15 @@ def format_wecom_markdown(
             f"（买税 {sec.buy_tax * 100:.1f}% / 卖税 {sec.sell_tax * 100:.1f}% / 转账税 {sec.effective_transfer_tax * 100:.1f}%）"
         )
 
+    costs = _extract_alert_cost_breakdown(candidate, packet=packet)
+    cost_line = (
+        f"- **成本拆解**：手续费 ${costs['trading_fee_usd']:.2f} / "
+        f"Gas ${costs['gas_fee_usd']:.2f} / 滑点 ${costs['slippage_usd']:.2f}"
+        f"（合计 ${costs['total_cost_usd']:.2f}）"
+        if costs["total_cost_usd"] > 0.0
+        else None
+    )
+
     lines = [
         f"### {badge} {env_prefix}{verdict_cn}｜{raw.symbol} 净价差 +{net_pct:.2f}%",
         f'> **动作建议**：<font color="{color}">{action_hint}{tier_text}</font>',
@@ -174,13 +220,19 @@ def format_wecom_markdown(
         f"- **完整路径**：{route_desc}",
         f"- **路由类型**：{raw.route_type}{duration_text}",
         f"- **最优规模**：**${cap.optimal_size_usd:,.0f}**｜预计单笔净利 **+${cap.max_single_profit_usd:,.2f}**（毛价差 {raw_pct:.2f}%）",
-        "",
-        "**二、稳定性与安全**",
-        f"- **持续性**：已连续出现 **{stab.consecutive_duration_min} 分钟**（{_describe_decay_trend(stab.decay_slope_10m)}，10m斜率 {stab.decay_slope_10m:+.4f}）",
-        f"- **15m 成交额**：买侧 ${buy_vol:,.0f} / 卖侧 ${sell_vol:,.0f}{turnover_warn}",
-        f"- **通道与合约**：{wallet_text}｜{sec_text}",
-        "",
     ]
+    if cost_line is not None:
+        lines.append(cost_line)
+    lines.extend(
+        [
+            "",
+            "**二、稳定性与安全**",
+            f"- **持续性**：已连续出现 **{stab.consecutive_duration_min} 分钟**（{_describe_decay_trend(stab.decay_slope_10m)}，10m斜率 {stab.decay_slope_10m:+.4f}）",
+            f"- **15m 成交额**：买侧 ${buy_vol:,.0f} / 卖侧 ${sell_vol:,.0f}{turnover_warn}",
+            f"- **通道与合约**：{wallet_text}｜{sec_text}",
+            "",
+        ]
+    )
 
     if diligence is None:
         lines.extend(
@@ -193,12 +245,32 @@ def format_wecom_markdown(
         )
     else:
         red_flags = "、".join(diligence.red_flags) if diligence.red_flags else "无"
-        lines.extend(
-            [
-                f"**三、AI 尽调（风险 {diligence.risk_score}/10）与人工核查清单**",
-                f"- **核心判断**：{diligence.evidence_summary}",
-                f"- **归因 / 风险项**：{diligence.root_cause_category}｜建议上限 ${diligence.recommended_max_capital_usd:,.0f}｜红旗：{red_flags}",
-            ]
+        lines.append(f"**三、AI 尽调（风险 {diligence.risk_score}/10）与人工核查清单**")
+        if diligence.venue_asset_risk is not None:
+            vr = diligence.venue_asset_risk
+            risk_items = "；".join([*vr.asset_risks, *vr.venue_risks]) or "无显著结构风险"
+            search_note = f"｜检索：{vr.search_findings}" if vr.search_findings else ""
+            lines.append(
+                f"- **渠道与标的风险（{vr.risk_level}）**：{risk_items}{search_note}"
+            )
+        if diligence.automation_complexity is not None:
+            ac = diligence.automation_complexity
+            blockers = "；".join(ac.key_blockers) if ac.key_blockers else "无主要卡点"
+            effort = f"{ac.estimated_build_effort}｜" if ac.estimated_build_effort else ""
+            lines.append(
+                f"- **自动化搭建复杂度（{ac.complexity_level}）**：{effort}卡点：{blockers}"
+            )
+        if diligence.trade_scale is not None:
+            ts = diligence.trade_scale
+            bottleneck = f"｜瓶颈：{ts.scaling_bottleneck}" if ts.scaling_bottleneck else ""
+            lines.append(
+                f"- **潜在交易规模（{ts.scale_tier}）**：单笔上限 ${ts.estimated_single_trade_usd:,.0f}｜"
+                f"日潜在 ${ts.estimated_daily_capacity_usd:,.0f}{bottleneck}"
+            )
+        if diligence.evidence_summary:
+            lines.append(f"- **核心判断**：{diligence.evidence_summary}")
+        lines.append(
+            f"- **归因 / 风险项**：{diligence.root_cause_category}｜建议上限 ${diligence.recommended_max_capital_usd:,.0f}｜红旗：{red_flags}"
         )
         checklist = diligence.verification_checklist_for_human or ["提交前再次核实双边充提与滑点"]
         for idx, item in enumerate(checklist[:5], start=1):
@@ -284,8 +356,28 @@ def _build_card_sections(
             f"- AI Verdict: `{ai_verdict}` / `{diligence.verdict}` (Risk Score: {diligence.risk_score}/10)",
             f"- Root Cause: `{diligence.root_cause_category}` | Rec. Max Capital: ${diligence.recommended_max_capital_usd:,.0f}",
             f"- Red Flags: {red_flags}",
-            f"- Evidence: {diligence.evidence_summary}",
         ]
+        if diligence.venue_asset_risk is not None:
+            vr = diligence.venue_asset_risk
+            risks = "; ".join([*vr.asset_risks, *vr.venue_risks]) or "None"
+            ai_lines.append(
+                f"- Venue/Asset Risk ({vr.risk_level}): {risks}"
+                + (f" | Search: {vr.search_findings}" if vr.search_findings else "")
+            )
+        if diligence.automation_complexity is not None:
+            ac = diligence.automation_complexity
+            blockers = "; ".join(ac.key_blockers) if ac.key_blockers else "None"
+            ai_lines.append(
+                f"- Automation Complexity ({ac.complexity_level}): {ac.estimated_build_effort} | Blockers: {blockers}"
+            )
+        if diligence.trade_scale is not None:
+            ts = diligence.trade_scale
+            ai_lines.append(
+                f"- Trade Scale ({ts.scale_tier}): Single ${ts.estimated_single_trade_usd:,.0f} | "
+                f"Daily ${ts.estimated_daily_capacity_usd:,.0f} | Bottleneck: {ts.scaling_bottleneck}"
+            )
+        if diligence.evidence_summary:
+            ai_lines.append(f"- Evidence: {diligence.evidence_summary}")
         checklist = diligence.verification_checklist_for_human or [
             "Confirm deposit/withdraw routes before execution"
         ]
@@ -294,14 +386,24 @@ def _build_card_sections(
         f"[{ai_verdict}] {raw.symbol} ({raw.buy_quote.venue_name} -> {raw.sell_quote.venue_name}) "
         f"+{candidate.trigger_net_spread_pct * 100:.2f}% Net"
     )
+    costs = _extract_alert_cost_breakdown(candidate)
     quant_lines = [
         f"- Asset: `{raw.symbol}` (`{raw.canonical_id}`) | Route: `{raw.buy_quote.venue_name} -> {raw.sell_quote.venue_name}` ({raw.route_type}){wallet_badge}",
         f"- Net Spread: **{candidate.trigger_net_spread_pct * 100:.2f}%** (Raw: {raw.raw_spread_pct * 100:.2f}%)",
         f"- Optimal Size: **${cap.optimal_size_usd:,.0f}** ({cap.sweet_spot_label}) | Max Profit: **${cap.max_single_profit_usd:,.2f}**",
-        f"- Stability (60m): {stab.consecutive_duration_min} min | 10m Decay Slope: {stab.decay_slope_10m:+.4f}",
-        f"- 15m Turnover: Buy ${buy_vol:,.0f} / Sell ${sell_vol:,.0f}{turnover_badge}",
-        f"- GoPlus Security: {goplus_summary}",
     ]
+    if costs["total_cost_usd"] > 0.0:
+        quant_lines.append(
+            f"- Cost Breakdown: Fees ${costs['trading_fee_usd']:.2f} | Gas ${costs['gas_fee_usd']:.2f} | "
+            f"Slippage ${costs['slippage_usd']:.2f} (Total ${costs['total_cost_usd']:.2f})"
+        )
+    quant_lines.extend(
+        [
+            f"- Stability (60m): {stab.consecutive_duration_min} min | 10m Decay Slope: {stab.decay_slope_10m:+.4f}",
+            f"- 15m Turnover: Buy ${buy_vol:,.0f} / Sell ${sell_vol:,.0f}{turnover_badge}",
+            f"- GoPlus Security: {goplus_summary}",
+        ]
+    )
     return {
         "title": title,
         "quant_lines": quant_lines,
@@ -341,6 +443,7 @@ def format_telegram_html(
         f"[{ai_verdict}] {raw.symbol} ({raw.buy_quote.venue_name} -> {raw.sell_quote.venue_name}) "
         f"+{candidate.trigger_net_spread_pct * 100:.2f}% Net"
     )
+    costs = _extract_alert_cost_breakdown(candidate)
     lines = [
         f"<b>{esc(title)}</b>",
         "",
@@ -351,10 +454,19 @@ def format_telegram_html(
         ),
         f"- Net Spread: <b>{candidate.trigger_net_spread_pct * 100:.2f}%</b> (Raw: {raw.raw_spread_pct * 100:.2f}%)",
         f"- Optimal Size: <b>${cap.optimal_size_usd:,.0f}</b> ({esc(cap.sweet_spot_label)}) | Max Profit: <b>${cap.max_single_profit_usd:,.2f}</b>",
-        f"- Stability (60m): {stab.consecutive_duration_min} min | 10m Decay Slope: {stab.decay_slope_10m:+.4f}",
-        f"- 15m Turnover: Buy ${buy_vol:,.0f} / Sell ${sell_vol:,.0f}{turnover_badge}",
-        f"- GoPlus Security: {esc(goplus_summary)}",
     ]
+    if costs["total_cost_usd"] > 0.0:
+        lines.append(
+            f"- Cost Breakdown: Fees ${costs['trading_fee_usd']:.2f} | Gas ${costs['gas_fee_usd']:.2f} | "
+            f"Slippage ${costs['slippage_usd']:.2f} (Total ${costs['total_cost_usd']:.2f})"
+        )
+    lines.extend(
+        [
+            f"- Stability (60m): {stab.consecutive_duration_min} min | 10m Decay Slope: {stab.decay_slope_10m:+.4f}",
+            f"- 15m Turnover: Buy ${buy_vol:,.0f} / Sell ${sell_vol:,.0f}{turnover_badge}",
+            f"- GoPlus Security: {esc(goplus_summary)}",
+        ]
+    )
 
     if diligence is None:
         lines.extend(
@@ -374,9 +486,29 @@ def format_telegram_html(
                 f"- AI Verdict: <code>{esc(ai_verdict)}</code> / <code>{esc(diligence.verdict)}</code> (Risk Score: {diligence.risk_score}/10)",
                 f"- Root Cause: <code>{esc(diligence.root_cause_category)}</code> | Rec. Max Capital: ${diligence.recommended_max_capital_usd:,.0f}",
                 f"- Red Flags: {esc(red_flags)}",
-                f"- Evidence: {esc(diligence.evidence_summary)}",
             ]
         )
+        if diligence.venue_asset_risk is not None:
+            vr = diligence.venue_asset_risk
+            risks = "; ".join([*vr.asset_risks, *vr.venue_risks]) or "None"
+            search_part = f" | Search: {esc(vr.search_findings)}" if vr.search_findings else ""
+            lines.append(f"- Venue/Asset Risk (<code>{esc(vr.risk_level)}</code>): {esc(risks)}{search_part}")
+        if diligence.automation_complexity is not None:
+            ac = diligence.automation_complexity
+            blockers = "; ".join(ac.key_blockers) if ac.key_blockers else "None"
+            lines.append(
+                f"- Automation Complexity (<code>{esc(ac.complexity_level)}</code>): "
+                f"{esc(ac.estimated_build_effort)} | Blockers: {esc(blockers)}"
+            )
+        if diligence.trade_scale is not None:
+            ts = diligence.trade_scale
+            lines.append(
+                f"- Trade Scale (<code>{esc(ts.scale_tier)}</code>): "
+                f"Single ${ts.estimated_single_trade_usd:,.0f} | Daily ${ts.estimated_daily_capacity_usd:,.0f} | "
+                f"Bottleneck: {esc(ts.scaling_bottleneck)}"
+            )
+        if diligence.evidence_summary:
+            lines.append(f"- Evidence: {esc(diligence.evidence_summary)}")
         checklist = diligence.verification_checklist_for_human or [
             "Confirm deposit/withdraw routes before execution"
         ]
