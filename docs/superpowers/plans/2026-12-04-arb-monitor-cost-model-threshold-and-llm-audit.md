@@ -325,14 +325,14 @@
 
 ## 4. Full Verification & Rollout Checklist
 
-- [ ] **Full unit & integration test suite:**
-  - `PYTHONPATH=E:/arbitrage/src C:\Users\Administrator\miniconda3\envs\alpha311\python.exe -m pytest -v -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest`
+- [x] **Full unit & integration test suite:** (**287 passed, 0 failed** in `108.11s`)
+  - `PYTHONPATH=E:/arbitrage/src C:\Users\Administrator\miniconda3\envs\alpha311\python.exe -m pytest -q -p no:cacheprovider --basetemp=E:/arbitrage/.tmp-pytest`
   - Expected: All existing + new tests PASS (`0` failed).
-- [x] **Black-Swan regression gate:**
+- [x] **Black-Swan regression gate:** (**9/9 PASS**, `passed=true`)
   - `PYTHONPATH=E:/arbitrage/src C:\Users\Administrator\miniconda3\envs\alpha311\python.exe -m arb_monitor.diagnostics.black_swan --json`
   - Expected: `9/9 PASS`.
-- [ ] **Preflight gate:**
-  - `PYTHONPATH=E:/arbitrage/src C:\Users\Administrator\miniconda3\envs\alpha311\python.exe -m arb_monitor.diagnostics.preflight --strict`
+- [x] **Preflight gate:** (**EXIT=0**, `observation_only=true`, `webhook_ready=true` on `config/settings.yaml --offline --strict`)
+  - `PYTHONPATH=E:/arbitrage/src C:\Users\Administrator\miniconda3\envs\alpha311\python.exe -m arb_monitor.diagnostics.preflight --config config/settings.yaml --offline --strict --json`
   - Expected: `EXIT=0`, `webhook_ready=True`.
 - [ ] **Post-deploy shadow verification (2h window on `43.173.122.28`):**
   - Confirm `exit_gate_passed=True` under `--p95-advisory` with p95 logged as advisory warning.
